@@ -1,0 +1,78 @@
+name: Bug report
+description: Report a problem with Packageawy.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not paste tokens, private package names or private source in any field or log.
+        Report vulnerabilities through the [security policy](https://github.com/Azzam-Aldulaylan/packageawy/security/policy).
+  - type: input
+    id: packageawy-version
+    attributes:
+      label: Packageawy version
+    validations:
+      required: true
+  - type: dropdown
+    id: editor
+    attributes:
+      label: Editor
+      options:
+        - VS Code
+        - JetBrains IDE
+    validations:
+      required: true
+  - type: input
+    id: editor-version
+    attributes:
+      label: Editor name and version
+      description: Include the IDE name, such as WebStorm, if you use a JetBrains IDE.
+    validations:
+      required: true
+  - type: dropdown
+    id: package-manager
+    attributes:
+      label: Package manager
+      options:
+        - npm
+        - pnpm
+    validations:
+      required: true
+  - type: input
+    id: package-manager-version
+    attributes:
+      label: Package manager version
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system and version
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: List the steps needed to reproduce the problem.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What did you expect to happen?
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: What happened?
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Add relevant logs. Remove tokens, private package names and private source first.
+      render: text

@@ -1,0 +1,17 @@
+name: Feature request
+description: Suggest a change to Packageawy.
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem to solve
+      description: What problem would this feature solve?
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Suggested behavior
+      description: Describe how you want Packageawy to behave.
+    validations:
+      required: true
