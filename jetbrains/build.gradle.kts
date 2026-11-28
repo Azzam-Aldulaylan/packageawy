@@ -123,7 +123,7 @@ dependencies {
         )
         bundledPlugin("JavaScript")
     }
-    testImplementation("org.junit.jupiter:junit-jupiter:5.13.4")
+    testImplementation("org.junit.jupiter:junit-jupiter:6.1.3")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
     // The platform test runtime still loads JUnit 4 classes.
     testRuntimeOnly("junit:junit:4.13.2")
