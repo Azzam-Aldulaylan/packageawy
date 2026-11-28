@@ -2,6 +2,8 @@
 
 Thanks for helping improve Packageawy. Bug reports, focused feature proposals, documentation fixes, and tested pull requests are all welcome.
 
+Fork the repository and create a branch for your changes. Open a pull request against `main`.
+
 ## Setup
 
 You need VS Code 1.90 or newer and Node.js 22 or newer.
@@ -34,6 +36,7 @@ A few rules the code relies on:
 ## Before opening a pull request
 
 ```bash
+npm run lint
 npm run typecheck
 npm test
 npm run test:real-projects
@@ -49,6 +52,20 @@ git diff --check
 - In the pull request, describe what users will see, any safety implications, and whether you tested with npm, pnpm, or both.
 
 `test:real-projects` and the live advisory test need network access and run real package-manager commands. Use throwaway projects for them.
+
+## JetBrains plugin
+
+Use Java 21. CI uses Temurin 21. The Gradle wrapper uses Gradle 9.7.1.
+From the repository root, build the shared bundles, then build and test the plugin:
+
+```bash
+npm ci
+npm run build
+cd jetbrains
+./gradlew build buildPlugin
+```
+
+Run `./gradlew verifyPlugin` from `jetbrains` to check compatibility with the configured WebStorm versions. CI runs this check on Linux.
 
 ## Reporting security issues
 

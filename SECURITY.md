@@ -2,8 +2,7 @@
 
 ## Supported versions
 
-Security fixes are provided for the latest published stable version. Before the
-first Marketplace release, the current `main` branch is the supported code line.
+Security fixes are provided for the latest published version.
 
 ## Reporting a vulnerability
 

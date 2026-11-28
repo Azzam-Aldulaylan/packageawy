@@ -114,11 +114,11 @@ test('release publishing waits for verification, smoke tests, JetBrains and shar
   assert.match(commands, /gradlew verifyPlugin -Ppackageawy.stubSidecar=false/);
   assert.match(commands, /if \[ ! -f dist\/sidecar.js \]/);
   assert.doesNotMatch(commands, /signPlugin|publishPlugin/);
-  assert.ok(jetbrains.steps.some((step) => step.uses === 'actions/upload-artifact@v4' && step.with.name === 'jetbrains'));
+  assert.ok(jetbrains.steps.some((step) => /^actions\/upload-artifact@[0-9a-f]{40}$/.test(step.uses ?? '') && step.with.name === 'jetbrains'));
   const plugin = release.jobs['publish-jetbrains'];
-  assert.ok(plugin.steps.some((step) => step.uses === 'actions/download-artifact@v4' && step.with.name === 'jetbrains' && step.with.path === 'jetbrains/verified'));
+  assert.ok(plugin.steps.some((step) => /^actions\/download-artifact@[0-9a-f]{40}$/.test(step.uses ?? '') && step.with.name === 'jetbrains' && step.with.path === 'jetbrains/verified'));
   const signing = plugin.steps.findIndex((step) => /gradlew signPlugin/.test(step.run ?? ''));
-  const artifact = plugin.steps.findIndex((step) => step.uses === 'actions/upload-artifact@v4' && step.with.name === 'jetbrains-signed');
+  const artifact = plugin.steps.findIndex((step) => /^actions\/upload-artifact@[0-9a-f]{40}$/.test(step.uses ?? '') && step.with.name === 'jetbrains-signed');
   const lookup = plugin.steps.findIndex((step) => /node scripts\/release\/check-jetbrains-version.mjs/.test(step.run ?? ''));
   const publishing = plugin.steps.findIndex((step) => /gradlew publishPlugin/.test(step.run ?? ''));
   assert.ok(signing >= 0 && artifact > signing && lookup > artifact && publishing > lookup);
@@ -166,7 +166,7 @@ test('the final release runs only after all selected store jobs succeed', () => 
       }
     }
   }
-  assert.ok(final.steps.some((step) => step.uses === 'actions/download-artifact@v4' && step.with.name === 'jetbrains-signed'));
+  assert.ok(final.steps.some((step) => /^actions\/download-artifact@[0-9a-f]{40}$/.test(step.uses ?? '') && step.with.name === 'jetbrains-signed'));
   for (const [name, job] of Object.entries(jobs)) {
     const text = JSON.stringify(job);
     if (/secrets\.|github.token|gh release|gradlew publishPlugin|npx vsce|npx --yes ovsx/.test(text)) {
