@@ -148,34 +148,34 @@ async function benchmarkSmartPlan() {
   };
 }
 
-async function benchmarkRemediationBatch() {
-  const packages = Array.from({ length: 10 }, (_, index) => `pkg-${index}`);
-  let baselineCalls = 0;
+async function benchmarkSyntheticSharedPromiseReuse() {
+  const consumers = Array.from({ length: 10 }, (_, index) => `consumer-${index}`);
+  let independentWorkCalls = 0;
   let started = performance.now();
-  for (const _packageName of packages) {
-    baselineCalls += 1;
+  for (const _consumer of consumers) {
+    independentWorkCalls += 1;
     await wait(50);
   }
-  const baselineMs = performance.now() - started;
+  const independentMs = performance.now() - started;
 
-  const shared = new SharedPromise();
-  let sharedCalls = 0;
+  const sharedPromise = new SharedPromise();
+  let sharedWorkCalls = 0;
   started = performance.now();
-  for (const _packageName of packages) {
-    await shared.get(async () => {
-      sharedCalls += 1;
+  for (const _consumer of consumers) {
+    await sharedPromise.get(async () => {
+      sharedWorkCalls += 1;
       await wait(50);
-      return { graph: 'fresh' };
+      return { value: 'synthetic' };
     });
   }
-  return { baselineMs, sharedMs: performance.now() - started, baselineCalls, sharedCalls };
+  return { consumerCount: consumers.length, independentMs, sharedMs: performance.now() - started, independentWorkCalls, sharedWorkCalls };
 }
 
 const preflight = await benchmarkPreflightOverlap();
 const smartPlan = await benchmarkSmartPlan();
-const remediation = await benchmarkRemediationBatch();
+const syntheticReuse = await benchmarkSyntheticSharedPromiseReuse();
 
 console.log('Dependency action deterministic benchmark');
 console.log(`preflight metadata + resolver  ${preflight.durationMs.toFixed(1)} ms  metadata=${preflight.metadataCalls} resolver=${preflight.resolverCalls}`);
 console.log(`smart-plan search              ${smartPlan.durationMs.toFixed(1)} ms  checks=${smartPlan.compatibilityChecks} resolver=${smartPlan.resolverCalls} outcome=${smartPlan.outcome}`);
-console.log(`bulk remediation (10)          ${remediation.baselineMs.toFixed(1)} -> ${remediation.sharedMs.toFixed(1)} ms  resolver=${remediation.baselineCalls}->${remediation.sharedCalls}`);
+console.log(`synthetic SharedPromise reuse (${syntheticReuse.consumerCount})  independent=${syntheticReuse.independentMs.toFixed(1)} ms shared=${syntheticReuse.sharedMs.toFixed(1)} ms  independentWorkCalls=${syntheticReuse.independentWorkCalls} sharedWorkCalls=${syntheticReuse.sharedWorkCalls}`);
