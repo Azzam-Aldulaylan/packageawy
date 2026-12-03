@@ -54,7 +54,7 @@ for (const code of ['EACCES', 'EPERM', 'EIO']) for (const operation of ['open', 
     if (operation === 'opendir') await f.put(f.config, '{"extends":"shared-config"}');
     let fail = true;
     const io = { ...fs, [operation]: async (...args) => {
-      if (fail && String(args[0]).includes(operation === 'opendir' ? 'node_modules/shared-config' : 'configs/base.json')) {
+      if (fail && String(args[0]).replaceAll('\\', '/').includes(operation === 'opendir' ? 'node_modules/shared-config' : 'configs/base.json')) {
         throw Object.assign(new Error('injected failure'), { code });
       }
       return fs[operation](...args);
@@ -153,7 +153,7 @@ for (const boundary of ['enumeration', 'extends', 'resolution']) test(`cancellat
   const io = { ...fs, [operation]: async (...args) => {
     calls++;
     const value = await fs[operation](...args);
-    if (String(args[0]).includes(boundary === 'enumeration' ? 'node_modules/shared-config' : 'configs/base.json')) cancelled = true;
+    if (String(args[0]).replaceAll('\\', '/').includes(boundary === 'enumeration' ? 'node_modules/shared-config' : 'configs/base.json')) cancelled = true;
     return value;
   } };
   await f.capture({ io, cancelled: () => cancelled });
