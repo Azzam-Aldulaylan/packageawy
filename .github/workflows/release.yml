@@ -469,12 +469,22 @@ jobs:
         run: node scripts/release/check-jetbrains-version.mjs "$VERSION"
 
       - name: Publish the JetBrains plugin
+        id: jetbrains-publish
         if: ${{ steps.jetbrains-version.outputs.exists == 'false' }}
         working-directory: jetbrains
         env:
           JETBRAINS_PUBLISH_TOKEN: ${{ secrets.JETBRAINS_PUBLISH_TOKEN }}
           VERIFIED_ARCHIVE: ${{ steps.sign.outputs.archive }}
         run: ./gradlew publishPlugin -x buildPlugin -x signPlugin -Ppackageawy.publishArchive="$VERIFIED_ARCHIVE" -Ppackageawy.stubSidecar=false --no-configuration-cache
+
+      - name: Observe JetBrains post-upload visibility
+        if: ${{ success() && steps.jetbrains-publish.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          JETBRAINS_PUBLISH_TOKEN: ${{ secrets.JETBRAINS_PUBLISH_TOKEN }}
+        run: node scripts/release/probe-jetbrains-visibility.mjs "$VERSION"
 
   publish-marketplace:
     needs: [verify, smoke, jetbrains, secrets-preflight]
