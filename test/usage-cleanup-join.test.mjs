@@ -4,6 +4,7 @@ import { UsageAnalysisCoordinator } from '../out/host/usage/usageCoordinator.js'
 import { appHarness } from './helpers/app-harness.mjs';
 import { DashboardPanel } from '../out/host/dashboardPanel.js';
 import { failedRequestSettlement } from '../out/host/failedRequestSettlement.js';
+import { OutsideConfigProof, retainOutsideConfigProof } from '../out/host/usage/outsideConfigProof.js';
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
 function deferred() {
@@ -76,6 +77,322 @@ function openSmartCleanup(view) {
   view.find('Dashboard').props.onOpenSmartCleanup();
   view.render();
 }
+
+test('where-used reports an error when a scan resolves without the requested package', async t => {
+  const f = fixture(t);
+  const startScan = f.coordinator.startScan.bind(f.coordinator);
+  f.coordinator.startScan = input => {
+    const scan = startScan(input);
+    scan.promise = scan.promise.then(() => new Map());
+    return scan;
+  };
+  const usage = f.coordinator.handleWhereUsed({ package: 'react' });
+  await f.finish(0);
+  await usage;
+  assert.deepEqual(f.messages.map(message => message.status), ['usage-analyzing', 'usage-error']);
+  assert.match(f.messages.at(-1).error.message, /did not return a result/);
+  assert.equal(f.coordinator.foregroundOperations.isClaimed(), false);
+});
+
+for (const reject of [false, true]) test(`where-used cancellation ends analyzing when the scan ${reject ? 'rejects' : 'resolves'}`, async t => {
+  const f = fixture(t);
+  const usage = f.coordinator.handleWhereUsed({ package: 'react' });
+  await until(() => f.scans.length === 1);
+  f.coordinator.handleCancel();
+  if (reject) f.scans[0].reject(new Error('Scan cancelled.'));
+  else await f.finish(0);
+  await usage;
+  assert.deepEqual(f.messages.map(message => message.status), ['usage-analyzing', 'usage-error']);
+  assert.equal(f.messages.at(-1).error.code, 'CANCELLED');
+  assert.equal(f.coordinator.foregroundOperations.isClaimed(), false);
+});
+
+for (const notify of [false, true]) test(`where-used stale completion ends analyzing with watcher notification ${notify}`, async t => {
+  const f = fixture(t);
+  const usage = f.coordinator.handleWhereUsed({ package: 'react' });
+  await until(() => f.scans.length === 1);
+  if (notify) f.coordinator.invalidateProjectSource('project');
+  else f.coordinator.analysisState.invalidate('project');
+  await f.finish(0);
+  await usage;
+  assert.deepEqual(f.messages.map(message => message.status), ['usage-analyzing', 'usage-error']);
+  assert.equal(f.messages.at(-1).error.code, 'STALE_SOURCE', 'watcher notifications are not duplicated');
+  assert.equal(f.count('usage-result'), 0);
+});
+
+for (const busyPath of ['foreground claim', 'unjoinable scan', 'failed consumer claim']) test(`a where-used refusal at ${busyPath} preserves the in-flight package result`, async t => {
+  const f = fixture(t);
+  const first = f.coordinator.handleWhereUsed({ package: 'react' });
+  await until(() => f.scans.length === 1);
+  const owner = f.coordinator.latestUsageRequests.get('react');
+  if (busyPath !== 'foreground claim') f.coordinator.foregroundOperations.isClaimed = () => false;
+  if (busyPath === 'failed consumer claim') {
+    // Exercise the defensive claim-failure branch with a joinable scan.
+    f.coordinator.activeScan.backgroundOwner = true;
+  }
+  await f.coordinator.handleWhereUsed({ package: 'react' });
+  assert.equal(f.messages.at(-1).error.code, 'ANALYSIS_IN_PROGRESS');
+  assert.equal(f.coordinator.latestUsageRequests.get('react'), owner);
+  assert.equal(f.coordinator.lastAcceptedUsageRequests.get('react'), owner);
+  assert.equal(f.coordinator.visibleUsageProjects.get('react'), 'project');
+  await f.finish(0);
+  await first;
+  const messages = f.messages.filter(message => message.package === 'react');
+  assert.deepEqual(messages.map(message => message.status), ['usage-analyzing', 'usage-error', 'usage-result']);
+  assert.equal(messages.at(-1).analysis.fromCache, false);
+  assert.equal(f.coordinator.latestUsageRequests.size, 0);
+});
+
+for (const reject of [false, true]) test(`a controller lookup does not supersede a cancelled where-used ${reject ? 'rejection' : 'completion'}`, async t => {
+  const f = fixture(t);
+  const old = f.coordinator.handleWhereUsed({ package: 'react' });
+  await until(() => f.scans.length === 1);
+  f.coordinator.handleCancel();
+  const lookup = deferred();
+  f.state.lookup = () => lookup.promise;
+  const fresh = f.coordinator.handleWhereUsed({ package: 'react' });
+  if (reject) f.scans[0].reject(new Error('Scan cancelled.'));
+  else await f.finish(0);
+  await old;
+  assert.equal(f.count('usage-error'), 1, 'controller lookup alone does not take ownership');
+  assert.equal(f.messages.at(-1).error.code, 'CANCELLED');
+  assert.equal(f.coordinator.latestUsageRequests.size, 0);
+  lookup.resolve(f.controller);
+  await until(() => f.scans.length === 2);
+  assert.equal(f.coordinator.foregroundOperations.isClaimed(), true);
+  await f.finish(1);
+  await fresh;
+  assert.equal(f.count('usage-analyzing'), 2);
+  assert.equal(f.count('usage-result'), 1);
+  assert.equal(f.count('usage-error'), 1);
+  assert.equal(f.messages.at(-1).status, 'usage-result');
+  assert.equal(f.coordinator.latestUsageRequests.size, 0);
+});
+
+for (const reject of [false, true]) test(`a cancelled where-used ${reject ? 'rejection' : 'completion'} cannot overwrite a newer cache answer`, async t => {
+  const f = fixture(t);
+  const initial = f.coordinator.handleWhereUsed({ package: 'react' });
+  await f.finish(0);
+  await initial;
+  assert.equal(f.coordinator.latestUsageRequests.size, 0);
+  f.messages.length = 0;
+  const old = f.coordinator.handleWhereUsed({ package: 'react' }, true);
+  await until(() => f.scans.length === 2);
+  f.coordinator.handleCancel();
+  await f.coordinator.handleWhereUsed({ package: 'react' });
+  assert.equal(f.messages.at(-1).analysis.fromCache, true);
+  assert.equal(f.coordinator.latestUsageRequests.size, 0, 'cache publications release ownership immediately');
+  const before = f.messages.length;
+  if (reject) f.scans[1].reject(new Error('Scan cancelled.'));
+  else await f.finish(1);
+  await old;
+  assert.equal(f.messages.length, before, 'the older cancellation cannot publish after the newer answer finishes');
+  assert.equal(f.count('usage-error'), 0);
+});
+
+for (const reject of [false, true]) test(`a delayed cancelled where-used ${reject ? 'rejection' : 'completion'} cannot overwrite a newer scan`, async t => {
+  const f = fixture(t), completion = deferred();
+  const startScan = f.coordinator.startScan.bind(f.coordinator);
+  f.coordinator.startScan = input => {
+    const scan = startScan(input);
+    if (f.scans.length === 1) {
+      // Hold the old publication independently of the underlying scan's lifetime.
+      scan.promise = scan.promise.then(async result => {
+        await completion.promise;
+        return result;
+      }, async cause => {
+        await completion.promise;
+        throw cause;
+      });
+    }
+    return scan;
+  };
+  const old = f.coordinator.handleWhereUsed({ package: 'react' });
+  await until(() => f.scans.length === 1);
+  f.coordinator.handleCancel();
+  const consumer = f.coordinator.foregroundOperations.active;
+  assert.equal(consumer.cancelled, true);
+  if (reject) f.scans[0].reject(new Error('Scan cancelled.'));
+  else await f.finish(0);
+  await until(() => !f.coordinator.isBusy());
+  // Free the cancelled operation's slot to isolate the publication ownership race.
+  f.coordinator.releaseForegroundConsumer(consumer);
+  const fresh = f.coordinator.handleWhereUsed({ package: 'react' });
+  await until(() => f.scans.length === 2);
+  const owner = f.coordinator.latestUsageRequests.get('react');
+  completion.resolve();
+  await old;
+  assert.equal(f.count('usage-error'), 0);
+  assert.equal(f.coordinator.latestUsageRequests.get('react'), owner, 'old finalization must retain the newer owner');
+  assert.equal(f.coordinator.foregroundOperations.isClaimed(), true);
+  await f.finish(1);
+  await fresh;
+  assert.equal(f.messages.at(-1).status, 'usage-result');
+  assert.equal(f.count('usage-result'), 1);
+  assert.equal(f.coordinator.latestUsageRequests.size, 0);
+});
+
+test('an older controller lookup cannot publish busy over a newer where-used scan', async t => {
+  const f = fixture(t), lookup = deferred();
+  f.state.lookup = () => lookup.promise;
+  const old = f.coordinator.handleWhereUsed({ package: 'react' });
+  f.state.lookup = undefined;
+  const fresh = f.coordinator.handleWhereUsed({ package: 'react' });
+  await until(() => f.scans.length === 1);
+  lookup.resolve(f.controller);
+  await old;
+  assert.equal(f.count('usage-error'), 0);
+  await f.finish(0);
+  await fresh;
+  assert.equal(f.count('usage-result'), 1);
+});
+
+test('an older controller lookup stays retired after a newer where-used scan finishes', async t => {
+  const f = fixture(t), lookup = deferred();
+  f.state.lookup = () => lookup.promise;
+  const old = f.coordinator.handleWhereUsed({ package: 'react' }, true);
+  f.state.lookup = undefined;
+  const fresh = f.coordinator.handleWhereUsed({ package: 'react' });
+  await f.finish(0);
+  await fresh;
+  assert.equal(f.coordinator.latestUsageRequests.size, 0, 'the newer request has released active ownership');
+  assert.equal(f.messages.at(-1).status, 'usage-result');
+  const before = [...f.messages];
+  lookup.resolve(f.controller);
+  await tick();
+  // Settle an unexpected stale scan so a regression fails without hanging.
+  f.scans[1]?.reject(new Error('The older request must not start a scan.'));
+  await old;
+  assert.equal(f.scans.length, 1, 'the older bypass-cache request must stay retired');
+  assert.deepEqual(f.messages, before, 'the completed newer result must remain visible');
+});
+
+test('source invalidation before a fresh where-used request publishes only one stale error', async t => {
+  const f = fixture(t);
+  const old = f.coordinator.handleWhereUsed({ package: 'react' });
+  await until(() => f.scans.length === 1);
+  f.coordinator.invalidateProjectSource('project');
+  const lookup = deferred();
+  f.state.lookup = () => lookup.promise;
+  const fresh = f.coordinator.handleWhereUsed({ package: 'react' });
+  await f.finish(0);
+  await old;
+  assert.deepEqual(f.messages.filter(message => message.status === 'usage-error').map(message => message.error.code), ['STALE_SOURCE']);
+  lookup.resolve(f.controller);
+  await until(() => f.scans.length === 2);
+  await f.finish(1);
+  await fresh;
+  assert.equal(f.messages.at(-1).status, 'usage-result');
+  assert.equal(f.count('usage-error'), 1);
+});
+
+test('where-used stays quiet after disposal', async t => {
+  const f = fixture(t);
+  const usage = f.coordinator.handleWhereUsed({ package: 'react' });
+  await until(() => f.scans.length === 1);
+  f.coordinator.dispose();
+  assert.equal(f.coordinator.latestUsageRequests.size, 0);
+  assert.equal(f.coordinator.lastAcceptedUsageRequests.size, 0);
+  await f.finish(0);
+  await usage;
+  assert.deepEqual(f.messages.map(message => message.status), ['usage-analyzing']);
+});
+
+async function pendingCachedProof(t) {
+  const f = fixture(t), validation = deferred();
+  const initial = f.coordinator.handleWhereUsed({ package: 'react' });
+  await f.finish(0);
+  await initial;
+  const identity = f.coordinator.identityFor(f.controller, f.state.selected);
+  const cached = f.coordinator.analysisState.get('project', 'react', identity);
+  let validating = false;
+  retainOutsideConfigProof(cached.result, new OutsideConfigProof(() => {
+    validating = true;
+    return validation.promise;
+  }));
+  f.messages.length = 0;
+  const pending = f.coordinator.handleWhereUsed({ package: 'react' });
+  await until(() => validating);
+  return { ...f, validation, pending };
+}
+
+for (const valid of [true, false]) test(`cached proof validation cannot overwrite a newer completed request, proof valid ${valid}`, async t => {
+  const f = await pendingCachedProof(t);
+  const fresh = f.coordinator.handleWhereUsed({ package: 'react' }, true);
+  await f.finish(1);
+  await fresh;
+  const before = [...f.messages];
+  const accepted = f.coordinator.lastAcceptedUsageRequests.get('react');
+  f.validation.resolve(valid);
+  await f.pending;
+  assert.deepEqual(f.messages, before);
+  assert.equal(f.scans.length, 2, 'an old invalid proof must not trigger a newer recursive retry');
+  assert.equal(f.coordinator.lastAcceptedUsageRequests.get('react'), accepted);
+  assert.equal(f.coordinator.latestUsageRequests.size, 0);
+});
+
+for (const change of ['watcher', 'identity', 'fingerprint', 'project', 'dispose']) test(`cached proof validation settles after ${change} changes`, async t => {
+  const f = await pendingCachedProof(t);
+  if (change === 'watcher') f.coordinator.invalidateProjectSource('project');
+  if (change === 'identity') f.coordinator.analysisState.invalidate('project');
+  if (change === 'fingerprint') f.controller.upgradeSource.manifestText += ' ';
+  if (change === 'project') f.state.selected = { ...f.state.selected, id: 'other' };
+  if (change === 'dispose') f.coordinator.dispose();
+  f.validation.resolve(true);
+  await f.pending;
+  assert.equal(f.count('usage-result'), 0);
+  assert.equal(f.count('usage-error'), change === 'dispose' ? 0 : 1, 'watcher errors are not duplicated');
+  if (change !== 'dispose') assert.equal(f.messages.at(-1).error.code, 'STALE_SOURCE');
+  assert.equal(f.coordinator.latestUsageRequests.size, 0);
+});
+
+for (const outcome of ['result', 'missing', 'cancelled']) test(`an invalid cached proof rescans under its original request and ends in ${outcome}`, async t => {
+  const f = await pendingCachedProof(t);
+  const request = f.coordinator.usageRequestSequence;
+  if (outcome === 'missing') {
+    const startScan = f.coordinator.startScan.bind(f.coordinator);
+    f.coordinator.startScan = input => {
+      const scan = startScan(input);
+      scan.promise = scan.promise.then(() => new Map());
+      return scan;
+    };
+  }
+  f.validation.resolve(false);
+  await until(() => f.scans.length === 2);
+  assert.equal(f.coordinator.latestUsageRequests.get('react'), request);
+  assert.equal(f.coordinator.usageRequestSequence, request, 'revalidation must not allocate a new request');
+  if (outcome === 'cancelled') f.coordinator.handleCancel();
+  await f.finish(1);
+  await f.pending;
+  assert.deepEqual(f.messages.map(m => m.status), ['usage-analyzing', outcome === 'result' ? 'usage-result' : 'usage-error']);
+  if (outcome === 'result') assert.equal(f.messages.at(-1).analysis.fromCache, false);
+  if (outcome === 'missing') assert.match(f.messages.at(-1).error.message, /did not return a result/);
+  if (outcome === 'cancelled') assert.equal(f.messages.at(-1).error.code, 'CANCELLED');
+  assert.equal(f.coordinator.latestUsageRequests.size, 0);
+  assert.equal(f.coordinator.foregroundOperations.isClaimed(), false);
+});
+
+test('a busy refusal after cached proof failure preserves the existing request owner', async t => {
+  const f = fixture(t);
+  const initial = f.coordinator.handleWhereUsed({ package: 'react' });
+  await f.finish(0);
+  await initial;
+  const identity = f.coordinator.identityFor(f.controller, f.state.selected);
+  const cached = f.coordinator.analysisState.get('project', 'react', identity);
+  retainOutsideConfigProof(cached.result, new OutsideConfigProof(async () => false));
+  const first = f.coordinator.handleWhereUsed({ package: 'react' }, true);
+  await until(() => f.scans.length === 2);
+  const owner = f.coordinator.latestUsageRequests.get('react');
+  await f.coordinator.handleWhereUsed({ package: 'react' });
+  assert.equal(f.messages.at(-1).error.code, 'ANALYSIS_IN_PROGRESS');
+  assert.equal(f.coordinator.latestUsageRequests.get('react'), owner);
+  assert.equal(f.coordinator.lastAcceptedUsageRequests.get('react'), owner);
+  assert.equal(f.coordinator.visibleUsageProjects.get('react'), 'project');
+  await f.finish(1);
+  await first;
+  assert.equal(f.messages.at(-1).error.code, 'STALE_SOURCE', 'revoked evidence still terminates its original owner');
+  assert.equal(f.coordinator.latestUsageRequests.size, 0);
+});
 
 test('cleanup observes a held background scan and repeated clicks coalesce into one publication', async t => {
   const f = fixture(t);

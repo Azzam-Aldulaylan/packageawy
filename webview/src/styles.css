@@ -2596,10 +2596,19 @@ body.vscode-high-contrast-light .dialog-footer .button--primary:hover:not(:disab
 }
 
 .manage-modal__body {
+  display: flex;
+  flex-direction: column;
   padding: 0.95rem 1.1rem 1.05rem;
   overflow-y: auto;
   scroll-padding-block: 0.75rem 5rem;
   scrollbar-gutter: stable;
+}
+
+.manage-modal__content {
+  /* Preserve block sibling/descendant margin collapsing in every tab. The
+     flow root contains edge margins just as the padded body did previously. */
+  display: flow-root;
+  flex: 0 0 auto;
 }
 
 /*
@@ -3279,6 +3288,12 @@ body.vscode-high-contrast-light .dialog-footer .button--primary:hover:not(:disab
   margin: 0;
   color: var(--vscode-descriptionForeground);
   font-size: 0.78em;
+}
+
+.manage-modal__body > .manage-modal__footer-notes {
+  flex: 0 0 auto;
+  margin-top: auto;
+  padding-top: 0.75rem;
 }
 
 .manage-modal__footer-note-icon {
@@ -7028,7 +7043,8 @@ body.vscode-high-contrast-light .dialog-footer .button--primary:hover:not(:disab
 
 @media (max-height: 24rem) {
   .manage-modal__scroll {
-    display: block;
+    display: flex;
+    flex-direction: column;
     flex: 1 1 auto;
     min-height: 0;
     overflow-y: auto;
@@ -7037,6 +7053,7 @@ body.vscode-high-contrast-light .dialog-footer .button--primary:hover:not(:disab
   }
 
   .manage-modal__scroll .manage-modal__body {
+    flex: 1 0 auto;
     overflow: visible;
     scrollbar-gutter: auto;
   }

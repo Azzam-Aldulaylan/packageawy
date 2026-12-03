@@ -175,3 +175,58 @@ test('a pre-mutation rejection returns to review without inventing rollback work
   assert.equal(rejected.selectedActionIds.has('action-0'), true);
   assert.match(rejected.message, /No cleanup changes were made/);
 });
+
+test('reopening a completed review starts a new analysis with fresh evidence', () => {
+  const ready = state.smartCleanupReducer(analyzing(), {
+    type: 'analysis-ready',
+    requestId: 'request-1',
+    plan: plan('request-1', [recommendation(0, 'safe')]),
+  });
+  const reopened = state.smartCleanupReducer(ready, {
+    type: 'analysis-started', projectName: 'fixture', requestId: 'request-2', steps: [],
+  });
+  assert.equal(reopened.phase, 'analyzing');
+  assert.equal(reopened.requestId, 'request-2');
+  assert.equal(reopened.plan, null);
+  assert.equal(reopened.selectedActionIds.size, 0);
+  assert.equal(state.smartCleanupReducer(reopened, {
+    type: 'analysis-ready', requestId: 'request-1', plan: ready.plan,
+  }), reopened, 'old evidence cannot satisfy a new review');
+});
+
+test('passive source changes still invalidate every unexecuted cleanup review', () => {
+  const ready = state.smartCleanupReducer(analyzing(), {
+    type: 'analysis-ready', requestId: 'request-1', plan: plan('request-1', [recommendation(0, 'safe')]),
+  });
+  for (const phase of ['analyzing', 'partial', 'ready', 'confirming', 'empty', 'unsupported', 'cancelled', 'failed', 'stale']) {
+    const stale = state.smartCleanupReducer({ ...ready, phase }, { type: 'source-invalidated', message: 'Source changed.' });
+    assert.equal(stale.phase, 'stale', phase);
+    assert.equal(stale.selectedActionIds.size, 0, phase);
+    assert.equal(stale.message, 'Source changed.', phase);
+  }
+});
+
+test('passive source changes preserve cleanup execution, outcomes and recovery screens', () => {
+  const stale = { type: 'source-invalidated', message: 'Source changed.' };
+  for (const phase of ['executing', 'rolling-back', 'complete', 'incomplete', 'cancelled-rolled-back', 'unknown']) {
+    const current = { ...analyzing(), phase };
+    assert.equal(state.smartCleanupReducer(current, stale), current, phase);
+  }
+  for (const restore of [
+    { status: 'available', analysisId: 'cleanup-1' }, { status: 'restoring', analysisId: 'cleanup-1' },
+    { status: 'changed', analysisId: 'cleanup-1' }, { status: 'restored' }, { status: 'resolved' },
+    { status: 'refused', message: 'Restore refused.' },
+  ]) {
+    const current = { ...analyzing(), phase: restore.status === 'changed' ? 'stale' : 'complete', restore };
+    assert.equal(state.smartCleanupReducer(current, stale), current, restore.status);
+    assert.equal(state.smartCleanupReducer(current, {
+      type: 'backup-updated', analysisId: 'other-cleanup', outcome: 'changed',
+    }), current, 'unrelated backup updates still have no effect');
+  }
+  const complete = { ...analyzing(), phase: 'complete', result: { analysisId: 'cleanup-1' },
+    restore: { status: 'available', analysisId: 'cleanup-1' } };
+  assert.equal(state.smartCleanupReducer(complete, { type: 'restore-started', analysisId: 'other-cleanup' }), complete);
+  const changed = state.smartCleanupReducer(complete, { type: 'backup-updated', analysisId: 'cleanup-1', outcome: 'changed' });
+  assert.equal(changed.phase, 'stale', 'matching recovery updates can still invalidate the outcome');
+  assert.equal(changed.restore.status, 'changed');
+});

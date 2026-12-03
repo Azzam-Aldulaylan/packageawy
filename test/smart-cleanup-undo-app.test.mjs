@@ -39,7 +39,7 @@ const html = view => renderToStaticMarkup(createElement(SmartCleanupWorkspace, w
 const undoSections = view => view.elements().filter(element => element.type === 'section' && element.props.className === 'cleanup-undo');
 const undoButton = view => undoSections(view)[0]?.props.children.find(element => element?.type === 'button');
 
-async function completedCleanup(t, hostKind, outcome = 'complete', scripts = {}) {
+async function confirmedCleanup(t, hostKind, scripts = {}) {
   const project = await makeProject(t), view = appHarness(t);
   const manifest = JSON.parse(await readFile(project.manifestPath, 'utf8'));
   await writeFile(project.manifestPath, JSON.stringify({ ...manifest, scripts }));
@@ -82,6 +82,13 @@ async function completedCleanup(t, hostKind, outcome = 'complete', scripts = {})
   await f.coordinator.handleAnalyzeSmartCleanupRemove(view.sent.findLast(m => m.type === 'smart-cleanup-remove'));
   const analysisId = f.messages.findLast(m => m.status === 'remove-analysis').analysis.analysisId;
   workspace(view).props.onConfirmRemoval(analysisId); view.render();
+  assert.equal(view.sent.findLast(m => m.type === 'confirm-remove').analysisId, analysisId);
+  assert.equal(workspace(view).props.state.phase, 'executing');
+  return { f, view, project, analysisId };
+}
+
+async function completedCleanup(t, hostKind, outcome = 'complete', scripts = {}) {
+  const { f, view, project, analysisId } = await confirmedCleanup(t, hostKind, scripts);
   if (outcome === 'conflict') {
     f.state.installExitCode = 1;
     f.state.holdInstall = () => writeFile(project.manifestPath, '{"name":"concurrent-edit","dependencies":{"left-pad":"^1.3.0"}}');
@@ -98,6 +105,78 @@ async function completedCleanup(t, hostKind, outcome = 'complete', scripts = {})
   assert.ok(workspace(view).props.state.result.metrics.length > 0);
   return { f, view, project, analysisId };
 }
+
+for (const code of ['STALE_SOURCE', 'STALE_ANALYSIS']) {
+  test(`Confirm followed by ${code} rejection leaves Smart Cleanup stale and closable in App`, async t => {
+    const { view } = await confirmedCleanup(t, 'vscode');
+    assert.match(html(view), /aria-label="Close unavailable while project files are changing"[^>]*disabled/);
+    const message = `Confirm rejected: ${code}. Analyze again.`;
+    view.event({ status: 'remove-error', package: 'react', error: { code, message } });
+    const state = workspace(view).props.state;
+    assert.equal(state.phase, 'stale');
+    assert.equal(state.execution, null);
+    assert.equal(state.selectedActionIds.size, 0);
+    assert.equal(state.message, message);
+    assert.equal(workspace(view).props.removalPreflight, null);
+    assert.equal(workspace(view).props.preflightBusy, false);
+    assert.match(html(view), /data-phase="stale"/);
+    assert.match(html(view), /aria-label="Close Smart Cleanup">/);
+    assert.match(html(view), />Analyze again<\/button>/);
+    workspace(view).props.onClose(); view.render();
+    assert.equal(workspace(view), undefined, 'Close dismisses the rejected execution');
+    view.find('Dashboard').props.onOpenSmartCleanup(); view.render();
+    assert.equal(workspace(view).props.state.phase, 'analyzing', 'the rejected execution can be analyzed again');
+  });
+}
+
+test('passive source invalidations preserve execution and its successful outcome in App', async t => {
+  const { f, view } = await confirmedCleanup(t, 'vscode');
+  const requestId = view.sent.findLast(m => m.type === 'analyze-smart-cleanup-metadata').requestId;
+  const impact = view.sent.findLast(m => m.type === 'analyze-removal-impact');
+  const passive = [
+    { status: 'cleanup-result', findings: [], analyzedAt: new Date().toISOString(), cacheExpiresAt: new Date(0).toISOString() },
+    { status: 'smart-cleanup-metadata-error', requestId, error: { code: 'STALE_SOURCE', message: 'Metadata superseded.' } },
+    { status: 'removal-impact-error', requestId: impact.requestId, packages: impact.packages,
+      error: { code: 'STALE_SOURCE', message: 'Removal evidence superseded.' } },
+    snapshot(beforeRows, 'superseded'),
+  ];
+  const executing = workspace(view).props.state;
+  for (const message of passive) {
+    view.event(message);
+    assert.equal(workspace(view).props.state, executing, message.status);
+  }
+  await f.coordinator.handleConfirmRemove(view.sent.findLast(m => m.type === 'confirm-remove'));
+  const complete = workspace(view).props.state;
+  assert.equal(complete.phase, 'complete');
+  for (const message of passive) {
+    view.event(message);
+    assert.equal(workspace(view).props.state, complete, message.status);
+  }
+  assert.match(html(view), /Cleanup done/);
+  assert.match(html(view), /Undo cleanup/);
+});
+
+test('an expired cleanup result preserves the completed outcome and backup recovery guards in App', async t => {
+  const { view, analysisId } = await completedCleanup(t, 'vscode');
+  const expired = { status: 'cleanup-result', findings: [], analyzedAt: new Date().toISOString(), cacheExpiresAt: new Date(0).toISOString() };
+  const complete = workspace(view).props.state;
+  view.event(expired);
+  assert.equal(workspace(view).props.state, complete);
+  assert.match(html(view), /Cleanup done/);
+  view.event({ status: 'smart-cleanup-backup', analysisId: 'other-cleanup', outcome: 'changed' });
+  assert.equal(workspace(view).props.state, complete);
+  view.event({ status: 'smart-cleanup-backup', analysisId, outcome: 'changed' });
+  const changed = workspace(view).props.state;
+  assert.equal(changed.phase, 'stale');
+  assert.equal(changed.restore.status, 'changed');
+  view.event(expired);
+  assert.equal(workspace(view).props.state, changed, 'source notifications preserve recovery guidance');
+  view.event({ status: 'smart-cleanup-backup', analysisId, outcome: 'restored' });
+  const restored = workspace(view).props.state;
+  assert.equal(restored.restore.status, 'restored');
+  view.event(expired);
+  assert.equal(workspace(view).props.state, restored);
+});
 
 for (const hostKind of ['vscode', 'jetbrains']) for (const scripts of [{}, { build: 'tsc', test: 'node --test' }, { 'check:custom': 'node check.js', dev: 'vite' }]) {
   test(`${hostKind} Smart Cleanup snapshots ${Object.keys(scripts).length ? 'existing unselected' : 'absent'} project scripts through App`, async t => {

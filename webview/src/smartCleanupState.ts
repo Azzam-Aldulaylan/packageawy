@@ -160,6 +160,7 @@ export type SmartCleanupAction =
   | { type: 'analysis-unsupported'; requestId: string; message: string }
   | { type: 'analysis-cancelled'; requestId: string; message: string }
   | { type: 'analysis-failed'; requestId: string; message: string }
+  | { type: 'source-invalidated'; message: string }
   | { type: 'source-stale'; message: string }
   | { type: 'operation-rejected'; message: string }
   | { type: 'toggle-category'; category: SmartCleanupCategory }
@@ -289,8 +290,19 @@ export function smartCleanupReducer(state: SmartCleanupState, action: SmartClean
       return state.phase === 'analyzing' && requestMatches(state, action.requestId)
         ? { ...state, phase: 'failed', requestId: action.requestId, message: action.message }
         : state;
+    case 'source-invalidated':
     case 'source-stale':
-      return { ...state, phase: 'stale', selectedActionIds: new Set(), message: action.message };
+      // Passive evidence invalidation must preserve execution and recovery.
+      // A terminal rejection still ends execution and allows a fresh analysis.
+      if (
+        action.type === 'source-invalidated' && (
+          state.restore !== null ||
+          state.phase === 'executing' || state.phase === 'rolling-back' ||
+          state.phase === 'complete' || state.phase === 'incomplete' ||
+          state.phase === 'cancelled-rolled-back' || state.phase === 'unknown'
+        )
+      ) return state;
+      return { ...state, phase: 'stale', execution: null, selectedActionIds: new Set(), message: action.message };
     case 'operation-rejected':
       return state.plan === null
         ? state
