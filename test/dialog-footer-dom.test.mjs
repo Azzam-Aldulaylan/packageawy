@@ -102,12 +102,111 @@ function checkFooter(document, variant = null) {
 }
 
 const analysisNote = 'Analysis does not modify your project. Registry metadata and the local package manager may be used during analysis.';
+const upgradeIdleNote = 'Checks registry and security information and may run npm or pnpm in a temporary folder. Your project files are unchanged.';
 const appliedNote = 'Changes were applied to package.json and the lockfile.';
 const restoredNote = 'Your dependency files were restored.';
 const fixPlan = { analysisId: 'fix-notes', rootPackage: row.name, currentVersion: row.current, packageManager: 'npm', outcome: 'safe',
   changes: [], files, verification: { configured: false, suggestedScriptNames: [] }, resolvedAdvisories: [], remainingAdvisories: [], introducedAdvisories: [] };
 const fixResult = { outcome: 'verified', rollback: 'not-needed', verification: 'passed', message: 'Fix finished.',
   resolvedAdvisories: [], remainingAdvisories: [], introducedAdvisories: [] };
+
+for (const [name, fields, version, tag] of [
+  ['installed', {}, '1.0.0', null],
+  ['missing from lockfile', { current: null }, '^1.0.0', 'unresolved'],
+  ['empty range', { current: null, range: '' }, '\u2014', 'unresolved'],
+  ['workspace', { current: null, range: 'workspace:*', unresolvable: 'workspace-link' }, 'workspace:*', 'workspace'],
+  ['file', { current: null, range: 'file:../shared', unresolvable: 'file' }, 'file:../shared', 'file:'],
+  ['git', { current: null, range: 'git+https://example.com/repo', unresolvable: 'git' }, 'git+https://example.com/repo', 'git'],
+  ['alias', { unresolvable: 'alias' }, '1.0.0', 'alias'],
+  ['tarball', { current: null, range: 'https://example.com/pkg.tgz', unresolvable: 'tarball' }, 'https://example.com/pkg.tgz', 'tarball'],
+  ['no lockfile', { current: null, unresolvable: 'no-lockfile' }, '^1.0.0', 'unresolved'],
+  ['empty workspace range', { current: null, range: '', unresolvable: 'workspace-link' }, '\u2014', 'workspace'],
+]) test(`Manage ${name} version is complete in the header before the Overview rows are trimmed`, t => {
+  const dom = mount(t, h(ManageDependencyModal, { ...manageProps, updateResolutionAvailable: true, row: { ...row, license: 'MIT', ...fields } }));
+  const identity = dom.document.querySelector('.manage-modal__identity');
+  const versionNode = identity.querySelector('.manage-modal__identity-name').nextElementSibling;
+  assert.equal(versionNode.textContent, tag === null ? version : `${version} ${tag}`);
+  assert.equal(versionNode.querySelector('.status-badge')?.textContent ?? null, tag);
+  assert.equal(identity.lastElementChild.textContent, 'Production');
+  const overview = dom.document.querySelector('.overview-summary-card--identity');
+  assert.deepEqual([...overview.querySelectorAll('dt')].map(node => node.textContent), ['Latest version', 'License']);
+  assert.deepEqual([...overview.querySelectorAll('dd')].map(node => node.textContent), ['2.0.0', 'MIT']);
+});
+
+for (const [fields, expected] of [[{ dev: true }, 'Development'], [{ dev: true, optional: true }, 'Optional']]) {
+  test(`Manage keeps ${expected} classification in the header`, t => {
+    const dom = mount(t, h(ManageDependencyModal, { ...manageProps, row: { ...row, ...fields } }));
+    assert.equal(dom.document.querySelector('.manage-modal__identity').lastElementChild.textContent, expected);
+    assert.equal([...dom.document.querySelectorAll('.manage-glance dt')].some(node => node.textContent === 'Type'), false);
+  });
+}
+
+for (const [disabled, loading] of [[false, false], [true, false], [false, true]]) {
+  test(`Analyze upgrade explains its scope and preserves its action with disabled=${disabled} and loading=${loading}`, t => {
+    let requested;
+    const props = { ...manageProps, activeTab: 'upgrade', upgradeDisabled: disabled,
+      upgrade: { ...upgradeState, targetVersion: '3.0.0', targetState: { phase: loading ? 'loading' : 'idle' }, onAnalyze: target => { requested = target; } } };
+    const dom = mount(t, h(ManageDependencyModal, { ...props, upgrade: { ...props.upgrade, active: true, analysis: upgrade } }));
+    dom.update(h(ManageDependencyModal, props));
+    const body = dom.document.querySelector('.manage-modal__body');
+    const notes = body.querySelector('.manage-modal__footer-notes');
+    assert.equal(body.lastElementChild, notes);
+    assert.deepEqual([...notes.children].map(node => node.textContent.trim()), [upgradeIdleNote, analysisNote]);
+    assert.ok([...notes.children].every(node => node.classList.contains('manage-modal__footer-note')));
+    assert.equal([...dom.document.querySelectorAll('p')].filter(node => node.textContent.trim() === upgradeIdleNote).length, 1);
+    assert.equal(body.querySelector('.review-panel__empty').textContent.includes(upgradeIdleNote), false);
+    assert.equal(body.querySelector('.review-panel__empty-status').textContent, 'Not analyzed yet');
+    const { footer, buttons } = checkFooter(dom.document);
+    assert.equal(footer.textContent.includes(upgradeIdleNote), false);
+    const analyze = buttons.find(button => button.textContent.trim() === 'Analyze upgrade');
+    assert.equal(analyze.disabled, disabled || loading);
+    act(() => analyze.click());
+    assert.equal(requested, disabled || loading ? undefined : '3.0.0');
+  });
+}
+
+for (const [state, patch] of [
+  ...['overview', 'vulnerabilities', 'usage', 'removal'].map(activeTab => [activeTab, { activeTab }]),
+  ['no offered upgrade', { row: { ...row, upgradeTo: null } }],
+  ['no chosen target', { upgrade: { ...upgradeState, targetVersion: null } }],
+  ['analyzing', { upgrade: { ...upgradeState, active: true } }],
+  ['busy', { upgrade: { ...upgradeState, busy: true } }],
+  ['review ready', { upgrade: { ...upgradeState, active: true, analysis: upgrade } }],
+  ['inactive analysis', { upgrade: { ...upgradeState, analysis: upgrade } }],
+  ['analysis failed', { upgrade: { ...upgradeState, active: true, error: 'Read failed.' } }],
+  ['inactive error', { upgrade: { ...upgradeState, error: 'Read failed.' } }],
+  ['upgrade result', { upgradeResult: result }],
+]) test(`Manage omits the upgrade idle note for ${state}`, t => {
+  const props = { ...manageProps, activeTab: 'upgrade', ...patch };
+  // Mark the initial review as started before exercising the requested state.
+  const dom = mount(t, h(ManageDependencyModal, { ...manageProps, activeTab: 'upgrade',
+    upgrade: { ...upgradeState, active: true, analysis: upgrade } }));
+  dom.update(h(ManageDependencyModal, props));
+  assert.equal(dom.document.querySelector('.manage-modal__body').textContent.includes(upgradeIdleNote), false);
+});
+
+test('Manage omits the upgrade idle note while automatically starting the first analysis', t => {
+  let requested;
+  const dom = mount(t, h(ManageDependencyModal, { ...manageProps, activeTab: 'upgrade',
+    upgrade: { ...upgradeState, onAnalyze: target => { requested = target; } } }));
+  assert.equal(requested, row.upgradeTo);
+  assert.equal(dom.document.querySelector('.manage-modal__body').textContent.includes(upgradeIdleNote), false);
+});
+
+test('the shorter transitive description keeps the dependency evidence and analyze control', t => {
+  let requested;
+  const transitiveRow = { ...row, upgradeTo: null, upgradeReason: null, worstSeverity: 'high',
+    advisories: [{ advisory: { id: 'GHSA-fixture', title: 'A child vulnerability', severity: 'high' }, flaggedPackage: 'child', path: [row.name, 'child'] }] };
+  const dom = mount(t, h(ManageDependencyModal, { ...manageProps, row: transitiveRow,
+    onAnalyzeRemediation: name => { requested = name; } }));
+  const card = dom.document.querySelector('.manage-action-card--transitive');
+  assert.equal(card.querySelector('.manage-action-card__description').textContent, 'Check for a safe fix to a vulnerable transitive package.');
+  assert.ok(card.textContent.includes('child'));
+  const button = [...dom.document.querySelectorAll('button')].find(node => node.textContent.trim() === 'Check transitive fixes');
+  assert.equal(button.disabled, false);
+  act(() => button.click());
+  assert.equal(requested, row.name);
+});
 
 for (const activeTab of ['overview', 'vulnerabilities', 'usage', 'upgrade', 'removal']) {
   for (const [state, patch, note, hiddenTabs] of [

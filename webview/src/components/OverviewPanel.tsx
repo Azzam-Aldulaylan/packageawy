@@ -7,7 +7,6 @@ import type { TransitiveRemediationUiState as LegacyTransitiveRemediationUiState
 import { hasEligibleTransitiveFix, resolveActionState } from '../../../src/host/upgradeAction.js';
 import { remediationPlanFromState } from '../transitiveRemediationState.js';
 import type { TransitiveFixUiState } from '../transitiveRemediationState.js';
-import { CLASSIFICATION_LABEL, classificationOf } from '../dependencyClassification.js';
 import {
   IconAlertTriangle,
   IconCheck,
@@ -25,7 +24,6 @@ import type { ManageTabId } from './ManageDependencyModal.js';
 import { DirectionalButton } from './DirectionalButton.js';
 import { SeverityBadge } from './SeverityBadge.js';
 import { TransitiveFixReview } from './TransitiveFixReview.js';
-import { CurrentVersionCell } from './VersionCell.js';
 import { UpdateVersionWarning } from './UpdateVersionWarning.js';
 import { patchedVersionText } from './VulnerabilityCard.js';
 import type { OpenAdvisoryHandler } from './VulnerabilityCard.js';
@@ -316,7 +314,7 @@ function TransitiveFixCard({
       icon={<IconRoute />}
       tone="transitive"
       title="Check transitive fixes"
-      description="Check whether a vulnerable transitive package can be resolved to a fixed version without an unsafe direct change."
+      description="Check for a safe fix to a vulnerable transitive package."
     >
       <TransitiveFixReview
         rootPackage={row.name}
@@ -498,11 +496,7 @@ export function OverviewPanel({
             Package overview
           </h3>
           <dl className="manage-glance">
-            <GlanceRow label="Version">
-              <CurrentVersionCell row={row} />
-            </GlanceRow>
             <GlanceRow label="Latest version">{updateResolutionAvailable ? row.latest ?? '—' : 'Unavailable'}</GlanceRow>
-            <GlanceRow label="Type">{CLASSIFICATION_LABEL[classificationOf(row)]}</GlanceRow>
             <GlanceRow label="License">{row.license ?? '—'}</GlanceRow>
           </dl>
         </section>

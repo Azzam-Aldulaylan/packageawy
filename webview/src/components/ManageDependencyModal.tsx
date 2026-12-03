@@ -42,6 +42,7 @@ import { UsageReferencesPanel } from './UsageReferencesPanel.js';
 import type { UsageRequestState } from './UsageReferencesPanel.js';
 import { VulnerabilitiesPanel } from './VulnerabilitiesPanel.js';
 import { DirectionalButton } from './DirectionalButton.js';
+import { CurrentVersionCell } from './VersionCell.js';
 
 export type ManageTabId = 'overview' | 'vulnerabilities' | 'usage' | 'upgrade' | 'removal';
 
@@ -582,6 +583,11 @@ export function ManageDependencyModal({
   const showFooterNote = !showResultFooter &&
     !(activeTab === 'upgrade' && upgrade.analysis !== null) &&
     !(activeTab === 'removal' && removal.analysis !== null && removalRun === null);
+  // Match the idle review with a target, including the shell's automatic start.
+  const showUpgradeIdleNote = activeTab === 'upgrade' && upgradeResult === null &&
+    !upgrade.active && !startingUpgradeReview && !upgrade.busy &&
+    upgrade.analysis === null && upgrade.error === null &&
+    row.upgradeTo !== null && upgrade.targetVersion !== null;
   const upgradeOwnsNavigation = activeTab === 'upgrade' && upgradeResult === null &&
     (upgrade.active || startingUpgradeReview) && upgrade.targetVersion !== null;
 
@@ -613,7 +619,7 @@ export function ManageDependencyModal({
                 <div className="manage-modal__identity">
                   <PackageIcon name={row.name} />
                   <span className="manage-modal__identity-name">{row.name}</span>
-                  <StatusBadge label={row.current ?? row.range} />
+                  <span><CurrentVersionCell row={row} /></span>
                   <StatusBadge label={CLASSIFICATION_LABEL[classificationOf(row)]} tone="accent" />
                 </div>
                 {row.description !== undefined ? (
@@ -683,12 +689,21 @@ export function ManageDependencyModal({
           >
             <DependencyChangeStatus />
             {content}
-            {!showFooterNote || footerNote === null ? null : (
-              <p className="manage-modal__footer-note">
-                <IconShield className="manage-modal__footer-note-icon" aria-hidden="true" />
-                {footerNote}
-              </p>
-            )}
+            {showUpgradeIdleNote || (showFooterNote && footerNote !== null) ? (
+              <div className="manage-modal__footer-notes">
+                {showUpgradeIdleNote ? (
+                  <p className="manage-modal__footer-note">
+                    Checks registry and security information and may run npm or pnpm in a temporary folder. Your project files are unchanged.
+                  </p>
+                ) : null}
+                {showFooterNote && footerNote !== null ? (
+                  <p className="manage-modal__footer-note">
+                    <IconShield className="manage-modal__footer-note-icon" aria-hidden="true" />
+                    {footerNote}
+                  </p>
+                ) : null}
+              </div>
+            ) : null}
           </div>
 
         </div>

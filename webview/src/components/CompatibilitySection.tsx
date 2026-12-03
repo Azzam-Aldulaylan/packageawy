@@ -6,9 +6,19 @@ import { compatibilityOutcomeDisplay, resolverOutcomeDisplay } from '../../../sr
 import { dependencyWarningCount } from '../../../src/host/upgradeReviewDecision.js';
 import type { CompatibilityFinding, UpgradeAnalysisCompatibility } from '../../../src/host/webviewProtocol.js';
 import { IconRoute } from '../icons.js';
+import { packageManagerCheckLead } from '../packageManagerCheckCopy.js';
 import { OutcomeStatus } from './OutcomeStatus.js';
 
 const DEFAULT_VISIBLE_CAP = 3;
+
+function PackageManagerCheckDetails({ explanation }: { explanation: string }): ReactElement {
+  return (
+    <details>
+      <summary>Package manager check details</summary>
+      <p>{explanation}</p>
+    </details>
+  );
+}
 
 function FindingItem({ finding, context }: { finding: CompatibilityFinding; context: { package: string; currentVersion: string } }): ReactElement {
   const copy = findingCopy(finding, context);
@@ -59,15 +69,27 @@ export function CompatibilityFindings({
   const hiddenCount = compatibility.findings.length - visible.length;
   const resolver = compatibility.resolverVerification;
   const resolverNeedsReview = resolver?.status === 'warning' || resolver?.status === 'conflict';
+  const resolverLead = resolver === undefined ? null : packageManagerCheckLead(resolver);
+  // npm appends coverage after the sanitized diagnostic; only that suffix belongs in details.
+  const coverageStart = resolver?.completeness === 'partial'
+    ? resolver.explanation.lastIndexOf(' Checked with this package.json') : -1;
   const resolverItem = resolver === undefined ? null : (
     <OutcomeStatus
       label={resolver.code === 'RESOLUTION_PARTIAL' ? 'Package manager check was partial'
         : resolver.status === 'warning' ? `Warning: ${resolverOutcomeDisplay(resolver.status).label}` : resolverOutcomeDisplay(resolver.status).label}
       className={resolverOutcomeDisplay(resolver.status).className}
       detail={resolverNeedsReview
-        ? <>{resolver.explanation} Review the package manager findings before upgrading.</>
+        ? coverageStart >= 0
+          ? <>
+              <span className="finding__line">{resolver.explanation.slice(0, coverageStart)} Review the package manager findings before upgrading.</span>
+              <PackageManagerCheckDetails explanation={resolver.explanation.slice(coverageStart + 1)} />
+            </>
+          : <>{resolver.explanation} Review the package manager findings before upgrading.</>
         : resolver.status === 'unknown'
-          ? (resolver.completeness === 'partial' ? resolver.explanation : 'Static checks completed, but npm/pnpm verification was unavailable.')
+          ? <>
+              <span className="finding__line">{resolverLead}</span>
+              <PackageManagerCheckDetails explanation={resolver.explanation} />
+            </>
           : `${resolver.packageManager} resolved the proposed dependency tree.`}
     />
   );
