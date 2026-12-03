@@ -19,7 +19,7 @@ globalThis.acquireVsCodeApi = () => ({ postMessage: m => sent.push(m), getState(
 globalThis.window = { addEventListener: (type, fn) => listeners.set(type, fn), removeEventListener() {}, setInterval: () => 1, clearInterval() {}, setTimeout: () => 1, clearTimeout() {} };
 globalThis.requestAnimationFrame = () => 1;
 globalThis.cancelAnimationFrame = () => {};
-globalThis.document = { body: { dataset: {} } };
+globalThis.document = { body: { dataset: {} }, visibilityState: 'visible', addEventListener() {}, removeEventListener() {} };
 const bundle = await build({ stdin: { resolveDir: process.cwd(), loader: 'tsx', contents: `
   export { App } from './webview/src/App.tsx';
   export { DependencyChangeContext, DependencyChangeStatus } from './webview/src/components/DependencyChangeStatus.tsx';

@@ -20,8 +20,6 @@ import * as vscode from 'vscode';
 import { DashboardPanel } from '../../dashboardPanel.js';
 import { OPEN_MANIFEST_UNAVAILABLE_MESSAGE, resolveManifestTarget } from '../../openManifestTarget.js';
 import type { HostPlatform, WebviewChannel } from '../hostPlatform.js';
-import { runtimeFailureLine } from '../../../core/diagnostics.js';
-import { fireAndForget } from '../../../core/fireAndForget.js';
 
 const VIEW_TYPE = 'packageawy';
 const TITLE = 'Packageawy';
@@ -68,15 +66,9 @@ function buildHtml(webview: vscode.Webview, extensionUri: vscode.Uri, performanc
 </html>`;
 }
 
-function createChannel(panel: vscode.WebviewPanel, context: vscode.ExtensionContext, platform: HostPlatform): WebviewChannel {
+export function createChannel(panel: vscode.WebviewPanel, context: vscode.ExtensionContext): WebviewChannel {
   return {
-    postMessage: (message) => {
-      // Straight to the log, never back through the webview: reporting a
-      // broken channel over that same channel would only fail again.
-      fireAndForget(panel.webview.postMessage(message), (error) => {
-        platform.log?.(runtimeFailureLine('webview-delivery', error));
-      });
-    },
+    postMessage: (message) => panel.webview.postMessage(message),
     onDidReceiveMessage: (listener) => panel.webview.onDidReceiveMessage(listener, null, context.subscriptions),
     onDidDispose: (listener) => panel.onDidDispose(listener, null, context.subscriptions),
     reveal: () => panel.reveal(vscode.ViewColumn.One),
@@ -176,7 +168,7 @@ export function showDashboard(context: vscode.ExtensionContext, platform: HostPl
   panel.webview.html = buildHtml(panel.webview, context.extensionUri, performanceDebug, Date.now());
   watchDevBuild(panel, context, performanceEnabled);
 
-  DashboardPanel.create(platform, createChannel(panel, context, platform), {
+  DashboardPanel.create(platform, createChannel(panel, context), {
     extensionVersion: String(context.extension.packageJSON['version'] ?? 'unknown'),
     integrationTestMode,
     speculativeStartup: true,
