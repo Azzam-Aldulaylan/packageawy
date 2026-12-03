@@ -22,7 +22,7 @@ globalThis.__updateWarningHooks = hooks;
 globalThis.acquireVsCodeApi = () => ({ postMessage() {}, getState() {}, setState() {} });
 let receive;
 globalThis.window = { addEventListener: (event, listener) => { if (event === 'message') receive = listener; }, removeEventListener() {} };
-globalThis.document = { body: { dataset: {} } };
+globalThis.document = { body: { dataset: {} }, visibilityState: 'visible', addEventListener() {}, removeEventListener() {} };
 const require = createRequire(import.meta.url);
 const reactUrl = pathToFileURL(require.resolve('react')).href;
 const bundle = await build({ entryPoints: ['webview/src/App.tsx'], bundle: true, write: false, format: 'esm', platform: 'browser',

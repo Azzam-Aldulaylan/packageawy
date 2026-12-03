@@ -216,7 +216,8 @@ export interface HostPlatform {
 
 /** The dashboard's message channel to the webview. */
 export interface WebviewChannel {
-  postMessage(message: unknown): void;
+  /** True means posted to the transport. It is not a render acknowledgement. */
+  postMessage(message: unknown): boolean | PromiseLike<boolean>;
   onDidReceiveMessage(listener: (message: unknown) => void): Disposable;
   onDidDispose(listener: () => void): Disposable;
   reveal(): void;

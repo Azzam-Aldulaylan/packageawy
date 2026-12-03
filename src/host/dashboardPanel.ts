@@ -278,7 +278,7 @@ export class DashboardPanel {
           endSerialization({ status: message.status, bytes: Buffer.byteLength(serialized) });
           performance.finish({ status: message.status });
         }
-        this.channel.postMessage(message);
+        fireAndForget(this.postWebviewMessage(message), this.onBackgroundError('webview-delivery', false));
         if (cancelsRecoveryPaint) this.scheduleRecoveryInspection();
         else if ('data' in message) {
           if (this.recoveryInspectionAttempts > 0) this.scheduleRecoveryInspection();
@@ -692,6 +692,11 @@ export class DashboardPanel {
     if (this.integrationTestMessages.length > MAX_INTEGRATION_TEST_MESSAGES) {
       this.integrationTestMessages.splice(0, this.integrationTestMessages.length - MAX_INTEGRATION_TEST_MESSAGES);
     }
+  }
+
+  private async postWebviewMessage(message: HostToWebviewMessage): Promise<void> {
+    const posted = await this.channel.postMessage(message);
+    if (posted === false) throw new Error('The webview did not accept the message.');
   }
 
   private async handleMessage(message: WebviewToHostMessage): Promise<void> {

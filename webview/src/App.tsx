@@ -1564,6 +1564,7 @@ export function App(): ReactElement {
     if (message === undefined || !('data' in message)) return;
     const measure = !initialRenderMeasured.current && initialRenderStartedAt.current !== null;
     return trackSnapshotRender(message.data.generatedAt, measure ? () => {
+      if (initialRenderMeasured.current) return;
       const durationMs = performance.now() - (initialRenderStartedAt.current ?? performance.now());
       initialRenderMeasured.current = true;
       console.debug('Packageawy webview initial render', {

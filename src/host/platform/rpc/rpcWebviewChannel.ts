@@ -15,9 +15,11 @@ export class RpcWebviewChannel implements WebviewChannel {
     return this.disposed;
   }
 
-  postMessage(message: unknown): void {
-    if (this.disposed) return;
+  postMessage(message: unknown): boolean {
+    if (this.disposed) return false;
     this.connection.sendNotification(Methods.webviewPostMessage, { message });
+    // RPC notifications have no client delivery receipt.
+    return true;
   }
 
   onDidReceiveMessage(listener: (message: unknown) => void): Disposable {

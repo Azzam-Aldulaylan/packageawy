@@ -15,7 +15,7 @@ const bundle = await build({
 });
 
 /** Executes the real App and its effects. Child props stay inspectable as React elements. */
-export function appHarness(t) {
+export function appHarness(t, options = {}) {
   let cursor = 0, dirty = false, tree, reloads = 0;
   const slots = [], effects = [], sent = [], listeners = new Map();
   const frames = new Map();
@@ -57,13 +57,22 @@ export function appHarness(t) {
   };
   const module = { exports: {} };
   const warnings = [];
+  const document = {
+    body: { dataset: {} }, visibilityState: 'visible',
+    addEventListener: (name, listener) => listeners.set(name, listener),
+    removeEventListener: name => listeners.delete(name),
+  };
   const context = vm.createContext({
     module, exports: module.exports, require, __react: { ...React, ...hooks },
     requestAnimationFrame: callback => { frames.set(++frameId, callback); return frameId; },
     cancelAnimationFrame: id => frames.delete(id),
-    window, document: { body: { dataset: {} } }, performance, setTimeout, clearTimeout,
+    window, document, performance: options.performance ?? performance,
+    setTimeout: options.setTimeout ?? setTimeout, clearTimeout: options.clearTimeout ?? clearTimeout,
     console: { ...console, warn: (...args) => warnings.push(args) },
-    acquireVsCodeApi: () => ({ postMessage: message => sent.push(message), getState() {}, setState() {} }),
+    acquireVsCodeApi: () => ({ postMessage(message) {
+      options.postMessage?.(message);
+      sent.push(message);
+    }, getState() {}, setState() {} }),
   });
   vm.runInContext(bundle.outputFiles[0].text, context);
   function render() {
@@ -91,6 +100,7 @@ export function appHarness(t) {
   }
   return {
     sent, warnings, window, render, unmount, elements: () => collect(tree),
+    visibility(state) { document.visibilityState = state; listeners.get('visibilitychange')?.(); },
     get tree() { return tree; }, get reloads() { return reloads; },
     find: name => collect(tree).find(element => element.type?.name === name),
     event(data, props = {}) { listeners.get('message')({ data, origin: '', source: null, ...props }); render(); },
