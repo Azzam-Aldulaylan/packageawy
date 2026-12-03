@@ -832,7 +832,7 @@ test('an install that exits before VS Code says it started still settles the cha
     isDisposed: () => false,
     reloadFinalState: async () => {},
     flushDeferredChanges: async () => {},
-    smartCleanupRemovalEvidence: () => ({ isCurrent: () => true }),
+    smartCleanupRemovalEvidence: () => ({ isCurrent: () => true, revalidate: async () => true }),
     loadProject: read,
     changesPaused: () => false,
   });

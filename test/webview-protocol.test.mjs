@@ -2306,3 +2306,19 @@ test('Undo errors validate the request identity without changing ordinary remova
   }
   for (const undoId of ['', null, true, 1, [], {}]) assert.equal(isHostToWebviewMessage({ ...message, undoId }), false);
 });
+
+test('cleanup review IDs survive the request and every reply validation boundary', () => {
+  const request = { type: 'analyze-cleanup', requestId: 'review-2' };
+  const replies = [
+    { status: 'cleanup-analyzing', scanned: 0, total: 10 },
+    { status: 'cleanup-result', findings: [], analyzedAt: 'now', cacheExpiresAt: 'later' },
+    { status: 'cleanup-error', error: { code: 'CANCELLED', message: 'Cancelled' } },
+  ];
+  assert.equal(isWebviewToHostMessage(request), true);
+  for (const requestId of ['', null, 12]) assert.equal(isWebviewToHostMessage({ ...request, requestId }), false);
+  for (const reply of replies) {
+    assert.equal(isHostToWebviewMessage(reply), true, 'background replies have no review ID');
+    assert.equal(isHostToWebviewMessage({ ...reply, requestId: 'review-2' }), true);
+    for (const requestId of ['', null, 12]) assert.equal(isHostToWebviewMessage({ ...reply, requestId }), false);
+  }
+});

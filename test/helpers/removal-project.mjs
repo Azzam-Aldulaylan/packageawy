@@ -105,7 +105,7 @@ export function makeCoordinator(project, hooks = {}) {
     isDisposed: () => false,
     reloadFinalState: async () => {},
     flushDeferredChanges: async () => {},
-    smartCleanupRemovalEvidence: () => ({ isCurrent: () => true }),
+    smartCleanupRemovalEvidence: () => ({ isCurrent: () => true, revalidate: async () => true }),
     loadProject: read,
     changesPaused: () => state.paused,
     ...hooks,

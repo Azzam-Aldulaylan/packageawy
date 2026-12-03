@@ -191,12 +191,14 @@ export type TransactionReason =
   | 'install-failed'
   | 'cancelled'
   | 'snapshot-failed'
+  | 'pre-mutation-refused'
   | 'manifest-stage-failed'
   | 'file-stage-failed';
 
 export interface UpgradeTransactionResult {
   completion: TransactionCompletion;
   reason: TransactionReason;
+  refusal?: { code: string; message: string };
   snapshot: SnapshotResult;
   manifestStage: ManifestStageResult;
   /** Results for exact non-manifest files staged by the host, in input order. */
@@ -253,6 +255,8 @@ export interface UpgradeTransactionOptions {
    * lets a restore write a file the package manager no longer owns.
    */
   beforeRestore?: () => Promise<string | null>;
+  /** Awaited after snapshotting and before staging or install dispatch. */
+  beforeMutation?: () => Promise<{ code: string; message: string } | null>;
   signal?: AbortSignal;
 }
 
@@ -728,6 +732,10 @@ async function executeTransaction(
     };
   }
   const snapshotResult: SnapshotResult = { status: 'succeeded', paths };
+  const refusal = await options.beforeMutation?.();
+  if (refusal != null) {
+    return { completion: 'not-started', reason: 'pre-mutation-refused', refusal, snapshot: snapshotResult, ...notRun };
+  }
 
   // Cancellation before the mutating command is a clean stop: nothing needs
   // restoration because this transaction has not changed a file yet.

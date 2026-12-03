@@ -858,7 +858,7 @@ export type HostToWebviewMessage =
   /** `package`'s usage analysis failed or was cancelled. */
   | { status: 'usage-error'; package: string; error: ProtocolError }
   /** A full "Analyze cleanup" run (every direct dependency) is in progress: the only genuinely-observable progress signal this produces is files scanned so far. */
-  | { status: 'cleanup-analyzing'; scanned: number; total: number }
+  | { status: 'cleanup-analyzing'; requestId?: string; scanned: number; total: number }
   /**
    * A batched removal-impact preview (single package, from the Manage
    * dependency modal, or the whole bulk-remove review-step selection) is in
@@ -877,9 +877,9 @@ export type HostToWebviewMessage =
    * summary itself via the same `summarizeHygieneFindings` the host uses,
    * rather than trusting two independently-computed counts to agree.
    */
-  | { status: 'cleanup-result'; findings: DependencyFinding[]; analyzedAt: string; cacheExpiresAt: string }
+  | { status: 'cleanup-result'; requestId?: string; findings: DependencyFinding[]; analyzedAt: string; cacheExpiresAt: string }
   /** The cleanup run failed or was cancelled before producing a result. */
-  | { status: 'cleanup-error'; error: ProtocolError }
+  | { status: 'cleanup-error'; requestId?: string; error: ProtocolError }
   /** Exact installed-version registry metadata is fetched lazily for Smart Cleanup. */
   | { status: 'smart-cleanup-metadata-analyzing'; requestId: string; completed: number; total: number }
   | {
@@ -1045,8 +1045,8 @@ export type WebviewToHostMessage =
   | { type: 'where-used'; package: string }
   /** Explicitly bypasses the session usage cache for one package. */
   | { type: 'reanalyze-usage'; package: string }
-  /** On-demand usage scan across every direct dependency at once. See usageCoordinator.ts's handleAnalyzeCleanup. No payload: there is nothing for the webview to choose here either. */
-  | { type: 'analyze-cleanup' }
+  /** On-demand usage scan across every direct dependency at once. See usageCoordinator.ts's handleAnalyzeCleanup. Optional requestId correlates a Smart Cleanup review; dashboard/background analysis has no review ID. */
+  | { type: 'analyze-cleanup'; requestId?: string }
   /** Lazy, exact-version deprecation metadata for the dedicated Smart Cleanup workspace. */
   | { type: 'analyze-smart-cleanup-metadata'; requestId: string }
   | { type: 'cancel-smart-cleanup-metadata'; requestId: string }
@@ -1335,10 +1335,11 @@ export function isWebviewToHostMessage(value: unknown): value is WebviewToHostMe
   if (type === 'analyze-remediation' || type === 'where-used' || type === 'reanalyze-usage') {
     return hasOnlyKeys(value, ['type', 'package']) && isNonEmptyString(value['package']);
   }
-  if (
-    type === 'analyze-cleanup' ||
-    type === 'cancel-usage-analysis'
-  ) {
+  if (type === 'analyze-cleanup') {
+    return hasOnlyKeys(value, ['type', 'requestId']) &&
+      (value['requestId'] === undefined || isNonEmptyString(value['requestId']));
+  }
+  if (type === 'cancel-usage-analysis') {
     return hasOnlyKeys(value, ['type']);
   }
   if (
@@ -2665,7 +2666,8 @@ export function isHostToWebviewMessage(value: unknown): value is HostToWebviewMe
   }
   if (status === 'cleanup-analyzing') {
     return (
-      hasOnlyKeys(value, ['status', 'scanned', 'total']) &&
+      hasOnlyKeys(value, ['status', 'requestId', 'scanned', 'total']) &&
+      (value['requestId'] === undefined || isNonEmptyString(value['requestId'])) &&
       typeof value['scanned'] === 'number' &&
       typeof value['total'] === 'number'
     );
@@ -2673,7 +2675,8 @@ export function isHostToWebviewMessage(value: unknown): value is HostToWebviewMe
   if (status === 'cleanup-result') {
     const findings = value['findings'];
     return (
-      hasOnlyKeys(value, ['status', 'findings', 'analyzedAt', 'cacheExpiresAt']) &&
+      hasOnlyKeys(value, ['status', 'requestId', 'findings', 'analyzedAt', 'cacheExpiresAt']) &&
+      (value['requestId'] === undefined || isNonEmptyString(value['requestId'])) &&
       Array.isArray(findings) &&
       findings.every(isDependencyFinding) &&
       typeof value['analyzedAt'] === 'string' &&
@@ -2681,7 +2684,8 @@ export function isHostToWebviewMessage(value: unknown): value is HostToWebviewMe
     );
   }
   if (status === 'cleanup-error') {
-    return hasOnlyKeys(value, ['status', 'error']) && isProtocolError(value['error']);
+    return hasOnlyKeys(value, ['status', 'requestId', 'error']) &&
+      (value['requestId'] === undefined || isNonEmptyString(value['requestId'])) && isProtocolError(value['error']);
   }
   if (status === 'smart-cleanup-metadata-analyzing') {
     const completed = value['completed'];

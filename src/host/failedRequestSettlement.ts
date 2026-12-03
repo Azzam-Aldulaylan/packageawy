@@ -67,7 +67,7 @@ export function failedRequestSettlement(
     case 'reanalyze-usage':
       return { status: 'usage-error', package: message.package, error: failed };
     case 'analyze-cleanup':
-      return { status: 'cleanup-error', error: failed };
+      return { status: 'cleanup-error', ...(message.requestId === undefined ? {} : { requestId: message.requestId }), error: failed };
     case 'analyze-smart-cleanup-metadata':
       return { status: 'smart-cleanup-metadata-error', requestId: message.requestId, error: failed };
     case 'analyze-removal-impact':

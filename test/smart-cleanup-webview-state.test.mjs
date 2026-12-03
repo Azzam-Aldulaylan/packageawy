@@ -175,29 +175,3 @@ test('a pre-mutation rejection returns to review without inventing rollback work
   assert.equal(rejected.selectedActionIds.has('action-0'), true);
   assert.match(rejected.message, /No cleanup changes were made/);
 });
-
-test('a completed review is reusable only for the same fresh project snapshot', () => {
-  const ready = state.smartCleanupReducer(analyzing(), {
-    type: 'analysis-ready',
-    requestId: 'request-1',
-    plan: plan('request-1', [recommendation(0, 'safe')]),
-  });
-  const cache = {
-    projectKey: 'workspace\0package.json',
-    dashboardGeneratedAt: '2026-08-29T10:00:00.000Z',
-    expiresAt: 10_000,
-  };
-  assert.equal(state.smartCleanupReviewIsReusable(ready, cache, {
-    projectKey: cache.projectKey,
-    dashboardGeneratedAt: cache.dashboardGeneratedAt,
-  }, 9_999), true);
-  assert.equal(state.smartCleanupReviewIsReusable(ready, cache, {
-    projectKey: cache.projectKey,
-    dashboardGeneratedAt: '2026-08-29T10:01:00.000Z',
-  }, 9_999), false);
-  assert.equal(state.smartCleanupReviewIsReusable(ready, cache, {
-    projectKey: cache.projectKey,
-    dashboardGeneratedAt: cache.dashboardGeneratedAt,
-  }, 10_000), false);
-  assert.equal(state.SMART_CLEANUP_REVIEW_CACHE_MS, 60 * 60_000);
-});

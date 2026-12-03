@@ -70,6 +70,8 @@ import {
   USAGE_ANALYSIS_REUSE_MS,
   type UsageSourceIdentity,
 } from './usageAnalysisState.js';
+import { outsideConfigProofs, revalidateOutsideConfigProofs } from './outsideConfigProof.js';
+import type { OutsideConfigProof } from './outsideConfigProof.js';
 import { UsageReferenceStore } from './usageReferenceStore.js';
 
 /**
@@ -146,6 +148,8 @@ export interface UsageCoordinatorOptions {
   performanceEnabled?(): boolean;
   /** Whether the panel-wide upgrade/remove mutation lock is held. See requestBackgroundUsageRefresh. */
   isUpgradeBusy?(): boolean;
+  outsideConfigFileSystem?: import('./outsideConfigProof.js').OutsideConfigFileSystem;
+  outsideConfigLimits?: import('./outsideConfigProof.js').OutsideConfigLimits;
 }
 
 export const USAGE_CACHE_TTL_MS = USAGE_ANALYSIS_REUSE_MS;
@@ -169,6 +173,7 @@ interface ForegroundUsageConsumerValue {
 type ForegroundUsageConsumer = import('./usageAnalysisState.js').ForegroundUsageOperation<ForegroundUsageConsumerValue>;
 
 interface CleanupRequest {
+  requestId: string | undefined;
   cancelled: boolean;
   superseded: boolean;
   promise: Promise<boolean>;
@@ -182,6 +187,7 @@ interface PendingBackgroundRequest {
 }
 
 interface AnalyzeCleanupOptions {
+  requestId?: string;
   background?: boolean;
   controller?: DashboardController;
   pendingRequest?: PendingBackgroundRequest;
@@ -208,6 +214,8 @@ export class UsageAnalysisCoordinator {
     selectablePackages: ReadonlySet<string>;
     identity: UsageSourceIdentity;
     ready: boolean;
+    proofs?: readonly OutsideConfigProof[];
+    expiresAt?: number;
   } | undefined;
   /** Registered before the first await so cancel can terminate even controller/project lookup races. */
   private activeRemovalImpactRequest: {
@@ -389,7 +397,7 @@ export class UsageAnalysisCoordinator {
   smartCleanupRemovalEvidence(
     requestId: string,
     packages: readonly string[]
-  ): { isCurrent(): boolean } | null {
+  ): { isCurrent(): boolean; revalidate(): Promise<boolean> } | null {
     const visible = this.visibleRemovalImpact;
     const selected = this.options.getSelectedProject();
     if (
@@ -406,18 +414,51 @@ export class UsageAnalysisCoordinator {
     ) return null;
 
     const captured = visible;
+    const isCurrent = (): boolean => {
+      const current = this.visibleRemovalImpact;
+      return !this.disposed && !this.options.isDisposed() &&
+        current === captured && current.ready && (captured.expiresAt === undefined || Date.now() < captured.expiresAt) &&
+        this.options.getSelectedProject()?.id === captured.projectId &&
+        this.isCurrent(captured.projectId, captured.identity) &&
+        usageSourceIdentitiesMatch(current.identity, captured.identity);
+    };
     return {
-      isCurrent: () => {
-        const current = this.visibleRemovalImpact;
-        return (
-          current === captured &&
-          current.ready &&
-          this.options.getSelectedProject()?.id === captured.projectId &&
-          this.isCurrent(captured.projectId, captured.identity) &&
-          usageSourceIdentitiesMatch(current.identity, captured.identity)
-        );
+      isCurrent,
+      revalidate: async () => {
+        const valid = await revalidateOutsideConfigProofs(captured.proofs ?? [], isCurrent);
+        if (!valid && isCurrent()) this.revokeOutsideAuthority(captured.projectId);
+        return valid && isCurrent();
       },
     };
+  }
+
+  private revokeOutsideAuthority(projectId: string): void {
+    this.analysisState.invalidate(projectId);
+    this.lastProjectAnalysis.delete(projectId);
+    if (this.visibleRemovalImpact?.projectId === projectId) this.visibleRemovalImpact = undefined;
+    this.referenceStore.clear();
+  }
+
+  private async validatedComplete(
+    projectId: string,
+    packageNames: readonly string[],
+    identity: UsageSourceIdentity,
+    current: () => boolean,
+    performance?: ReturnType<typeof createPerformanceSession>
+  ): Promise<{ entries: ReturnType<UsageAnalysisState['getComplete']>; revoked: boolean }> {
+    const cached = this.analysisState.getComplete(projectId, packageNames, identity);
+    if (cached === undefined) return { entries: undefined, revoked: false };
+    const retained = (): boolean => current() && [...cached].every(([name, entry]) =>
+      this.analysisState.get(projectId, name, identity) === entry);
+    const endProof = performance?.start('outside config validation');
+    const valid = await revalidateOutsideConfigProofs(outsideConfigProofs([...cached.values()].map(entry => entry.result)), retained);
+    endProof?.();
+    if (!current()) return { entries: undefined, revoked: false };
+    if (!valid) {
+      this.revokeOutsideAuthority(projectId);
+      return { entries: undefined, revoked: true };
+    }
+    return { entries: cached, revoked: false };
   }
 
   private startScan(input: {
@@ -443,6 +484,12 @@ export class UsageAnalysisCoordinator {
       progressSubscribers,
       promise: Promise.resolve(new Map<string, DependencyUsageResult>()),
     } satisfies ActiveUsageScan;
+    const currentScan = (): boolean => !this.disposed && !this.options.isDisposed() &&
+      this.options.getSelectedProject()?.id === input.projectId && this.isCurrent(input.projectId, input.identity);
+    const scanToken = {
+      get isCancellationRequested(): boolean { return cts.token.isCancellationRequested || !currentScan(); },
+      onCancellationRequested: cts.token.onCancellationRequested,
+    };
     scan.promise = analyzeDependencyUsage({
       platform: this.options.platform,
       folder: input.selected.folder,
@@ -450,8 +497,10 @@ export class UsageAnalysisCoordinator {
       manifestText: input.manifestText,
       prettierMajor: input.prettierMajor,
       packageNames: input.packageNames,
-      token: cts.token,
+      token: scanToken,
       performance: input.performance,
+      ...(this.options.outsideConfigFileSystem === undefined ? {} : { outsideConfigFileSystem: this.options.outsideConfigFileSystem }),
+      ...(this.options.outsideConfigLimits === undefined ? {} : { outsideConfigLimits: this.options.outsideConfigLimits }),
       onProgress: (scanned, total) => {
         for (const subscriber of progressSubscribers) subscriber(scanned, total);
       },
@@ -533,7 +582,17 @@ export class UsageAnalysisCoordinator {
       this.options.performanceEnabled?.() ?? false
     );
     const endCache = performance.start('usage cache lookup');
-    const cached = bypassCache ? undefined : this.analysisState.get(selected.id, message.package, identity);
+    let cached = bypassCache ? undefined : this.analysisState.get(selected.id, message.package, identity);
+    if (cached !== undefined) {
+      const current = (): boolean => !this.disposed && !this.options.isDisposed() &&
+        this.options.getSelectedProject()?.id === selected.id && this.isCurrent(selected.id, identity);
+      const valid = await revalidateOutsideConfigProofs(outsideConfigProofs([cached.result]), current);
+      if (!current()) return;
+      if (!valid) {
+        this.revokeOutsideAuthority(selected.id);
+        return this.handleWhereUsed(message, true);
+      }
+    }
     if (cached !== undefined) performance.increment('usage cache hits');
     endCache({ hit: cached !== undefined, bypassed: bypassCache });
     if (cached !== undefined) {
@@ -595,8 +654,10 @@ export class UsageAnalysisCoordinator {
       if (
         consumer.cancelled ||
         scan.cts.token.isCancellationRequested ||
-        this.options.isDisposed() ||
-        !this.isCurrent(selected.id, identity)
+        this.disposed || this.options.isDisposed() ||
+        this.options.getSelectedProject()?.id !== selected.id ||
+        !this.isCurrent(selected.id, identity) ||
+        !usageSourceIdentitiesMatch(identity, this.identityFor(controller, selected))
       ) return;
 
       const result = resultsByPackage.get(message.package);
@@ -650,11 +711,11 @@ export class UsageAnalysisCoordinator {
     if (options.background === true) return this.runCleanup(options);
     const active = this.activeCleanupRequest;
     if (active !== undefined && !active.cancelled && !active.superseded) {
-      if (active.snapshot?.isCurrent() ?? true) return active.promise;
+      if (active.requestId === options.requestId && (active.snapshot?.isCurrent() ?? true)) return active.promise;
       active.superseded = true;
     }
 
-    const request: CleanupRequest = { cancelled: false, superseded: false, promise: Promise.resolve(false) };
+    const request: CleanupRequest = { requestId: options.requestId, cancelled: false, superseded: false, promise: Promise.resolve(false) };
     this.activeCleanupRequest = request;
     request.promise = this.options.platform.withProgress(
       'Analyzing dependency usage',
@@ -688,6 +749,7 @@ export class UsageAnalysisCoordinator {
     if (publishError && this.activeCleanupRequest === request && !request.superseded && !this.disposed && !this.options.isDisposed()) {
       this.options.sink.postMessage({
         status: 'cleanup-error',
+        ...(request.requestId === undefined ? {} : { requestId: request.requestId }),
         error: { code: 'CANCELLED', message: 'Cleanup analysis was cancelled. Select Analyze again.' },
       });
     }
@@ -700,6 +762,7 @@ export class UsageAnalysisCoordinator {
     progress?: ProgressReporter
   ): Promise<boolean | PendingBackgroundRequest> {
     const background = options.background === true;
+    const correlation = options.requestId === undefined ? {} : { requestId: options.requestId };
     const cancelled = (): boolean => this.disposed || this.options.isDisposed() || (request !== undefined && (
       request.cancelled || this.activeCleanupRequest !== request
     ));
@@ -722,23 +785,21 @@ export class UsageAnalysisCoordinator {
     try {
       while (!cancelled()) {
         if (background && this.backgroundStopped) return false;
+        const lookupProject = this.options.getSelectedProject()?.id;
+        const lookupGeneration = lookupProject === undefined ? 0 : this.analysisState.generation(lookupProject);
         const controller = options.controller ?? await this.options.ensureController();
-        if (controller === undefined || cancelled()) return false;
+        if (controller === undefined || cancelled() || this.options.getSelectedProject()?.id !== lookupProject) return false;
+        if (lookupProject !== undefined && this.analysisState.generation(lookupProject) !== lookupGeneration) throw staleSource();
         if (request?.superseded === true) throw staleSource();
         if (background && this.backgroundStopped) return false;
         const selected = this.options.getSelectedProject();
         if (selected === undefined) return false;
         const packageNames = controller.lastResultRows().map((row) => row.name);
-        const identity = this.identityFor(controller, selected);
+        let identity = this.identityFor(controller, selected);
         currentSnapshot = () => this.options.getSelectedProject()?.id === selected.id &&
           this.isCurrent(selected.id, identity) &&
           usageSourceIdentitiesMatch(identity, this.identityFor(controller, selected));
         if (request !== undefined) request.snapshot = { projectId: selected.id, identity, packageNames, isCurrent: currentSnapshot };
-        scan = this.joinBackgroundScan(selected.id, identity, packageNames);
-        joined = scan !== undefined;
-        if (background && (this.cleanupHasPriority() || this.isBusy() || (this.options.isUpgradeBusy?.() ?? false))) {
-          return options.pendingRequest ?? false;
-        }
         if (!background && !announced) {
           announced = true;
           const previousAnalyzedAt = this.visibleCleanup?.projectId === selected.id
@@ -747,18 +808,36 @@ export class UsageAnalysisCoordinator {
           this.visibleCleanup = { projectId: selected.id, ...(previousAnalyzedAt === undefined
             ? {}
             : { analyzedAt: previousAnalyzedAt }) };
-          this.options.sink.postMessage({ status: 'cleanup-analyzing', scanned: 0, total: 0 });
+          this.options.sink.postMessage({ status: 'cleanup-analyzing', ...correlation, scanned: 0, total: 0 });
         }
-        if (!joined && this.activeScan !== undefined) {
+        const validation = background ? { entries: undefined, revoked: false } : await this.validatedComplete(
+          selected.id, packageNames, identity, () => !cancelled() && currentSnapshot!(), performance
+        );
+        if (cancelled()) return false;
+        if (this.options.getSelectedProject()?.id !== selected.id) throw staleSource();
+        const reusable = validation.entries;
+        // A failed outside proof revokes the old generation before taking a new scan identity.
+        if (validation.revoked) identity = this.identityFor(controller, selected);
+        if (!currentSnapshot()) throw staleSource();
+        scan = reusable === undefined ? this.joinBackgroundScan(selected.id, identity, packageNames) : undefined;
+        joined = scan !== undefined;
+        if (background && (this.cleanupHasPriority() || this.isBusy() || (this.options.isUpgradeBusy?.() ?? false))) {
+          return options.pendingRequest ?? false;
+        }
+        if (!background && reusable === undefined) this.visibleRemovalImpact = undefined;
+        if (request !== undefined) request.snapshot = { projectId: selected.id, identity, packageNames, isCurrent: currentSnapshot };
+        if (reusable === undefined && !joined && this.activeScan !== undefined) {
           await this.activeScan.promise.catch(() => undefined);
+          if (cancelled()) return false;
+          if (!currentSnapshot()) throw staleSource();
           continue;
         }
 
         performance.setMetadata('direct dependencies', packageNames.length);
         const source = controller.upgradeSource;
         const sequenceAtStart = this.backgroundRequestSequence;
-        let resultsByPackage = new Map<string, DependencyUsageResult>();
-        if (packageNames.length > 0 || joined) {
+        let resultsByPackage = new Map<string, DependencyUsageResult>([...(reusable ?? [])].map(([name, entry]) => [name, entry.result]));
+        if (reusable === undefined && (packageNames.length > 0 || joined)) {
           // Keep the final priority check and scan claim in the same turn.
           if (background && this.cleanupHasPriority()) {
             return options.pendingRequest ?? false;
@@ -788,11 +867,13 @@ export class UsageAnalysisCoordinator {
             const increment = total > 0 ? ((scanned - lastScanned) / total) * 100 : 0;
             lastScanned = scanned;
             progress?.report({ message: `${scanned} of ${total} files checked`, increment });
-            this.options.sink.postMessage({ status: 'cleanup-analyzing', scanned, total });
+            this.options.sink.postMessage({ status: 'cleanup-analyzing', ...correlation, scanned, total });
           };
           try {
             scan.progressSubscribers.add(onProgress);
             resultsByPackage = await scan.promise;
+            if (cancelled()) return false;
+            if (!currentSnapshot()) throw staleSource();
             // Scan completion alone does not mean the owner published findings.
             if (joined && !await scan.cleanupPublication && !cancelled()) {
               if (!currentSnapshot()) throw staleSource();
@@ -809,24 +890,29 @@ export class UsageAnalysisCoordinator {
         }
         if (cancelled()) return false;
         if (!currentSnapshot()) throw staleSource();
-        // The background cleanup owns findings and publication for observers.
-        if (joined) return true;
+        // Uncorrelated observers use the background publication. Reviews also
+        // receive a reply with their own ID after that publication succeeds.
+        if (joined && options.requestId === undefined) return true;
 
         const findings: DependencyFinding[] = [];
         let analyzedAt = new Date().toISOString();
-        let cacheExpiresAt = new Date(Date.now() + USAGE_CACHE_TTL_MS).toISOString();
+        let expiresAt = Number.POSITIVE_INFINITY;
         const peerRequirementsOf = cleanupPeerRequirementLookup(controller.root, source);
         const directDependencies = new Set(packageNames);
         for (const [name, result] of resultsByPackage) {
-          const cachedEntry = this.analysisState.set(selected.id, name, identity, result);
-          analyzedAt = result.scannedAt;
-          cacheExpiresAt = new Date(cachedEntry.cachedAt + USAGE_CACHE_TTL_MS).toISOString();
+          const cachedEntry = reusable?.get(name) ?? (joined ? this.analysisState.get(selected.id, name, identity) : undefined) ??
+            this.analysisState.set(selected.id, name, identity, result);
+          analyzedAt = analyzedAt < result.scannedAt ? analyzedAt : result.scannedAt;
+          expiresAt = Math.min(expiresAt, cachedEntry.cachedAt + USAGE_CACHE_TTL_MS);
           const finding = buildUnusedFinding(name, result, {
             peerRequirements: peerRequirementsOf(name),
             directDependencies,
           });
           if (finding !== null) findings.push(finding);
         }
+        const cacheExpiresAt = new Date(Number.isFinite(expiresAt) ? expiresAt : Date.now() + USAGE_CACHE_TTL_MS).toISOString();
+        performance.setMetadata('source files', Math.max(0, ...[...resultsByPackage.values()].map(result => result.scannedFileCount)));
+        performance.setMetadata('cached', reusable !== undefined);
         // Keep cached evidence without completing an incompatible foreground request.
         const foregroundSnapshot = this.activeCleanupRequest?.snapshot;
         if (background && this.cleanupHasPriority() && (foregroundSnapshot === undefined || !canJoinBackgroundUsageScan({
@@ -839,14 +925,14 @@ export class UsageAnalysisCoordinator {
           requestedPackages: foregroundSnapshot.packageNames,
         }))) return false;
         this.visibleCleanup = { projectId: selected.id, analyzedAt };
-        this.lastProjectAnalysis.set(selected.id, { identity, analyzedAt: Date.now() });
+        if (reusable === undefined && !joined) this.lastProjectAnalysis.set(selected.id, { identity, analyzedAt: Date.now() });
         if (request !== undefined && scan !== undefined) {
           this.satisfiedBackgroundSequence = Math.max(this.satisfiedBackgroundSequence, sequenceAtStart);
           if (this.pendingBackgroundRequest !== undefined && this.pendingBackgroundRequest.sequence <= sequenceAtStart) {
             this.pendingBackgroundRequest = undefined;
           }
         }
-        this.options.sink.postMessage({ status: 'cleanup-result', findings, analyzedAt, cacheExpiresAt });
+        this.options.sink.postMessage({ status: 'cleanup-result', ...correlation, findings, analyzedAt, cacheExpiresAt });
         published = true;
         return true;
       }
@@ -859,6 +945,7 @@ export class UsageAnalysisCoordinator {
       if (failureAudience !== 'quiet' && !cancelled()) {
         this.options.sink.postMessage({
           status: 'cleanup-error',
+          ...correlation,
           error: toProtocolError(request?.superseded === true || currentSnapshot?.() === false ? staleSource() : cause),
         });
       }
@@ -1007,8 +1094,12 @@ export class UsageAnalysisCoordinator {
     }
     this.activeRemovalImpactRequest = operation;
 
+    const lookupProject = this.options.getSelectedProject()?.id;
+    const lookupGeneration = lookupProject === undefined ? 0 : this.analysisState.generation(lookupProject);
     const controller = await this.options.ensureController();
-    if (controller === undefined || operation.cancelled || this.options.isDisposed() || this.activeRemovalImpactRequest !== operation) {
+    if (controller === undefined || operation.cancelled || this.disposed || this.options.isDisposed() ||
+      this.activeRemovalImpactRequest !== operation || this.options.getSelectedProject()?.id !== lookupProject ||
+      (lookupProject !== undefined && this.analysisState.generation(lookupProject) !== lookupGeneration)) {
       if (this.activeRemovalImpactRequest === operation) this.activeRemovalImpactRequest = undefined;
       return;
     }
@@ -1040,9 +1131,19 @@ export class UsageAnalysisCoordinator {
       this.options.performanceEnabled?.() ?? false
     );
     performance.setMetadata('candidates', packageNames.length);
-    const identity = this.identityFor(controller, selected);
+    let identity = this.identityFor(controller, selected);
     const endCache = performance.start('removal usage cache lookup');
-    const cached = this.analysisState.getComplete(selected.id, packageNames, identity);
+    const current = (): boolean => !operation.cancelled && !this.disposed && !this.options.isDisposed() &&
+      this.activeRemovalImpactRequest === operation && this.options.getSelectedProject()?.id === selected.id &&
+      this.isCurrent(selected.id, identity) && usageSourceIdentitiesMatch(identity, this.identityFor(controller, selected));
+    const validation = await this.validatedComplete(selected.id, packageNames, identity, current, performance);
+    const cached = validation.entries;
+    if ((!current() && !validation.revoked) || operation.cancelled || this.disposed || this.options.isDisposed() ||
+      this.activeRemovalImpactRequest !== operation || this.options.getSelectedProject()?.id !== selected.id) {
+      if (this.activeRemovalImpactRequest === operation) this.activeRemovalImpactRequest = undefined;
+      return;
+    }
+    identity = this.identityFor(controller, selected);
     if (cached !== undefined) performance.increment('usage cache hits', cached.size);
     endCache({ hit: cached !== undefined, packages: cached?.size ?? 0 });
     let consumer: ForegroundUsageConsumer | undefined;
@@ -1157,8 +1258,7 @@ export class UsageAnalysisCoordinator {
           this.activeRemovalImpactRequest !== operation ||
           consumer.cancelled ||
           scan.cts.token.isCancellationRequested ||
-          this.options.isDisposed() ||
-          !this.isCurrent(selected.id, identity)
+          !current()
         ) return;
         // Fresh removal scans and joined cleanup scans both make their
         // bounded parsed results reusable by later usage/removal requests.
@@ -1170,8 +1270,8 @@ export class UsageAnalysisCoordinator {
       if (
         operation.cancelled ||
         this.activeRemovalImpactRequest !== operation ||
-        this.options.isDisposed() ||
-        !this.isCurrent(selected.id, identity)
+        this.disposed || this.options.isDisposed() ||
+        !current()
       ) return;
 
       // analyzeDependencyUsage always returns an entry for every name it was
@@ -1204,6 +1304,10 @@ export class UsageAnalysisCoordinator {
             .map(({ packageName }) => packageName)
         ),
         identity,
+        proofs: outsideConfigProofs(resultsByPackage.values()),
+        expiresAt: Math.min(...[...resultsByPackage].map(([name, result]) =>
+          cached?.get(name)?.cachedAt ?? this.analysisState.get(selected.id, name, identity)?.cachedAt ??
+          Date.parse(result.scannedAt))) + USAGE_CACHE_TTL_MS,
         ready: true,
       };
       this.options.sink.postMessage({

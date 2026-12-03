@@ -108,11 +108,11 @@ async function fixture(t, { autoClose = false, watcher = 'stable', hostKind = 'v
   const controller = panel.controller, refresh = controller.refreshInBackground.bind(controller);
   controller.refreshInBackground = async (...args) => { const outcome = await refresh(...args); scanOutcomes.push(outcome.status); return outcome; };
   const coordinator = panel.upgradeCoordinator;
-  coordinator.options.smartCleanupRemovalEvidence = () => ({ isCurrent: () => true });
+  coordinator.options.smartCleanupRemovalEvidence = () => ({ isCurrent: () => true, revalidate: async () => true });
   coordinator.options.getSmartCleanupDeprecationEvidence = () => ({ deprecatedPackages: [], installedVersions: Object.fromEntries(packages.map(name => [name, '1.0.0'])) });
   view.find('Dashboard').props.onOpenSmartCleanup(); view.render();
   const requestId = view.sent.findLast(message => message.type === 'analyze-smart-cleanup-metadata').requestId;
-  view.event({ status: 'cleanup-result', analyzedAt: new Date().toISOString(), cacheExpiresAt: new Date(Date.now() + 60_000).toISOString(),
+  view.event({ status: 'cleanup-result', requestId: view.sent.findLast(m => m.type === 'analyze-cleanup').requestId, analyzedAt: new Date().toISOString(), cacheExpiresAt: new Date(Date.now() + 60_000).toISOString(),
     findings: packages.map(packageName => ({ packageName, kind: 'likely-unused', confidence: 'high', severity: 'info', summary: 'No usage found.',
       evidence: { kind: 'likely-unused', reason: 'No usage found.', scannedFileCount: 1, truncated: false } })) });
   const impact = view.sent.findLast(message => message.type === 'analyze-removal-impact');

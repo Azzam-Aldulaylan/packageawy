@@ -78,7 +78,7 @@ function refusingCoordinator(mutationTarget) {
     isDisposed: () => false,
     reloadFinalState: async () => {},
     flushDeferredChanges: async () => {},
-    smartCleanupRemovalEvidence: () => ({ isCurrent: () => true }),
+    smartCleanupRemovalEvidence: () => ({ isCurrent: () => true, revalidate: async () => true }),
     reportBackgroundFailure: (...args) => failures.push(args),
     loadProject: async () => {
       loads += 1;

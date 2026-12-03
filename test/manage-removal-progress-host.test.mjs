@@ -101,7 +101,7 @@ function makeCoordinator(project, sourcePaths = project) {
     isDisposed: () => false,
     reloadFinalState: async () => {},
     flushDeferredChanges: async () => {},
-    smartCleanupRemovalEvidence: () => ({ isCurrent: () => true }),
+    smartCleanupRemovalEvidence: () => ({ isCurrent: () => true, revalidate: async () => true }),
     loadProject: read,
   });
   return { coordinator, messages, commands, information, warnings, sourceSettings };

@@ -112,11 +112,9 @@ import type { ManageRemovalHold } from './manageDialogState.js';
 import { buildSmartCleanupPlan } from './smartCleanupPlanAdapter.js';
 import {
   createSmartCleanupState,
-  SMART_CLEANUP_REVIEW_CACHE_MS,
   smartCleanupReducer,
-  smartCleanupReviewIsReusable,
 } from './smartCleanupState.js';
-import type { SmartCleanupResult, SmartCleanupReviewCacheIdentity } from './smartCleanupState.js';
+import type { SmartCleanupResult } from './smartCleanupState.js';
 import { vscode } from './vscodeApi.js';
 
 function formatTime(iso: string): string {
@@ -436,6 +434,11 @@ export function App(): ReactElement {
     | { phase: 'done'; analyzedAt: string; cacheExpiresAt: string }
   >({ phase: 'idle' });
   const [cleanupFindings, setCleanupFindings] = useState<DependencyFinding[]>([]);
+  // Dashboard/background results cannot supply evidence for a different review.
+  const [smartCleanupUsage, setSmartCleanupUsage] = useState<{
+    requestId: string;
+    findings: DependencyFinding[];
+  } | null>(null);
   const [cleanupError, setCleanupError] = useState<string | null>(null);
   const [smartCleanupOpen, setSmartCleanupOpen] = useState(false);
   const [smartCleanupState, dispatchSmartCleanup] = useReducer(
@@ -450,17 +453,10 @@ export function App(): ReactElement {
     message?: string;
   }>({ phase: 'idle', findings: [], unavailablePackages: [], capability: null });
   const smartCleanupOpenRef = useRef(false);
-  const smartCleanupStateRef = useRef(smartCleanupState);
   const smartCleanupRequestIdRef = useRef(0);
   const activeSmartCleanupRequestIdRef = useRef<string | null>(null);
   const smartCleanupExecutionRef = useRef<SmartCleanupExecutionSnapshot | null>(null);
-  const smartCleanupReviewCacheRef = useRef<SmartCleanupReviewCacheIdentity | null>(null);
-  const smartCleanupDrilldownRef = useRef<{
-    projectKey: string;
-    dashboardGeneratedAt: string;
-    requestId: string;
-    removalImpact: RemovalImpactState;
-  } | null>(null);
+  const smartCleanupDrilldownRef = useRef(false);
   const dashboardDataRef = useRef<DashboardData | null>(null);
   const dashboardSnapshotStatusRef = useRef<'empty' | 'ready' | 'stale' | 'partial-error' | null>(null);
   // The one shared removal-impact preview state. See removalImpactState.ts's
@@ -481,10 +477,6 @@ export function App(): ReactElement {
   useEffect(() => {
     smartCleanupOpenRef.current = smartCleanupOpen;
   }, [smartCleanupOpen]);
-
-  useEffect(() => {
-    smartCleanupStateRef.current = smartCleanupState;
-  }, [smartCleanupState]);
 
   useEffect(() => {
     const timer = window.setInterval(() => setMinuteClock(Date.now()), 60_000);
@@ -1213,6 +1205,7 @@ export function App(): ReactElement {
         }
 
         case 'cleanup-analyzing': {
+          if (activeSmartCleanupRequestIdRef.current !== null && incoming.requestId !== activeSmartCleanupRequestIdRef.current) return;
           if (cleanupProgressActiveRef.current) {
             setCleanupState({ phase: 'analyzing', scanned: incoming.scanned, total: incoming.total });
           }
@@ -1220,15 +1213,16 @@ export function App(): ReactElement {
         }
 
         case 'cleanup-result': {
-          cleanupProgressActiveRef.current = false;
+          const matchesReview = incoming.requestId !== undefined && incoming.requestId === activeSmartCleanupRequestIdRef.current;
+          if (matchesReview && incoming.requestId !== undefined) setSmartCleanupUsage({ requestId: incoming.requestId, findings: incoming.findings });
+          if (activeSmartCleanupRequestIdRef.current === null || matchesReview) cleanupProgressActiveRef.current = false;
           setCleanupState({
             phase: 'done',
             analyzedAt: incoming.analyzedAt,
             cacheExpiresAt: incoming.cacheExpiresAt,
           });
           setCleanupFindings(incoming.findings);
-          if (Date.parse(incoming.cacheExpiresAt) <= Date.now()) {
-            smartCleanupReviewCacheRef.current = null;
+          if ((incoming.requestId === undefined || matchesReview) && Date.parse(incoming.cacheExpiresAt) <= Date.now()) {
             if (activeSmartCleanupRequestIdRef.current !== null) {
               dispatchSmartCleanup({
                 type: 'source-stale',
@@ -1245,6 +1239,7 @@ export function App(): ReactElement {
         }
 
         case 'cleanup-error': {
+          if (activeSmartCleanupRequestIdRef.current !== null && incoming.requestId !== activeSmartCleanupRequestIdRef.current) return;
           cleanupProgressActiveRef.current = false;
           cleanupShouldSelectFilter.current = false;
           setCleanupState({ phase: 'idle' });
@@ -1353,7 +1348,6 @@ export function App(): ReactElement {
               message: incoming.error.message,
             });
             if (incoming.error.code === 'STALE_SOURCE') {
-              smartCleanupReviewCacheRef.current = null;
               dispatchSmartCleanup({ type: 'source-stale', message: incoming.error.message });
             }
             if (smartCleanupOpenRef.current) {
@@ -1420,20 +1414,10 @@ export function App(): ReactElement {
               manageRowRef.current = null;
               setManageRow(null);
               setManageTab('overview');
-              smartCleanupDrilldownRef.current = null;
+              smartCleanupDrilldownRef.current = false;
             }
             dashboardDataRef.current = incoming.data;
             dashboardSnapshotStatusRef.current = incoming.status;
-            const cachedReview = smartCleanupReviewCacheRef.current;
-            if (
-              cachedReview !== null &&
-              (
-                cachedReview.projectKey !== smartCleanupProjectKey(incoming.data) ||
-                cachedReview.dashboardGeneratedAt !== incoming.data.generatedAt
-              )
-            ) {
-              smartCleanupReviewCacheRef.current = null;
-            }
             if (
               smartCleanupOpenRef.current &&
               activeSmartCleanupRequestIdRef.current !== null &&
@@ -2074,6 +2058,34 @@ export function App(): ReactElement {
     setRemovalImpact({ phase: 'idle' });
   }, []);
 
+  const beginSmartCleanupReview = useCallback(() => {
+    const currentData = dashboardDataRef.current;
+    if (currentData === null) return;
+    const requestId = `smart-cleanup-${++smartCleanupRequestIdRef.current}`;
+    activeSmartCleanupRequestIdRef.current = requestId;
+    setSmartCleanupUsage(null);
+    setSmartCleanupOpen(true);
+    setSmartCleanupMetadata({ phase: 'analyzing', findings: [], unavailablePackages: [], capability: null });
+    requestCancelRemovalImpact();
+    setCleanupState({ phase: 'analyzing', scanned: 0, total: 0 });
+    setCleanupFindings([]);
+    dispatchSmartCleanup({
+      type: 'analysis-started',
+      projectName: currentData.project.label,
+      requestId,
+      steps: [
+        { id: 'usage', label: 'Checking project usage', status: 'running' },
+        { id: 'removal-safety', label: 'Checking removal safety', status: 'waiting' },
+        { id: 'deprecation', label: 'Checking installed-version deprecations', status: 'running' },
+      ],
+    });
+    cleanupShouldSelectFilter.current = false;
+    setCleanupError(null);
+    cleanupProgressActiveRef.current = true;
+    vscode.postMessage({ type: 'analyze-cleanup', requestId });
+    vscode.postMessage({ type: 'analyze-smart-cleanup-metadata', requestId });
+  }, [requestCancelRemovalImpact]);
+
   // Closes the whole Manage workspace: the one place that ever abandons an
   // in-flight embedded review. Internal tab navigation never calls this and
   // never cancels anything (see ManageDependencyModal.tsx):
@@ -2112,43 +2124,15 @@ export function App(): ReactElement {
       setRemoveOrigin(null);
       setRemoveError(null);
     }
-    const drilldown = smartCleanupDrilldownRef.current;
-    if (drilldown !== null) {
-      smartCleanupDrilldownRef.current = null;
-      const currentData = dashboardDataRef.current;
-      const reusable = currentData !== null &&
-        drilldown.projectKey === smartCleanupProjectKey(currentData) &&
-        drilldown.dashboardGeneratedAt === currentData.generatedAt &&
-        smartCleanupReviewIsReusable(
-        smartCleanupStateRef.current,
-        smartCleanupReviewCacheRef.current,
-        {
-          projectKey: smartCleanupProjectKey(currentData),
-          dashboardGeneratedAt: currentData.generatedAt,
-        }
-      );
-      if (reusable) {
-        const savedImpact = drilldown.removalImpact;
-        const impactWasReplaced = savedImpact.phase === 'done' && (
-          removalImpact.phase !== 'done' || removalImpact.requestId !== savedImpact.requestId
-        );
-        if (impactWasReplaced) requestAnalyzeRemovalImpact(savedImpact.packages);
-        else setRemovalImpact(savedImpact);
-        activeSmartCleanupRequestIdRef.current = drilldown.requestId;
-      } else {
-        smartCleanupReviewCacheRef.current = null;
-        dispatchSmartCleanup({
-          type: 'source-stale',
-          message: 'The project changed while package details were open. Analyze again to refresh this cleanup review.',
-        });
-      }
-      setSmartCleanupOpen(true);
+    if (smartCleanupDrilldownRef.current) {
+      smartCleanupDrilldownRef.current = false;
+      beginSmartCleanupReview();
     }
   }, [
+    beginSmartCleanupReview,
     dismissRemediationResult,
     removalImpact,
     requestCancelRemovalImpact,
-    requestAnalyzeRemovalImpact,
     upgradeOrigin,
     activeUpgrade,
     requestCancelUpgrade,
@@ -2276,62 +2260,12 @@ export function App(): ReactElement {
         manageCloseBlocked
       );
       if (next.manageOpen) return;
-      // Leave Manage without its Back to Smart Cleanup restore: this call
-      // opens Smart Cleanup itself.
-      smartCleanupDrilldownRef.current = null;
+      // This call starts the review after closing package details.
+      smartCleanupDrilldownRef.current = false;
       closeManage();
     }
-    const currentIdentity = {
-      projectKey: smartCleanupProjectKey(data),
-      dashboardGeneratedAt: data.generatedAt,
-    };
-    if (smartCleanupReviewIsReusable(smartCleanupState, smartCleanupReviewCacheRef.current, currentIdentity)) {
-      activeSmartCleanupRequestIdRef.current = smartCleanupState.requestId;
-      setSmartCleanupOpen(true);
-      return;
-    }
-    smartCleanupReviewCacheRef.current = null;
-    const requestId = `smart-cleanup-${++smartCleanupRequestIdRef.current}`;
-    setSmartCleanupOpen(true);
-    activeSmartCleanupRequestIdRef.current = requestId;
-    setSmartCleanupMetadata({ phase: 'analyzing', findings: [], unavailablePackages: [], capability: null });
-    setRemovalImpact({ phase: 'idle' });
-    const reusableUsage = cleanupState.phase === 'done' && Date.parse(cleanupState.cacheExpiresAt) > Date.now();
-    const reusableUnusedCount = reusableUsage
-      ? cleanupFindings.filter((finding) => finding.kind === 'likely-unused').length
-      : 0;
-    dispatchSmartCleanup({
-      type: 'analysis-started',
-      projectName: data.project.label,
-      requestId,
-      steps: [
-        { id: 'usage', label: 'Checking project usage', status: reusableUsage ? 'complete' : 'running' },
-        {
-          id: 'removal-safety',
-          label: 'Checking removal safety',
-          status: reusableUsage ? (reusableUnusedCount === 0 ? 'complete' : 'running') : 'waiting',
-        },
-        { id: 'deprecation', label: 'Checking installed-version deprecations', status: 'running' },
-      ],
-    });
-    cleanupShouldSelectFilter.current = false;
-    setCleanupError(null);
-    if (!reusableUsage) {
-      cleanupProgressActiveRef.current = true;
-      vscode.postMessage({ type: 'analyze-cleanup' });
-    }
-    vscode.postMessage({ type: 'analyze-smart-cleanup-metadata', requestId });
-  }, [
-    cleanupFindings,
-    cleanupState,
-    closeManage,
-    confirmBusy,
-    data,
-    remediationByPackage,
-    removalImpact.phase,
-    removeBusy,
-    smartCleanupState,
-  ]);
+    beginSmartCleanupReview();
+  }, [beginSmartCleanupReview, closeManage, confirmBusy, data, remediationByPackage, removalImpact.phase, removeBusy]);
 
   // The dashboard table sits behind Smart Cleanup, so a row's Manage button
   // must not stack a second dialog on top of it.
@@ -2347,7 +2281,6 @@ export function App(): ReactElement {
 
   const closeSmartCleanup = useCallback(() => {
     if (smartCleanupState.phase === 'analyzing') {
-      smartCleanupReviewCacheRef.current = null;
       cleanupProgressActiveRef.current = false;
       vscode.postMessage({ type: 'cancel-usage-analysis' });
       const requestId = activeSmartCleanupRequestIdRef.current;
@@ -2375,65 +2308,46 @@ export function App(): ReactElement {
     const currentData = dashboardDataRef.current;
     const requestId = smartCleanupState.requestId;
     if (currentData === null || requestId === null) return;
-    smartCleanupDrilldownRef.current = {
-      projectKey: smartCleanupProjectKey(currentData),
-      dashboardGeneratedAt: currentData.generatedAt,
-      requestId,
-      removalImpact,
-    };
+    smartCleanupDrilldownRef.current = true;
     setSmartCleanupOpen(false);
     openManage(packageName);
     setManageTab(tab);
-  }, [openManage, removalImpact, smartCleanupState.requestId]);
+  }, [openManage, smartCleanupState.requestId]);
 
   useEffect(() => {
-    if (!smartCleanupOpen || smartCleanupState.phase !== 'analyzing' || cleanupState.phase !== 'done') return;
-    const unusedPackages = cleanupFindings
+    if (!smartCleanupOpen || smartCleanupState.phase !== 'analyzing' || smartCleanupUsage?.requestId !== smartCleanupState.requestId) return;
+    const unusedPackages = (smartCleanupUsage?.findings ?? [])
       .filter((finding) => finding.kind === 'likely-unused')
       .map((finding) => finding.packageName)
       .sort((left, right) => left.localeCompare(right));
     if (unusedPackages.length === 0 || removalImpact.phase !== 'idle') return;
     requestAnalyzeRemovalImpact(unusedPackages);
   }, [
-    cleanupFindings,
-    cleanupState.phase,
+    smartCleanupUsage,
     removalImpact.phase,
     requestAnalyzeRemovalImpact,
     smartCleanupOpen,
     smartCleanupState.phase,
+    smartCleanupState.requestId,
   ]);
 
   useEffect(() => {
     if (!smartCleanupOpen || smartCleanupState.phase !== 'analyzing' || data === undefined) return;
-    const unusedPackages = cleanupFindings
+    const unusedPackages = (smartCleanupUsage?.findings ?? [])
       .filter((finding) => finding.kind === 'likely-unused')
       .map((finding) => finding.packageName);
-    const usageReady = cleanupState.phase === 'done';
+    const usageReady = smartCleanupUsage?.requestId === smartCleanupState.requestId;
     const impactReady = unusedPackages.length === 0 || removalImpact.phase === 'done';
     const metadataReady = smartCleanupMetadata.phase === 'done' || smartCleanupMetadata.phase === 'error';
     if (!usageReady || !impactReady || !metadataReady) return;
 
     const requestId = smartCleanupState.requestId;
     if (requestId === null) return;
-    const usageCacheExpiry = cleanupState.phase === 'done' ? Date.parse(cleanupState.cacheExpiresAt) : Number.NaN;
-    const reviewExpiresAt = Math.min(
-      Date.now() + SMART_CLEANUP_REVIEW_CACHE_MS,
-      Number.isFinite(usageCacheExpiry) && usageCacheExpiry > Date.now()
-        ? usageCacheExpiry
-        : Date.now() + SMART_CLEANUP_REVIEW_CACHE_MS
-    );
-    const rememberReview = (): void => {
-      smartCleanupReviewCacheRef.current = {
-        projectKey: smartCleanupProjectKey(data),
-        dashboardGeneratedAt: data.generatedAt,
-        expiresAt: reviewExpiresAt,
-      };
-    };
     const plan = buildSmartCleanupPlan({
       projectName: data.project.label,
       requestId,
       rows: data.rows,
-      hygieneFindings: allHygieneFindings,
+      hygieneFindings: [...data.hygieneFindings, ...(smartCleanupUsage?.findings ?? [])],
       exactDeprecatedFindings: smartCleanupMetadata.findings,
       removalImpact,
       capability: smartCleanupMetadata.capability ?? {
@@ -2443,7 +2357,6 @@ export function App(): ReactElement {
     });
     const findings = plan.recommendations.length + plan.deprecated.length + plan.security.length;
     if (findings === 0) {
-      rememberReview();
       dispatchSmartCleanup({
         type: 'analysis-empty',
         requestId,
@@ -2459,7 +2372,6 @@ export function App(): ReactElement {
     if (data.availability.advisories === 'off') partialReasons.push('security checks are turned off for this project');
     else if (data.availability.advisories !== 'complete') partialReasons.push('security data was unavailable');
     if (partialReasons.length > 0) {
-      rememberReview();
       dispatchSmartCleanup({
         type: 'analysis-partial',
         requestId,
@@ -2467,13 +2379,10 @@ export function App(): ReactElement {
         message: `Some checks are partial. ${partialReasons.map((reason) => reason.trim().replace(/\.?$/, '.')).join(' ')}`,
       });
     } else {
-      rememberReview();
       dispatchSmartCleanup({ type: 'analysis-ready', requestId, plan });
     }
   }, [
-    allHygieneFindings,
-    cleanupFindings,
-    cleanupState.phase,
+    smartCleanupUsage,
     data,
     removalImpact,
     smartCleanupMetadata,
@@ -2484,9 +2393,9 @@ export function App(): ReactElement {
 
   useEffect(() => {
     if (!smartCleanupOpen || smartCleanupState.phase !== 'analyzing') return;
-    const usageDone = cleanupState.phase === 'done';
+    const usageDone = smartCleanupUsage?.requestId === smartCleanupState.requestId;
     const removalDone = removalImpact.phase === 'done' || (
-      usageDone && cleanupFindings.every((finding) => finding.kind !== 'likely-unused')
+      usageDone && (smartCleanupUsage?.findings ?? []).every((finding) => finding.kind !== 'likely-unused')
     );
     dispatchSmartCleanup({
       type: 'analysis-progress',
@@ -2510,8 +2419,7 @@ export function App(): ReactElement {
       ],
     });
   }, [
-    cleanupFindings,
-    cleanupState.phase,
+    smartCleanupUsage,
     removalImpact.phase,
     smartCleanupMetadata.phase,
     smartCleanupOpen,
@@ -2939,7 +2847,7 @@ export function App(): ReactElement {
                 onRetryUpgradeEnrichment={requestRetryUpgradeEnrichment}
                 now={minuteClock}
                 onClose={closeManage}
-                closeLabel={smartCleanupDrilldownRef.current === null ? 'Close' : 'Back to Smart Cleanup'}
+                closeLabel={!smartCleanupDrilldownRef.current ? 'Close' : 'Back to Smart Cleanup'}
               />
             );
           })()
