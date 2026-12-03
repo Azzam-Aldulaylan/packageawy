@@ -290,7 +290,8 @@ test('the workflow command exits successfully and leaves publication outputs and
         encoding: 'utf8', timeout: 10_000,
         env: { ...process.env, VERSION, JETBRAINS_PUBLISH_TOKEN: TOKEN,
           GITHUB_STEP_SUMMARY: summary, GITHUB_OUTPUT: output, GITHUB_ENV: envFile,
-          NODE_OPTIONS: `--require="${preload}"`, PROBE_FIXTURE_KIND: kind },
+          // NODE_OPTIONS treats a backslash inside quotes as an escape, so use forward slashes for Windows paths.
+          NODE_OPTIONS: `--require="${preload.replaceAll('\\', '/')}"`, PROBE_FIXTURE_KIND: kind },
       });
       assert.equal(result.status, 0, `${kind}: ${result.stderr}`);
       assert.equal(result.stdout, '');
