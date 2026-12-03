@@ -57,10 +57,13 @@ function harness(responses, overrides = {}) {
     },
     isDisposed: () => false,
     sourceGeneration: () => generation,
+    now: overrides.now,
   });
   return {
     coordinator,
     messages,
+    source,
+    controller,
     advanceSourceGeneration: () => { generation += 1; },
   };
 }
@@ -295,4 +298,66 @@ test('a replaced run paused at its final check posts nothing and keeps the newer
     ['smart-cleanup-metadata-result', 'cleanup-2'],
   ]);
   assert.ok(coordinator.currentDeprecationEvidence() !== undefined);
+});
+
+
+test('successful metadata is reused for five minutes with the current request id and no expiry renewal', async () => {
+  let now = 1000, calls = 0;
+  const f = harness(new Map(), { now: () => now, get: async url => {
+    calls++;
+    const name = url.includes('old-package') ? 'old-package' : 'healthy-package';
+    return { status: 200, headers: {}, wireBytes: 100, body: JSON.stringify({ name, version: name === 'old-package' ? '1.0.0' : '2.0.0' }) };
+  } });
+  await f.coordinator.analyze('first');
+  now += 299999;
+  await f.coordinator.analyze('second');
+  assert.equal(calls, 2);
+  assert.equal(f.messages.at(-1).requestId, 'second');
+  now++;
+  assert.ok(f.coordinator.currentDeprecationEvidence(), 'an open review retains evidence beyond the reopen TTL');
+  await f.coordinator.analyze('expired');
+  assert.equal(calls, 4);
+});
+
+for (const change of ['project', 'generation', 'version', 'routing']) test(`metadata is fetched again after a ${change} change`, async () => {
+  let calls = 0;
+  const rows = [row('old-package', '1.0.0')];
+  const f = harness(new Map(), { rows, get: async url => {
+    calls++;
+    return { status: 200, headers: {}, wireBytes: 100, body: JSON.stringify({ name: 'old-package', version: url.endsWith('/1.0.0') ? '1.0.0' : '1.0.1' }) };
+  } });
+  await f.coordinator.analyze('before');
+  if (change === 'project') f.controller.root = '/other-project';
+  if (change === 'generation') f.advanceSourceGeneration();
+  if (change === 'version') rows[0].current = '1.0.1';
+  if (change === 'routing') f.source.resolvedRegistry = { url: 'https://other.example/', scoped: {}, source: 'default' };
+  await f.coordinator.analyze('after');
+  assert.equal(calls, 2);
+  assert.equal(f.messages.at(-1).requestId, 'after');
+});
+
+for (const failure of ['partial', 'failed']) test(`${failure} metadata is never reused`, async () => {
+  let calls = 0;
+  const f = harness(new Map(), { get: async url => {
+    calls++;
+    if (failure === 'failed' || url.includes('healthy-package')) return { status: 404, headers: {}, wireBytes: 0, body: '' };
+    return { status: 200, headers: {}, wireBytes: 100, body: JSON.stringify({ name: 'old-package', version: '1.0.0' }) };
+  } });
+  await f.coordinator.analyze('first'); await f.coordinator.analyze('retry');
+  assert.equal(calls, 4);
+  assert.equal(f.messages.at(-1).requestId, 'retry');
+  assert.equal(f.coordinator.currentDeprecationEvidence(), undefined);
+});
+
+test('an open review keeps exact deprecation completion evidence after five minutes', async () => {
+  let now = 1000;
+  const f = harness(new Map([
+    ['https://registry.npmjs.org/old-package/1.0.0', { name: 'old-package', version: '1.0.0', deprecated: 'Retired' }],
+    ['https://registry.npmjs.org/healthy-package/2.0.0', { name: 'healthy-package', version: '2.0.0' }],
+  ]), { now: () => now });
+  await f.coordinator.analyze('open');
+  const evidence = f.coordinator.currentDeprecationEvidence();
+  now += 10 * 60_000;
+  assert.deepEqual(f.coordinator.currentDeprecationEvidence(), evidence);
+  assert.deepEqual(evidence.deprecatedPackages, ['old-package']);
 });

@@ -50,7 +50,7 @@ function makeCoordinator(UpgradeAssistantCoordinator, { setting = [], trusted = 
     isDisposed: () => false,
     reloadFinalState: async () => {},
     flushDeferredChanges: async () => {},
-    smartCleanupRemovalEvidence: () => ({ isCurrent: evidenceCurrent }),
+    smartCleanupRemovalEvidence: () => ({ isCurrent: evidenceCurrent, revalidate: async () => evidenceCurrent() }),
     loadProject: async () => ({ root: '/nonexistent-packageawy-fixture', ...source }),
   });
   return { coordinator, messages, updates };

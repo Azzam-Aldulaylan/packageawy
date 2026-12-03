@@ -1,7 +1,6 @@
 import type { Severity } from '../../src/core/types.js';
 
 export const SMART_CLEANUP_MAX_ACTIONS = 150;
-export const SMART_CLEANUP_REVIEW_CACHE_MS = 60 * 60_000;
 
 export type SmartCleanupCategory = 'unused' | 'deprecated' | 'security';
 export type SmartCleanupConfidence = 'safe' | 'review' | 'blocked' | 'unknown';
@@ -150,30 +149,6 @@ export interface SmartCleanupState {
   result: SmartCleanupResult | null;
   message: string | null;
   restore: SmartCleanupRestoreState | null;
-}
-
-export interface SmartCleanupReviewCacheIdentity {
-  projectKey: string;
-  dashboardGeneratedAt: string;
-  expiresAt: number;
-}
-
-/**
- * A closed review may be shown again without analysis only while it still
- * belongs to the same project and exact dashboard snapshot. Mutation
- * authority remains host-owned and is rechecked separately before cleanup.
- */
-export function smartCleanupReviewIsReusable(
-  state: SmartCleanupState,
-  cache: SmartCleanupReviewCacheIdentity | null,
-  current: { projectKey: string; dashboardGeneratedAt: string },
-  now = Date.now()
-): boolean {
-  return cache !== null &&
-    cache.projectKey === current.projectKey &&
-    cache.dashboardGeneratedAt === current.dashboardGeneratedAt &&
-    cache.expiresAt > now &&
-    (state.phase === 'ready' || state.phase === 'partial' || state.phase === 'empty');
 }
 
 export type SmartCleanupAction =

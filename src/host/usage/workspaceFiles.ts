@@ -89,7 +89,7 @@ export async function findTypeScriptConfigFiles(
   dir: string,
   token: CancellationToken
 ): Promise<string[]> {
-  return platform.findFiles({ folder, dir, include: '**/{tsconfig,jsconfig}*.json', exclude: EXCLUDE_GLOB }, token);
+  return platform.findFiles({ folder, dir, include: '**/{tsconfig,jsconfig}*.json', exclude: EXCLUDE_GLOB, maxResults: 501 }, token);
 }
 
 /** Discover unread types separately so their absence from the import scan cannot imply coverage. */

@@ -358,6 +358,7 @@ export class DashboardPanel {
       ensureController: () => this.ensureController(),
       isDisposed: () => this.disposed,
       sourceGeneration: () => this.smartCleanupSourceGeneration,
+      performanceEnabled: this.performanceEnabled,
     });
     this.backgroundTimer = new BackgroundRefreshTimer(realTimerScheduler, BACKGROUND_REFRESH_INTERVAL_MS, () => {
       this.onBackgroundTick();
@@ -957,11 +958,12 @@ export class DashboardPanel {
       if (this.upgradeCoordinator.isMutationBusy()) {
         this.sink.postMessage({
           status: 'cleanup-error',
+          ...(message.requestId === undefined ? {} : { requestId: message.requestId }),
           error: { code: 'UPGRADE_IN_PROGRESS', message: 'A dependency change is currently being applied to this project.' },
         });
         return;
       }
-      await this.usageCoordinator.handleAnalyzeCleanup();
+      await this.usageCoordinator.handleAnalyzeCleanup(message.requestId === undefined ? {} : { requestId: message.requestId });
       return;
     }
     if (message.type === 'analyze-smart-cleanup-metadata') {

@@ -122,7 +122,7 @@ function readOnlyCoordinator(kind, root = '/packageawy-read-only-fixture') {
     isDisposed: () => false,
     reloadFinalState: async () => {},
     flushDeferredChanges: async () => {},
-    smartCleanupRemovalEvidence: () => ({ isCurrent: () => true }),
+    smartCleanupRemovalEvidence: () => ({ isCurrent: () => true, revalidate: async () => true }),
     loadProject: async () => {
       throw new Error('a read-only project is never re-read for a change');
     },

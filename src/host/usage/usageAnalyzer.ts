@@ -27,6 +27,7 @@ import type { DependencyUsageResult } from '../../core/usage/types.js';
 import { UsageReferenceIndex } from '../../core/usage/referenceIndex.js';
 import type { PerformanceRecorder } from '../../core/performance/measurement.js';
 import { NOOP_PERFORMANCE_RECORDER } from '../../core/performance/measurement.js';
+import { CancellationTokenSource } from '../platform/cancellation.js';
 import type { CancellationToken, HostPlatform, WorkspaceFolder } from '../platform/hostPlatform.js';
 import { canonicalPath, relatePaths } from '../pathIdentity.js';
 import {
@@ -40,6 +41,8 @@ import {
   USAGE_SOURCE_EXTENSIONS,
 } from './workspaceFiles.js';
 
+import type { OutsideConfigFileSystem, OutsideConfigLimits } from './outsideConfigProof.js';
+import { outsideConfigProofs, retainOutsideConfigProof, revalidateOutsideConfigProofs } from './outsideConfigProof.js';
 import { LocalImportCoverage } from './localImportCoverage.js';
 import { OUTSIDE_LINK_REFERENCE_REASON, OutsideProjectLinks } from './outsideProjectLinks.js';
 import { StylesheetReader } from './stylesheetReader.js';
@@ -59,6 +62,8 @@ export interface AnalyzeUsageOptions {
   onProgress?: (scanned: number, total: number) => void;
   token: CancellationToken;
   performance?: PerformanceRecorder;
+  outsideConfigFileSystem?: OutsideConfigFileSystem;
+  outsideConfigLimits?: OutsideConfigLimits;
 }
 
 export async function analyzeDependencyUsage(
@@ -82,13 +87,31 @@ export async function analyzeDependencyUsage(
   // project are not project source. Leave them out instead of counting them
   // unreadable, unless the project names that folder (see outsideProjectLinks.ts).
   const evidenceFiles = trackSourceEvidenceFiles(options.platform, projectRoot, 'usage');
-  const outsideLinks = new OutsideProjectLinks(projectRoot, canonicalProject, evidenceFiles.record);
+  const outsideLinks = new OutsideProjectLinks(projectRoot, canonicalProject, evidenceFiles.record, options.outsideConfigFileSystem, options.outsideConfigLimits);
+  const endOutsideDiscovery = performance.start('outside config discovery');
   await outsideLinks.prepare(
     listedFiles.map((file) => file.absolutePath),
     () => options.token.isCancellationRequested,
-    () => findTypeScriptConfigFiles(options.platform, options.folder, options.dir, options.token)
+    async isCancelled => {
+      // Proof consumers expose a live predicate. Bridge it to editor APIs that
+      // listen for cancellation while discovery is pending, using this pass's
+      // consumers rather than retaining the original scan's token.
+      const cancellation = new CancellationTokenSource();
+      const check = (): void => { if (isCancelled()) cancellation.cancel(); };
+      const interval = setInterval(check, 25);
+      try {
+        return await findTypeScriptConfigFiles(options.platform, options.folder, options.dir, {
+          get isCancellationRequested() { check(); return cancellation.token.isCancellationRequested; },
+          onCancellationRequested: cancellation.token.onCancellationRequested,
+        });
+      } finally {
+        clearInterval(interval);
+        cancellation.dispose();
+      }
+    }
   );
   outsideLinks.checkFile(options.manifestText, 'package.json');
+  endOutsideDiscovery();
   const files = listedFiles.filter((file) => !outsideLinks.covers(file.absolutePath));
   const overlappingFiles = sourceFiles.length + configFiles.length + coverageFiles.length - listedFiles.length;
   performance.increment('usage source discoveries', sourceFiles.length);
@@ -312,6 +335,13 @@ export async function analyzeDependencyUsage(
       scannedAt,
     });
   }
+  const proof = outsideLinks.outsideConfigProof;
+  if (proof !== undefined) for (const result of results.values()) retainOutsideConfigProof(result, proof);
+  const endOutsideValidation = performance.start('outside config validation');
+  if (!cancelledEarly && !await revalidateOutsideConfigProofs(outsideConfigProofs(results.values()), () => !options.token.isCancellationRequested)) {
+    throw Object.assign(new Error('Project usage evidence changed during analysis. Analyze again.'), { name: 'STALE_ANALYSIS' });
+  }
+  endOutsideValidation();
   evidenceFiles.finish(!cancelledEarly);
   return results;
 }

@@ -75,24 +75,3 @@ test('completion is correlated and computed by the host from final refreshed evi
   assert.match(app, /introducedAdvisories: hostCompletion\.introducedAdvisories/);
   assert.doesNotMatch(app, /function vulnerabilityCount/);
 });
-
-test('Smart Cleanup drill-down opens the existing dependency review workspace', () => {
-  assert.match(app, /const openDependencyReviewFromSmartCleanup/);
-  assert.match(app, /openManage\(packageName\)/);
-  assert.match(app, /setManageTab\(tab\)/);
-  assert.match(app, /onOpenDependencyReview=\{openDependencyReviewFromSmartCleanup\}/);
-  assert.match(app, /smartCleanupDrilldownRef/);
-  assert.match(app, /const savedImpact = drilldown\.removalImpact/);
-  assert.match(app, /setRemovalImpact\(savedImpact\)/);
-  assert.match(app, /impactWasReplaced/);
-  assert.match(app, /requestAnalyzeRemovalImpact\(savedImpact\.packages\)/);
-  assert.match(app, /Back to Smart Cleanup/);
-});
-
-test('closing and reopening reuses only a fresh project-scoped Smart Cleanup review', () => {
-  assert.match(app, /smartCleanupReviewIsReusable/);
-  assert.match(app, /SMART_CLEANUP_REVIEW_CACHE_MS/);
-  assert.match(app, /smartCleanupProjectKey/);
-  assert.match(app, /smartCleanupReviewCacheRef/);
-  assert.match(app, /cachedReview\.dashboardGeneratedAt !== incoming\.data\.generatedAt/);
-});

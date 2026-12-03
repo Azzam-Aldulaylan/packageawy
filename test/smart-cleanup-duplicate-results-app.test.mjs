@@ -15,7 +15,7 @@ for (const metadataFirst of [true, false]) test(`duplicate cleanup results prese
   view.find('Dashboard').props.onOpenSmartCleanup();
   view.render();
   const requestId = view.sent.findLast(m => m.type === 'analyze-smart-cleanup-metadata').requestId;
-  const result = { status: 'cleanup-result', analyzedAt: new Date().toISOString(),
+  const result = { status: 'cleanup-result', requestId: view.sent.findLast(m => m.type === 'analyze-cleanup').requestId, analyzedAt: new Date().toISOString(),
     cacheExpiresAt: new Date(Date.now() + 60_000).toISOString(),
     findings: names.map(packageName => ({ packageName, kind: 'likely-unused', confidence: 'high', severity: 'info',
       summary: 'No usage found.', evidence: { kind: 'likely-unused', reason: 'No usage found.', scannedFileCount: 1, truncated: false } })),

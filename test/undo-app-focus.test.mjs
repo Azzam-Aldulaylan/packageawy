@@ -276,7 +276,7 @@ function openResult(dom, operation, label) {
   if (operation === 'cleanup') {
     clickText('Smart Cleanup');
     const requestId = dom.sent.findLast(message => message.type === 'analyze-smart-cleanup-metadata').requestId;
-    dom.event({ status: 'cleanup-result', analyzedAt: new Date().toISOString(), cacheExpiresAt: new Date(Date.now() + 60_000).toISOString(),
+    dom.event({ status: 'cleanup-result', requestId, analyzedAt: new Date().toISOString(), cacheExpiresAt: new Date(Date.now() + 60_000).toISOString(),
       findings: [{ packageName: 'react', kind: 'likely-unused', confidence: 'high', severity: 'info', summary: 'No usage found.',
         evidence: { kind: 'likely-unused', reason: 'No usage found.', scannedFileCount: 1, truncated: false } }] });
     impact();

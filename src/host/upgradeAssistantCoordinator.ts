@@ -202,6 +202,12 @@ export interface SmartCleanupRemoveMessage {
 
 interface SmartCleanupRemovalEvidence {
   isCurrent(): boolean;
+  revalidate(): Promise<boolean>;
+}
+
+async function revalidateCleanupEvidence(evidence: SmartCleanupRemovalEvidence): Promise<boolean> {
+  const valid = await evidence.revalidate();
+  return valid && evidence.isCurrent();
 }
 
 export interface RemediationMessage {
@@ -2221,7 +2227,8 @@ export class UpgradeAssistantCoordinator {
   async handleAnalyzeSmartCleanupRemove(message: SmartCleanupRemoveMessage): Promise<void> {
     const requestedPackage = message.packages[0] ?? 'Smart Cleanup';
     const removalEvidence = this.options.smartCleanupRemovalEvidence?.(message.removalRequestId, message.packages) ?? null;
-    if (message.packages.length === 0 || removalEvidence == null || !removalEvidence.isCurrent()) {
+    if (message.packages.length === 0 || removalEvidence == null ||
+      !removalEvidence.isCurrent() || this.options.isDisposed()) {
       this.options.sink.postMessage({
         status: 'remove-error',
         package: requestedPackage,
@@ -2276,9 +2283,13 @@ export class UpgradeAssistantCoordinator {
       cancelled: false,
     };
     this.pendingRemovalAnalysis = pending;
+    const selectionProject = this.options.getSelectedProject()?.id;
+    const selectionGeneration = this.sourceGeneration.capture();
 
     const controller = await this.options.ensureController();
-    if (controller === undefined || pending.cancelled || this.pendingRemovalAnalysis !== pending) {
+    if (controller === undefined || pending.cancelled || this.pendingRemovalAnalysis !== pending ||
+      (smartCleanup !== undefined && (this.options.isDisposed() || this.panelDiscoveryAbort.signal.aborted ||
+        this.options.getSelectedProject()?.id !== selectionProject))) {
       if (this.pendingRemovalAnalysis === pending) this.pendingRemovalAnalysis = undefined;
       return;
     }
@@ -2301,7 +2312,13 @@ export class UpgradeAssistantCoordinator {
         if (this.pendingRemovalAnalysis === pending) this.pendingRemovalAnalysis = undefined;
         return;
       }
-      if (smartCleanup.evidence !== undefined && !smartCleanup.evidence.isCurrent()) {
+      const valid = smartCleanup.evidence === undefined || await revalidateCleanupEvidence(smartCleanup.evidence);
+      if (pending.cancelled || this.pendingRemovalAnalysis !== pending || this.options.isDisposed() ||
+        this.panelDiscoveryAbort.signal.aborted || this.options.getSelectedProject()?.id !== selectionProject) {
+        if (this.pendingRemovalAnalysis === pending) this.pendingRemovalAnalysis = undefined;
+        return;
+      }
+      if (!valid || !this.sourceGeneration.isCurrent(selectionGeneration)) {
         this.options.sink.postMessage({
           status: 'remove-error',
           package: requestedPackage,
@@ -3793,14 +3810,27 @@ export class UpgradeAssistantCoordinator {
     let completion: TransactionCompletion = 'not-started';
     const discovery = { id: analysisId, abort: new AbortController() };
     this.activeApplyDiscovery = discovery;
+    const executionProject = this.options.getSelectedProject()?.id;
+    const executionCurrent = (): boolean => !this.options.isDisposed() && !this.panelDiscoveryAbort.signal.aborted &&
+      !discovery.abort.signal.aborted && !handle.settled && this.activeApplyDiscovery === discovery &&
+      this.options.getSelectedProject()?.id === executionProject;
+    const stoppedBeforeMutation = (): boolean => {
+      if (executionCurrent()) return false;
+      if (handle.state === 'released' && !this.options.isDisposed() &&
+        this.options.getSelectedProject()?.id === executionProject) {
+        this.options.sink.postMessage({ status: 'remove-error', package: stored.reservationKey, error: CHANGE_STOPPED_ERROR });
+      }
+      return true;
+    };
     try {
       // Inside the try, so a rejected lookup still ends the reservation.
       const controller = await this.options.ensureController(true);
-      if (controller === undefined) return;
+      if (controller === undefined || stoppedBeforeMutation()) return;
       const selected = this.options.getSelectedProject();
       if (selected === undefined) return;
 
       const disk = await this.projectLoader(selected, true);
+      if (stoppedBeforeMutation()) return;
       // The target is resolved again right before writing. A refusal that
       // appeared since the review is reported as itself.
       const diskTarget = requireMutationTarget(disk);
@@ -3835,7 +3865,9 @@ export class UpgradeAssistantCoordinator {
           });
           return;
         }
-        if (!stored.smartCleanupEvidence.isCurrent()) {
+        const valid = await revalidateCleanupEvidence(stored.smartCleanupEvidence);
+        if (stoppedBeforeMutation()) return;
+        if (!valid || !this.sourceGeneration.isCurrent(executionSourceGeneration)) {
           this.options.sink.postMessage({
             status: 'remove-error',
             package: stored.reservationKey,
@@ -3890,8 +3922,8 @@ export class UpgradeAssistantCoordinator {
         return;
       }
 
-      if (this.activeApplyDiscovery === discovery) this.activeApplyDiscovery = undefined;
-      if (!this.sourceGeneration.isCurrent(executionSourceGeneration)) {
+      if (stored.smartCleanupEvidence === undefined && this.activeApplyDiscovery === discovery) this.activeApplyDiscovery = undefined;
+      if (!this.sourceGeneration.isCurrent(executionSourceGeneration) || discovery.abort.signal.aborted) {
         this.options.sink.postMessage({
           status: 'remove-error',
           package: stored.reservationKey,
@@ -3902,7 +3934,9 @@ export class UpgradeAssistantCoordinator {
         });
         return;
       }
-      if (stored.smartCleanupEvidence !== undefined && !stored.smartCleanupEvidence.isCurrent()) {
+      const cleanupValid = stored.smartCleanupEvidence === undefined || await revalidateCleanupEvidence(stored.smartCleanupEvidence);
+      if (stored.smartCleanupEvidence !== undefined && stoppedBeforeMutation()) return;
+      if (!cleanupValid || !this.sourceGeneration.isCurrent(executionSourceGeneration)) {
         this.options.sink.postMessage({
           status: 'remove-error',
           package: stored.reservationKey,
@@ -3939,9 +3973,22 @@ export class UpgradeAssistantCoordinator {
         handle.journal.data.cleanupAnalysisId = stored.id;
         await handle.journal.save();
       }
+      const cleanupEvidence = stored.smartCleanupEvidence;
       const transaction = await runUpgradeTransaction({
         ...(handle.journal === undefined ? {} : { journal: handle.journal }),
         allowlistedPaths,
+        ...(cleanupEvidence === undefined ? {} : {
+          signal: discovery.abort.signal,
+          beforeMutation: async () => {
+            // Outside files can still change between this final read and the first write.
+            // Confirmation, rollback and recovery limit harm. This check is not atomic.
+            const valid = await revalidateCleanupEvidence(cleanupEvidence);
+            return valid && executionCurrent() &&
+              this.sourceGeneration.isCurrent(executionSourceGeneration)
+              ? null
+              : { code: 'STALE_ANALYSIS', message: 'Project usage evidence changed before Smart Cleanup could begin. Analyze again.' };
+          },
+        }),
         files: handle.journal?.adapter() ?? files,
         beforeRestore: this.restoreGuard(selected, source.packageManager, disk.mutationTarget.identity),
         ...(stored.eligibilities.length === 0
@@ -3955,6 +4002,7 @@ export class UpgradeAssistantCoordinator {
             }),
         install: {
           execute: async () => {
+            if (this.activeApplyDiscovery === discovery) this.activeApplyDiscovery = undefined;
             this.options.sink.postMessage({ status: 'remove-progress', analysisId: stored.id, phase: 'installing' });
             const outcome = await prepared.execute();
             return outcome.ok
@@ -4029,6 +4077,13 @@ export class UpgradeAssistantCoordinator {
           },
         },
       });
+      if (transaction.refusal !== undefined) {
+        completion = transaction.completion;
+        if (executionCurrent()) this.options.sink.postMessage({
+          status: 'remove-error', package: stored.reservationKey, error: transaction.refusal,
+        });
+        return;
+      }
       const reconciliation = await this.reconcileRollback(handle, transaction.completion, stored.id);
       transaction.completion = reconciliation.completion;
       completion = transaction.completion;

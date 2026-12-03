@@ -1,3 +1,4 @@
+import { createPerformanceSession } from '../core/performance/measurement.js';
 import { registryForPackage } from '../core/compatibility/registryMetadataProvider.js';
 import { detectDeprecatedFindings } from '../core/hygiene/deprecated.js';
 import { DEFAULT_CONCURRENCY, runPool } from '../core/registry/pool.js';
@@ -5,6 +6,7 @@ import type { EtagStore } from '../core/registry/versions.js';
 import { fetchPackageVersionMetadata } from '../core/registry/versions.js';
 import type { HttpClient } from '../core/registry/http.js';
 import { isSafeSemverVersion } from '../core/upgrade/plan.js';
+import type { DependencyFinding } from '../core/hygiene/types.js';
 import type { PackageRow } from '../core/types.js';
 import type { DashboardController, MessageSink } from './dashboardController.js';
 import { installedVersionDeprecation } from './installedVersionDeprecation.js';
@@ -18,6 +20,8 @@ export interface SmartCleanupMetadataCoordinatorOptions {
   isDisposed(): boolean;
   /** Monotonic project/source generation advanced at the synchronous watcher boundary. */
   sourceGeneration(): number;
+  now?(): number;
+  performanceEnabled?(): boolean;
 }
 
 export interface SmartCleanupDeprecationEvidence {
@@ -26,17 +30,31 @@ export interface SmartCleanupDeprecationEvidence {
   installedVersions: Readonly<Record<string, string>>;
 }
 
+function metadataKey(controller: DashboardController, generation: number): string {
+  return JSON.stringify({
+    project: controller.root,
+    generation,
+    source: controller.upgradeSource,
+    versions: controller.lastResultRows().map(row => [row.name, row.current, row.unresolvable])
+      .sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
+  });
+}
+
 /**
  * Lazy metadata enrichment used only by Smart Cleanup. The normal dashboard
  * intentionally keeps its small `/latest` requests. This coordinator asks
  * for exact installed-version manifests only after the user opens cleanup.
  */
 export class SmartCleanupMetadataCoordinator {
+  private disposed = false;
   private active: { requestId: string; abort: AbortController } | undefined;
   private completed: {
     requestId: string;
     sourceGeneration: number;
     evidence: SmartCleanupDeprecationEvidence;
+    key: string;
+    fetchedAt: number;
+    findings: DependencyFinding[];
   } | undefined;
 
   constructor(private readonly options: SmartCleanupMetadataCoordinatorOptions) {}
@@ -62,6 +80,7 @@ export class SmartCleanupMetadataCoordinator {
   }
 
   dispose(): void {
+    this.disposed = true;
     this.cancel();
   }
 
@@ -81,11 +100,14 @@ export class SmartCleanupMetadataCoordinator {
     // still contains the old strings. Comparing only those strings afterward
     // would incorrectly bless that pre-change snapshot.
     const sourceGeneration = this.options.sourceGeneration();
+    const performance = createPerformanceSession('Packageawy cleanup metadata', this.options.performanceEnabled?.() ?? false);
+    performance.setMetadata('cached', false);
 
     try {
       const controller = await this.options.ensureController();
-      if (abort.signal.aborted || this.active !== active || this.options.isDisposed()) return;
+      if (abort.signal.aborted || this.active !== active || (this.disposed || this.options.isDisposed())) return;
       if (controller === undefined) {
+        this.completed = undefined;
         this.options.sink.postMessage({
           status: 'smart-cleanup-metadata-error',
           requestId,
@@ -94,6 +116,7 @@ export class SmartCleanupMetadataCoordinator {
         return;
       }
       if (this.options.sourceGeneration() !== sourceGeneration) {
+        this.completed = undefined;
         this.options.sink.postMessage({
           status: 'smart-cleanup-metadata-error',
           requestId,
@@ -104,6 +127,19 @@ export class SmartCleanupMetadataCoordinator {
 
       const source = controller.upgradeSource;
       const rows = controller.lastResultRows();
+      performance.setMetadata('direct dependencies', rows.length);
+      const key = metadataKey(controller, sourceGeneration);
+      const cached = this.completed;
+      if (cached !== undefined && cached.key === key && (this.options.now?.() ?? Date.now()) - cached.fetchedAt < 5 * 60_000) {
+        performance.setMetadata('cached', true);
+        this.completed = { ...cached, requestId };
+        this.options.sink.postMessage({
+          status: 'smart-cleanup-metadata-result', requestId, findings: cached.findings,
+          unavailablePackages: [], capability: smartCleanupProjectCapability(source),
+        });
+        return;
+      }
+      this.completed = undefined;
       const candidates = rows.filter(
         (row): row is typeof row & { current: string } =>
           row.current !== null && row.unresolvable === undefined && isSafeSemverVersion(row.current)
@@ -119,7 +155,9 @@ export class SmartCleanupMetadataCoordinator {
         total: candidates.length,
       });
 
+      const fetchedAt = this.options.now?.() ?? Date.now();
       let completed = 0;
+      const endMetadata = performance.start('installed metadata');
       const settled = await runPool(
         candidates,
         (row, signal) =>
@@ -136,7 +174,7 @@ export class SmartCleanupMetadataCoordinator {
           signal: abort.signal,
           onSettled: () => {
             completed += 1;
-            if (this.active !== active || this.options.isDisposed()) return;
+            if (this.active !== active || (this.disposed || this.options.isDisposed())) return;
             this.options.sink.postMessage({
               status: 'smart-cleanup-metadata-analyzing',
               requestId,
@@ -146,22 +184,16 @@ export class SmartCleanupMetadataCoordinator {
           },
         }
       );
-      if (abort.signal.aborted || this.active !== active || this.options.isDisposed()) return;
+      endMetadata();
+      if (abort.signal.aborted || this.active !== active || (this.disposed || this.options.isDisposed())) return;
 
       const currentController = await this.options.ensureController();
       // A newer request or a cancel can land during that await.
-      if (abort.signal.aborted || this.active !== active || this.options.isDisposed()) return;
+      if (abort.signal.aborted || this.active !== active || (this.disposed || this.options.isDisposed())) return;
       if (
         this.options.sourceGeneration() !== sourceGeneration ||
         currentController !== controller ||
-        currentController.upgradeSource.manifestText !== source.manifestText ||
-        currentController.upgradeSource.lockfileText !== source.lockfileText ||
-        currentController.upgradeSource.lockfilePath !== source.lockfilePath ||
-        currentController.upgradeSource.registry !== source.registry ||
-        JSON.stringify(currentController.upgradeSource.resolvedRegistry) !== JSON.stringify(source.resolvedRegistry) ||
-        currentController.upgradeSource.packageManager !== source.packageManager ||
-        currentController.upgradeSource.importerId !== source.importerId ||
-        currentController.upgradeSource.lockfileName !== source.lockfileName
+        metadataKey(currentController, sourceGeneration) !== key
       ) {
         this.options.sink.postMessage({
           status: 'smart-cleanup-metadata-error',
@@ -192,6 +224,9 @@ export class SmartCleanupMetadataCoordinator {
         ? {
             requestId,
             sourceGeneration,
+            key,
+            fetchedAt,
+            findings: detectDeprecatedFindings(exactRows),
             evidence: {
               deprecatedPackages: exactRows.map((row) => row.name).sort((left, right) => left.localeCompare(right)),
               installedVersions,
@@ -206,6 +241,7 @@ export class SmartCleanupMetadataCoordinator {
         capability: smartCleanupProjectCapability(source),
       });
     } finally {
+      performance.finish();
       if (this.active === active) this.active = undefined;
     }
   }

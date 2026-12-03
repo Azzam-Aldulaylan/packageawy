@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { UsageAnalysisCoordinator } from '../out/host/usage/usageCoordinator.js';
 import { appHarness } from './helpers/app-harness.mjs';
+import { DashboardPanel } from '../out/host/dashboardPanel.js';
+import { failedRequestSettlement } from '../out/host/failedRequestSettlement.js';
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
 function deferred() {
@@ -117,7 +119,7 @@ for (const phase of ['lookup', 'waiting', 'observing', 'owning']) {
     if (background || other) await until(() => f.scans.length === 1);
     if (phase === 'lookup') f.state.lookup = () => lookup.promise;
     openSmartCleanup(view);
-    const cleanup = f.coordinator.handleAnalyzeCleanup();
+    const cleanup = f.coordinator.handleAnalyzeCleanup({ requestId: view.sent.findLast(m => m.type === 'analyze-cleanup').requestId });
     const workspace = () => view.find('SmartCleanupWorkspace').props;
     const requestId = view.sent.findLast(m => m.type === 'analyze-smart-cleanup-metadata').requestId;
     if (phase === 'waiting') await until(() => f.count('cleanup-analyzing') === 1);
@@ -128,7 +130,7 @@ for (const phase of ['lookup', 'waiting', 'observing', 'owning']) {
     f.notifications[0].cancel();
     assert.equal(workspace().state.phase, 'cancelled', 'progress cancellation terminates the review immediately');
     assert.deepEqual(f.messages.filter(m => m.status === 'cleanup-error'), [{
-      status: 'cleanup-error',
+      status: 'cleanup-error', requestId,
       error: { code: 'CANCELLED', message: 'Cleanup analysis was cancelled. Select Analyze again.' },
     }]);
     if (phase === 'lookup') lookup.resolve(f.controller);
@@ -250,7 +252,7 @@ for (const change of ['identity', 'fingerprint', 'project', 'cancel-scan', 'disp
     await until(() => f.scans.length === 1);
     const scan = f.coordinator.activeScan;
     openSmartCleanup(view);
-    const cleanup = f.coordinator.handleAnalyzeCleanup();
+    const cleanup = f.coordinator.handleAnalyzeCleanup({ requestId: view.sent.findLast(m => m.type === 'analyze-cleanup').requestId });
     await until(() => scan.progressSubscribers.size === 2);
     if (change === 'identity') f.coordinator.invalidateProjectSource('project');
     if (change === 'fingerprint') f.controller.upgradeSource.manifestText += ' ';
@@ -283,7 +285,7 @@ for (const change of ['identity', 'fingerprint', 'project']) test(`Retry before 
   await until(() => f.scans.length === 1);
   const scan = f.coordinator.activeScan;
   openSmartCleanup(view);
-  const old = f.coordinator.handleAnalyzeCleanup();
+  const old = f.coordinator.handleAnalyzeCleanup({ requestId: view.sent.findLast(m => m.type === 'analyze-cleanup').requestId });
   await until(() => scan.progressSubscribers.size === 2);
   if (change === 'identity') f.coordinator.invalidateProjectSource('project');
   if (change === 'fingerprint') f.controller.upgradeSource.manifestText += ' ';
@@ -292,7 +294,7 @@ for (const change of ['identity', 'fingerprint', 'project']) test(`Retry before 
   workspace().onAnalyze();
   view.render();
   assert.equal(view.sent.filter(m => m.type === 'analyze-cleanup').length, 2);
-  const retry = f.coordinator.handleAnalyzeCleanup();
+  const retry = f.coordinator.handleAnalyzeCleanup({ requestId: view.sent.findLast(m => m.type === 'analyze-cleanup').requestId });
   assert.notEqual(retry, old, 'a superseded request cannot absorb Retry');
   await until(() => f.count('cleanup-analyzing') === 2);
   f.notifications[0].cancel();
@@ -464,7 +466,7 @@ for (const mismatch of ['coverage', 'identity', 'project']) test(`cleanup waits 
   if (mismatch === 'identity') f.controller.upgradeSource.manifestText += ' ';
   if (mismatch === 'project') f.state.selected = { ...f.state.selected, id: 'other' };
   openSmartCleanup(view);
-  const cleanup = f.coordinator.handleAnalyzeCleanup();
+  const cleanup = f.coordinator.handleAnalyzeCleanup({ requestId: view.sent.findLast(m => m.type === 'analyze-cleanup').requestId });
   const workspace = () => view.find('SmartCleanupWorkspace').props;
   const requestId = view.sent.findLast(m => m.type === 'analyze-smart-cleanup-metadata').requestId;
   view.event({ status: 'smart-cleanup-metadata-result', requestId, findings: [], unavailablePackages: [], capability: { executionSupported: true } });
@@ -573,4 +575,61 @@ for (const exit of ['error', 'empty']) test(`cleanup ${exit} before starting a s
   await f.finish(0);
   await until(() => f.count('cleanup-result') === (exit === 'empty' ? 2 : 1));
   assert.equal(f.count('cleanup-error'), exit === 'error' ? 1 : 0);
+});
+
+test('a correlated cleanup joining background publishes its own review reply without renewing cache timestamps', async t => {
+  const view = appHarness(t);
+  const f = fixture(t, message => view.event(message));
+  const background = f.coordinator.handleAnalyzeCleanup({ background: true });
+  await until(() => f.scans.length === 1);
+  openSmartCleanup(view);
+  const requestId = view.sent.findLast(m => m.type === 'analyze-cleanup').requestId;
+  const cleanup = f.coordinator.handleAnalyzeCleanup({ requestId });
+  assert.equal(f.coordinator.handleAnalyzeCleanup({ requestId }), cleanup);
+  await until(() => f.coordinator.activeScan.progressSubscribers.size === 2);
+  for (const subscriber of f.coordinator.activeScan.progressSubscribers) subscriber(1, 2);
+  assert.ok(f.messages.filter(m => m.status === 'cleanup-analyzing').every(m => m.requestId === requestId));
+  await f.finish(0);
+  assert.deepEqual(await Promise.all([background, cleanup]), [true, true]);
+  const results = f.messages.filter(m => m.status === 'cleanup-result');
+  assert.equal(results.length, 2);
+  assert.equal(results[0].requestId, undefined);
+  assert.equal(results[1].requestId, requestId);
+  assert.equal(results[1].cacheExpiresAt, results[0].cacheExpiresAt);
+  assert.deepEqual(results[1].findings, results[0].findings);
+  assert.ok(view.sent.some(m => m.type === 'analyze-removal-impact'));
+});
+
+test('a new review ID cannot be absorbed by the previous in-flight foreground cleanup', async t => {
+  const f = fixture(t), lookup = deferred();
+  f.state.lookup = () => lookup.promise;
+  const first = f.coordinator.handleAnalyzeCleanup({ requestId: 'old-review' });
+  const current = f.coordinator.handleAnalyzeCleanup({ requestId: 'current-review' });
+  assert.notEqual(current, first);
+  f.state.lookup = undefined;
+  lookup.resolve(f.controller);
+  await f.finish(0);
+  assert.deepEqual(await Promise.all([first, current]), [false, true]);
+  assert.ok(f.messages.filter(m => m.status.startsWith('cleanup-')).every(m => m.requestId === 'current-review'));
+});
+
+test('panel admission and unexpected cleanup failures retain the review request ID', async () => {
+  const messages = [], requests = [];
+  let busy = true;
+  const panel = {
+    sink: { postMessage: message => messages.push(message) },
+    upgradeCoordinator: { isMutationBusy: () => busy },
+    usageCoordinator: { handleAnalyzeCleanup: async options => requests.push(options) },
+  };
+  const request = { type: 'analyze-cleanup', requestId: 'review' };
+  await DashboardPanel.prototype.handleOtherMessage.call(panel, request);
+  assert.equal(messages[0].requestId, 'review');
+  assert.equal(messages[0].error.code, 'UPGRADE_IN_PROGRESS');
+  assert.deepEqual(requests, []);
+  busy = false;
+  await DashboardPanel.prototype.handleOtherMessage.call(panel, request);
+  assert.deepEqual(requests, [{ requestId: 'review' }]);
+  const error = failedRequestSettlement(request);
+  assert.equal(error.status, 'cleanup-error');
+  assert.equal(error.requestId, 'review');
 });

@@ -22,10 +22,11 @@
  * removals blocked.
  */
 import * as path from 'node:path';
-import { lstat, readdir, readFile, readlink, realpath } from 'node:fs/promises';
+import { OutsideConfigProof, OutsideConfigReader, OutsideConfigPassStopped } from './outsideConfigProof.js';
+import type { OutsideConfigFileSystem, OutsideConfigLimits } from './outsideConfigProof.js';
 import { scanSourceForStaticSpecifiers } from '../../core/usage/importScan.js';
 import type { ScriptLanguage } from '../../core/usage/importScan.js';
-import { canonicalPath, relatePaths } from '../pathIdentity.js';
+import { relatePaths } from '../pathIdentity.js';
 import { jsonStrings, parseJsonc } from './jsonc.js';
 
 export const OUTSIDE_LINK_REFERENCE_REASON = 'linked AI tool folders outside the project that the project refers to';
@@ -53,9 +54,7 @@ const ALIAS_MAP_KEY = /["']?\b(?:paths|alias|aliases|fallback|moduleNameMapper|i
 const ESCAPE = /\\u\{([0-9a-fA-F]{1,6})\}|\\u([0-9a-fA-F]{4})|\\x([0-9a-fA-F]{2})|%([0-9a-fA-F]{2})|\\([^\r\n])/g;
 const TS_CONFIG = /^[jt]sconfig.*\.json$/i;
 const JSON_FILE = /\.json[c5]?$/i;
-const MAX_EXTENDS = 512;
-/** JSON files read from one config package before it counts as a reference. */
-const MAX_PACKAGE_FILES = 200;
+
 
 function stripExcludeLists(text: string): string {
   return text.replace(EXCLUDE_LIST, (match: string, offset: number) => (insideAliasMap(text, offset) ? match : ''));
@@ -96,12 +95,21 @@ export class OutsideProjectLinks {
   /** Lower-case AI tool folder names on the way to each excluded link, and where the links lead. */
   private readonly names = new Set<string>();
   private mentioned = false;
+  private reader!: OutsideConfigReader;
+  private proof: OutsideConfigProof | undefined;
+  private roots: readonly string[] | null = [];
+  private readonly resolutions = new Map<string, Promise<string[]>>();
+  private readonly packageFiles = new Map<string, Promise<string[] | null>>();
+
+  get outsideConfigProof(): OutsideConfigProof | undefined { return this.proof; }
 
   constructor(
     private readonly projectRoot: string,
     private readonly canonicalProject: string | null,
     /** Files and folders this check read, so changing them invalidates the result. */
-    private readonly recordFile: (file: string) => void = () => {}
+    private readonly recordFile: (file: string) => void = () => {},
+    private readonly io?: OutsideConfigFileSystem,
+    private readonly limits?: OutsideConfigLimits
   ) {}
 
   /**
@@ -111,8 +119,36 @@ export class OutsideProjectLinks {
   async prepare(
     files: readonly string[],
     isCancelled: () => boolean = () => false,
-    findConfigs: () => Promise<readonly string[]> = async () => []
+    findConfigs: (isCancelled: () => boolean) => Promise<readonly string[]> = async () => []
   ): Promise<void> {
+    this.reader = new OutsideConfigReader(isCancelled, this.io, this.limits);
+    const retainedFiles = [...files];
+    try {
+      await this.walk(retainedFiles, isCancelled, findConfigs);
+    } catch (error) {
+      if (!(error instanceof OutsideConfigPassStopped)) throw error;
+    }
+    if (this.links.length === 0) return;
+    const signatures = new Map(this.reader.signatures);
+    const roots = this.roots === null ? null : JSON.stringify(this.roots);
+    this.proof = new OutsideConfigProof(async isCancelled => {
+      const next = new OutsideProjectLinks(this.projectRoot, this.canonicalProject, () => {}, this.io, this.limits);
+      next.reader = new OutsideConfigReader(isCancelled, this.io, this.limits);
+      try {
+        await next.walk(retainedFiles, isCancelled, findConfigs);
+      } catch (error) {
+        if (!(error instanceof OutsideConfigPassStopped)) return false;
+      }
+      if (isCancelled() || next.links.length === 0 || (roots !== null && roots !== JSON.stringify(next.roots))) return false;
+      for (const [key, signature] of signatures) {
+        if (signature !== null && next.reader.signatures.get(key) !== signature) return false;
+      }
+      for (const key of next.reader.signatures.keys()) if (!signatures.has(key)) return false;
+      return true;
+    });
+  }
+
+  private async walk(files: readonly string[], isCancelled: () => boolean, findConfigs: (isCancelled: () => boolean) => Promise<readonly string[]>): Promise<void> {
     if (this.canonicalProject === null) return;
     const candidates = new Map<string, string>();
     for (const file of files) {
@@ -136,13 +172,19 @@ export class OutsideProjectLinks {
       for (let offset = 0; offset < level.length; offset += LSTAT_BATCH) {
         if (isCancelled()) return;
         const batch = level.slice(offset, offset + LSTAT_BATCH);
-        const flags = await Promise.all(batch.map((candidate) =>
-          lstat(candidate).then((info) => info.isSymbolicLink(), () => false)));
+        const flags = [];
+        for (const candidate of batch) {
+          const info = await this.reader.observe('link-kind', candidate, () => this.reader.io.lstat(candidate), info =>
+            info.isSymbolicLink() ? 'link' : info.isDirectory() ? 'directory' : info.isFile() ? 'file' : 'unsupported');
+          flags.push(info?.isSymbolicLink() === true);
+        }
         for (const [index, candidate] of batch.entries()) {
           if (flags[index] !== true) continue;
           let target: string;
           try {
-            target = await canonicalPath(candidate);
+            const resolved = await this.reader.observe('link-realpath', candidate, () => this.reader.io.realpath(candidate), String);
+            if (resolved === null) continue;
+            target = resolved;
           } catch {
             continue; // A broken link stays an ordinary unreadable file.
           }
@@ -156,16 +198,27 @@ export class OutsideProjectLinks {
       }
     }
     if (this.links.length === 0) return;
-    const configs = [
-      ...EXTRA_ALIAS_FILES.map((name) => path.join(this.projectRoot, name)),
-      ...[...files, ...await findConfigs()].filter((file) => TS_CONFIG.test(path.basename(file)) && !this.covers(file)),
-    ];
+    const configRoots = (discovered: readonly string[]): string[] => [...new Set([
+      ...EXTRA_ALIAS_FILES.map(name => path.join(this.projectRoot, name)),
+      ...[...files, ...discovered].filter(file => TS_CONFIG.test(path.basename(file)) && !this.covers(file)),
+    ])].sort();
+    const discovered = await this.reader.observe('roots', this.projectRoot, () => findConfigs(isCancelled),
+      found => found.length > this.reader.limits.roots || configRoots(found).length > this.reader.limits.roots
+        ? null : JSON.stringify([...new Set(found)].sort())) ?? [];
+    this.reader.check();
+    const configs = configRoots(discovered);
+    if (discovered.length > this.reader.limits.roots || configs.length > this.reader.limits.roots) {
+      this.roots = null;
+      this.reader.stop();
+    }
+    this.roots = Object.freeze(configs);
     await this.followConfigs(configs, isCancelled);
   }
 
   /** Code can also reach the files through the place the link leads to. */
   private async addDestination(link: string, target: string): Promise<void> {
-    const written = await readlink(link).then((value) => path.resolve(path.dirname(link), value), () => target);
+    const value = await this.reader.observe('readlink', link, () => this.reader.io.readlink(link), String);
+    const written = value === null ? target : path.resolve(path.dirname(link), value);
     for (const destination of new Set([target, written])) {
       this.names.add(slashes(destination));
       const relative = slashes(path.relative(this.projectRoot, destination)).replace(/^(?:\.\.\/)+/, '');
@@ -178,12 +231,14 @@ export class OutsideProjectLinks {
     const queue = [...configs];
     const seen = new Set<string>();
     let extended = 0;
-    while (queue.length > 0 && !this.mentioned && !isCancelled()) {
+    while (queue.length > 0) {
+      this.reader.check();
+      if (isCancelled()) return;
       const file = queue.shift() as string;
       if (seen.has(file)) continue;
       seen.add(file);
       this.recordFile(file);
-      const text = await readFile(file, 'utf8').catch(() => null);
+      const text = await this.reader.file(file);
       if (text === null) continue;
       const parsed = this.checkJson(text);
       if (parsed === undefined) {
@@ -195,10 +250,8 @@ export class OutsideProjectLinks {
       const values = typeof value === 'string' ? [value] : Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
       for (const extension of values) {
         // A chain too long to follow could hide an alias, so it counts as a reference.
-        if (++extended > MAX_EXTENDS) {
-          this.mentioned = true;
-          return;
-        }
+        this.reader.check();
+        if (++extended > this.reader.limits.extensions) this.reader.stop();
         queue.push(...await this.extendedConfigPaths(file, extension));
       }
     }
@@ -209,6 +262,7 @@ export class OutsideProjectLinks {
    * it, so its `tsconfig` and `exports` entries need no exact resolution.
    */
   private async extendedConfigPaths(from: string, value: string): Promise<string[]> {
+    this.reader.check();
     if (value === '') return [];
     if (value.startsWith('.') || path.isAbsolute(value)) {
       const base = path.resolve(path.dirname(from), value);
@@ -217,43 +271,65 @@ export class OutsideProjectLinks {
     const segments = value.split('/');
     const name = segments.slice(0, value.startsWith('@') ? 2 : 1).join('/');
     // Node looks beside the real file too, as in a pnpm store.
-    const real = await realpath(from).catch(() => from);
+    const real = await this.reader.observe('resolve-realpath', from, () => this.reader.io.realpath(from), String);
+    if (real === null) return [];
     const found: string[] = [];
     for (const start of new Set([path.dirname(from), path.dirname(real)])) {
       for (let directory = start; ; directory = path.dirname(directory)) {
-        // The exact file may be created later, so its path is watched too.
-        const exact = path.join(directory, 'node_modules', value);
-        for (const candidate of [exact, `${exact}.json`, path.join(exact, 'tsconfig.json')]) this.recordFile(candidate);
-        // A nearer copy may lack the requested file, so every copy up the tree is read.
-        const files = await this.packageJsonFiles(path.join(directory, 'node_modules', name));
-        if (files !== null) found.push(...files);
+        const key = JSON.stringify([directory, value]);
+        let resolution = this.resolutions.get(key);
+        if (resolution === undefined) {
+          resolution = this.resolvePackageConfig(directory, value, name);
+          this.resolutions.set(key, resolution);
+        }
+        found.push(...await resolution);
         if (path.dirname(directory) === directory) break;
       }
     }
     return found;
   }
 
-  private async packageJsonFiles(packageDir: string): Promise<string[] | null> {
+  private async resolvePackageConfig(directory: string, value: string, name: string): Promise<string[]> {
+    // Missing nearer copies are evidence too: a later install can change resolution.
+    const exact = path.join(directory, 'node_modules', value);
+    for (const candidate of [exact, `${exact}.json`, path.join(exact, 'tsconfig.json')]) {
+      this.reader.check();
+      this.recordFile(candidate);
+      await this.reader.file(candidate);
+    }
+    return await this.packageJsonFiles(path.join(directory, 'node_modules', name)) ?? [];
+  }
+
+  private packageJsonFiles(packageDir: string): Promise<string[] | null> {
+    let pending = this.packageFiles.get(packageDir);
+    if (pending === undefined) {
+      pending = this.readPackageJsonFiles(packageDir);
+      this.packageFiles.set(packageDir, pending);
+    }
+    return pending;
+  }
+
+  private async readPackageJsonFiles(packageDir: string): Promise<string[] | null> {
     const found: string[] = [];
-    const visit = async (directory: string): Promise<boolean> => {
+    const visit = async (directory: string, depth: number): Promise<void> => {
+      this.reader.check();
       this.recordFile(directory);
-      const entries = await readdir(directory, { withFileTypes: true }).catch(() => null);
-      if (entries === null) return directory !== packageDir;
+      const entries = await this.reader.directory(directory, depth);
+      if (entries === null) return;
       for (const entry of entries) {
+        this.reader.check();
         const file = path.join(directory, entry.name);
         if (entry.isDirectory()) {
-          if (entry.name !== 'node_modules' && !await visit(file)) return false;
+          if (entry.name !== 'node_modules') await visit(file, depth + 1);
         } else if (JSON_FILE.test(entry.name)) {
           found.push(file);
-          if (found.length > MAX_PACKAGE_FILES) return false;
+          if (found.length > this.reader.limits.packageFiles) this.reader.stop();
+        } else if (!entry.isFile()) {
+          this.reader.uncertain = true;
         }
       }
-      return true;
     };
-    if (!await visit(packageDir)) {
-      if (found.length > MAX_PACKAGE_FILES) this.mentioned = true;
-      return found.length > MAX_PACKAGE_FILES ? [] : null;
-    }
+    await visit(packageDir, 0);
     return found;
   }
 
@@ -315,6 +391,6 @@ export class OutsideProjectLinks {
   }
 
   get referenced(): boolean {
-    return this.mentioned;
+    return this.mentioned || this.reader?.uncertain === true;
   }
 }

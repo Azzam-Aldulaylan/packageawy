@@ -443,7 +443,7 @@ test('Smart Cleanup removal is capability-gated and rechecks host usage evidence
       isDisposed: () => false,
       reloadFinalState: async () => {},
       flushDeferredChanges: async () => {},
-      smartCleanupRemovalEvidence: () => ({ isCurrent: evidenceCurrent }),
+      smartCleanupRemovalEvidence: () => ({ isCurrent: evidenceCurrent, revalidate: async () => evidenceCurrent() }),
       loadProject: async () => ({ root: '/workspace', ...source }),
     });
     return { coordinator, messages, validationCalls: () => validationCalls };

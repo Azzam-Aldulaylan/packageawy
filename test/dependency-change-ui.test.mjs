@@ -365,7 +365,7 @@ function preparedCleanupApp(start = true) {
     canChangeProject: false, hygieneFindings: [], extensionVersion: 'test', builtAt: generatedAt,
   } });
   component(app.tree(), 'Dashboard').props.onOpenSmartCleanup();
-  app.receive({ status: 'cleanup-result', findings: [], analyzedAt: generatedAt, cacheExpiresAt: '2099-01-01T00:00:00.000Z' });
+  app.receive({ status: 'cleanup-result', requestId: sent.findLast(m => m.type === 'analyze-cleanup').requestId, findings: [], analyzedAt: generatedAt, cacheExpiresAt: '2099-01-01T00:00:00.000Z' });
   let workspace = component(app.tree(), 'SmartCleanupWorkspace');
   assert.ok(workspace, 'Smart Cleanup is open');
   workspace.props.dispatch({ type: 'analysis-ready', requestId: workspace.props.state.requestId, plan: {

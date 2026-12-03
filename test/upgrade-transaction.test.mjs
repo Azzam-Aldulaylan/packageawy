@@ -1107,3 +1107,45 @@ for (const fault of ['EIO', 'TypeError']) test(`rollback post-precheck ${fault} 
   assert.equal(files.text(manifestPath), 'manifest-before');
   assert.equal(files.text(lockfilePath), 'lock-after');
 });
+
+for (const journaled of [false, true]) test(`awaited pre-mutation refusal after snapshotting is clean with journal ${journaled}`, async () => {
+  const files = new MemoryFiles({ '/package.json': present('before'), '/package-lock.json': present('lock') });
+  const reads = [], events = [];
+  files.onRead = file => reads.push(file);
+  let release, entered;
+  const gate = new Promise(resolve => { release = resolve; });
+  const arrived = new Promise(resolve => { entered = resolve; });
+  const result = runUpgradeTransaction({
+    allowlistedPaths: ['/package.json', '/package-lock.json'], files,
+    ...(journaled ? { journal: { record: async step => { events.push(step); } } } : {}),
+    manifestStage: { path: '/package.json', expectedContents: encoder.encode('before'), contents: encoder.encode('after') },
+    beforeMutation: async () => {
+      assert.deepEqual(reads, ['/package.json', '/package-lock.json']);
+      entered(); await gate;
+      return { code: 'STALE_ANALYSIS', message: 'Analyze again.' };
+    },
+    install: { execute: async () => { assert.fail('install must not run'); } },
+  });
+  await arrived;
+  assert.deepEqual(files.casCalls, [], 'snapshot completion waits for the hook');
+  release();
+  const completed = await result;
+  assert.equal(completed.completion, 'not-started');
+  assert.equal(completed.reason, 'pre-mutation-refused');
+  assert.equal(completed.refusal.code, 'STALE_ANALYSIS');
+  assert.equal(completed.install.status, 'not-run');
+  assert.equal(completed.manifestStage.status, 'not-run');
+  assert.equal(completed.rollback.status, 'not-needed');
+  assert.equal(files.text('/package.json'), 'before');
+  assert.deepEqual(events, []);
+});
+
+test('a successful awaited pre-mutation hook permits the existing transaction', async () => {
+  const files = new MemoryFiles({ '/package.json': present('before') });
+  let checked = false;
+  const result = await runUpgradeTransaction({ allowlistedPaths: ['/package.json'], files,
+    beforeMutation: async () => { await Promise.resolve(); checked = true; return null; },
+    install: successfulInstall(() => { assert.equal(checked, true); }), verifier: passedVerification(),
+  });
+  assert.equal(result.completion, 'kept');
+});
