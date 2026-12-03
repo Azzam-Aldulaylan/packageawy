@@ -725,13 +725,20 @@ for (const [name, Component, props] of [['single', UpgradeReviewPanel, panelProp
   });
 }
 
-test('an unknown resolver result with full coverage keeps the plain unavailable line', () => {
+test('an unknown resolver result with full coverage shows a lead and retains its explanation in details', () => {
   const explanation = 'Package-manager resolution verification was unavailable.';
   const value = analysis({ compatibility: { status: 'unknown', completeness: 'partial', findings: [],
     resolverVerification: { status: 'unknown', packageManager: 'npm', packageManagerVersion: '10', code: 'RESOLVER_UNAVAILABLE', explanation } } });
-  const html = render(UpgradeReviewPanel, { ...panelProps, analysis: value });
-  assert.ok(html.includes('Static checks completed, but npm/pnpm verification was unavailable.'));
-  assert.ok(!html.includes(explanation));
+  const dom = new JSDOM(render(UpgradeReviewPanel, { ...panelProps, analysis: value }));
+  try {
+    const area = reviewArea(dom.window.document, 'single', 'dependency');
+    const result = area.querySelector('.compatibility-findings .outcome-status--unknown');
+    assert.equal(result.querySelector('.finding__line').textContent, 'npm or pnpm could not finish this check.');
+    const details = result.querySelector('details');
+    assert.equal(details.querySelector('summary').textContent, 'Package manager check details');
+    assert.equal(details.querySelector('p').textContent, explanation);
+    assert.equal(details.open, false);
+  } finally { dom.window.close(); }
 });
 
 test('resolver conflicts display their reason without claiming resolution succeeded', () => {

@@ -3265,6 +3265,12 @@ body.vscode-high-contrast-light .dialog-footer .button--primary:hover:not(:disab
   animation: dashboard-refresh-spin 1.2s linear infinite;
 }
 
+.manage-modal__footer-notes {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
 .manage-modal__footer-note {
   display: flex;
   align-items: center;
