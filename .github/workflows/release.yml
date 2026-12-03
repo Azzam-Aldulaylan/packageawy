@@ -6,6 +6,10 @@ name: Release
 on:
   workflow_dispatch:
     inputs:
+      expected_sha:
+        description: Full 40-character lowercase commit SHA of the approved release candidate
+        type: string
+        required: true
       pre_release:
         description: Publish as a pre-release (odd minor versions are pre-releases)
         type: boolean
@@ -64,6 +68,12 @@ jobs:
         with:
           node-version: 22
           cache: npm
+
+      - name: Verify the release candidate SHA
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          RELEASE_SHA: ${{ github.sha }}
+        run: node scripts/release/check-expected-sha.mjs
 
       - name: Install
         run: npm ci

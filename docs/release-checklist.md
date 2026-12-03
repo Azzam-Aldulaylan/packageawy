@@ -29,6 +29,7 @@ Releases are published by the **Release** workflow. It runs only when started by
 1. Open the repository's **Actions** tab and choose **Release**.
 2. Choose **Run workflow** and keep the default branch selected.
 3. Choose the inputs:
+   - **expected_sha**: required for dry runs and real releases. Paste the release candidate's full 40-character lowercase hex commit SHA. The workflow rejects an empty or malformed value, or a value that differs from the dispatched commit (`github.sha`), before packaging or publication.
    - **pre_release**: on for a pre-release. The workflow fails when the channel does not match the odd and even minor version rule above.
    - **publish_marketplace**: publish to the Visual Studio Marketplace.
    - **publish_open_vsx**: publish to Open VSX.
@@ -36,9 +37,11 @@ Releases are published by the **Release** workflow. It runs only when started by
    - **dry_run**: run release verification, VSIX packaging, VSIX smoke tests, and JetBrains builds and verification. Stop before signing, publishing, or creating a tag or release.
 4. Choose **Run workflow** again to start it.
 
+Start with **dry_run** on and test that run's packaged artifacts. After approval, dispatch the real release with **dry_run** off, the store inputs chosen explicitly, and the same approved candidate SHA in **expected_sha**. Any later change makes a new candidate and requires repeating the affected checks. If the SHA check fails, dispatch the approved candidate correctly or test and approve a new candidate.
+
 The workflow then does the following:
 
-- Runs lint first. Checks the version, dated changelog section, release channel, existing tag, and existing versions in the VS Code Marketplace and Open VSX. Runs the typecheck and tests.
+- Runs lint first. Verifies the default branch and expected candidate SHA early in verification. Checks the version, dated changelog section, release channel, existing tag, and existing versions in the VS Code Marketplace and Open VSX. Runs the typecheck and tests.
 - Packages the VSIX once, checks its contents, and records its SHA-256.
 - Installs that VSIX into a clean VS Code on Linux, Windows and macOS and opens the dashboard.
 - Always builds and tests the JetBrains plugin with the production bundles and real sidecar. Verifies it against WebStorm and records the plugin ZIP's SHA-256 before any publishing starts.
