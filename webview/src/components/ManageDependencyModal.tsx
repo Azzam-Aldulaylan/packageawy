@@ -687,12 +687,15 @@ export function ManageDependencyModal({
             role="tabpanel"
             aria-labelledby={`manage-tab-${activeTab}`}
           >
-            <DependencyChangeStatus />
-            {content}
+            <div className="manage-modal__content">
+              <DependencyChangeStatus />
+              {content}
+            </div>
             {showUpgradeIdleNote || (showFooterNote && footerNote !== null) ? (
               <div className="manage-modal__footer-notes">
                 {showUpgradeIdleNote ? (
                   <p className="manage-modal__footer-note">
+                    <IconInfo className="manage-modal__footer-note-icon" aria-hidden="true" />
                     Checks registry and security information and may run npm or pnpm in a temporary folder. Your project files are unchanged.
                   </p>
                 ) : null}

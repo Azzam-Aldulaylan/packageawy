@@ -419,15 +419,7 @@ export function App(): ReactElement {
   const upgradeEnrichmentRef = useRef<UpgradeEnrichmentUiState | null>(null);
   const pendingEnrichmentDashboardMessageRef = useRef<HostToWebviewMessage | null>(null);
   const [usageByPackage, setUsageByPackage] = useState<ReadonlyMap<string, UsageRequestState>>(() => new Map());
-  // Read inside the auto-scan effect below without making it a dependency,
-  // the effect must only re-run when `manageRow` itself changes (a new
-  // Manage session open), never merely because some package's usage state
-  // updated, or it would re-request on every progress tick / error for whichever
-  // package's modal happens to still be open.
-  const usageByPackageRef = useRef<ReadonlyMap<string, UsageRequestState>>(new Map());
-  useEffect(() => {
-    usageByPackageRef.current = usageByPackage;
-  }, [usageByPackage]);
+  const manageUsageSessionRef = useRef<{ packageName: string | null; opening: boolean }>({ packageName: null, opening: false });
   const [cleanupState, setCleanupState] = useState<
     | { phase: 'idle' }
     | { phase: 'analyzing'; scanned: number; total: number }
@@ -1225,7 +1217,7 @@ export function App(): ReactElement {
           if ((incoming.requestId === undefined || matchesReview) && Date.parse(incoming.cacheExpiresAt) <= Date.now()) {
             if (activeSmartCleanupRequestIdRef.current !== null) {
               dispatchSmartCleanup({
-                type: 'source-stale',
+                type: 'source-invalidated',
                 message: 'Project source changed after this cleanup review. Analyze again to refresh the evidence.',
               });
             }
@@ -1287,7 +1279,7 @@ export function App(): ReactElement {
             message: incoming.error.message,
           });
           if (incoming.error.code === 'STALE_SOURCE') {
-            dispatchSmartCleanup({ type: 'source-stale', message: incoming.error.message });
+            dispatchSmartCleanup({ type: 'source-invalidated', message: incoming.error.message });
           }
           return;
         }
@@ -1348,7 +1340,7 @@ export function App(): ReactElement {
               message: incoming.error.message,
             });
             if (incoming.error.code === 'STALE_SOURCE') {
-              dispatchSmartCleanup({ type: 'source-stale', message: incoming.error.message });
+              dispatchSmartCleanup({ type: 'source-invalidated', message: incoming.error.message });
             }
             if (smartCleanupOpenRef.current) {
               if (incoming.error.code !== 'STALE_SOURCE') {
@@ -1424,7 +1416,7 @@ export function App(): ReactElement {
               smartCleanupExecutionRef.current === null
             ) {
               dispatchSmartCleanup({
-                type: 'source-stale',
+                type: 'source-invalidated',
                 message: 'The project dependency snapshot changed. Analyze Smart Cleanup again before removing anything.',
               });
             }
@@ -1992,20 +1984,30 @@ export function App(): ReactElement {
     if (manageRemovalRef.current?.phase !== 'running') setManageRemoval(null);
   }, [setManageRemoval]);
 
-  // Opening Manage dependency for a package kicks off its usage analysis
-  // quietly in the background: no button press needed, and never part of
-  // the main loading skeleton (see UsageReferencesPanel.tsx and Overview's
-  // own "Checking usage…" glance row). Only fires when `manageRow` itself
-  // changes (a new Manage session open), and skips it entirely when a
-  // result is already cached for this package this session. The host's own
-  // fingerprint/TTL cache (usageCoordinator.ts) is the backstop either way,
-  // so a redundant request here would still resolve instantly rather than
-  // rescanning.
+  // Each Manage session retries unfinished usage. During that session only a
+  // missing entry retries (after a snapshot settles), never progress or errors.
+  // Consume the opening flag before posting so rerenders cannot duplicate it.
   useEffect(() => {
-    if (manageRow === null) return;
-    if (usageByPackageRef.current.get(manageRow)?.phase === 'done') return;
+    const session = manageUsageSessionRef.current;
+    if (session.packageName !== manageRow) {
+      session.packageName = manageRow;
+      session.opening = manageRow !== null;
+    }
+    if (
+      manageRow === null ||
+      (message?.status !== 'ready' && message?.status !== 'partial-error')
+    ) return;
+    const opening = session.opening;
+    session.opening = false;
+    const usage = usageByPackage.get(manageRow);
+    if (usage?.phase === 'done' || (!opening && usage !== undefined)) return;
+    setUsageByPackage((previous) => {
+      const next = new Map(previous);
+      next.set(manageRow, { phase: 'analyzing' });
+      return next;
+    });
     vscode.postMessage({ type: 'where-used', package: manageRow });
-  }, [manageRow]);
+  }, [manageRow, message?.status, usageByPackage]);
 
   const requestReanalyzeUsage = useCallback((packageName: string) => {
     setUsageByPackage((previous) => {
@@ -2207,6 +2209,7 @@ export function App(): ReactElement {
       activeTargetRequestIdRef.current = null;
       setUpgradeTargetState({ phase: 'idle' });
       setSelectedManageTarget(null);
+      targetScopeRef.current = null;
       return;
     }
 

@@ -203,6 +203,11 @@ export class UsageAnalysisCoordinator {
   private readonly analysisState = new UsageAnalysisState(USAGE_CACHE_TTL_MS);
   /** Request-visible usage state currently rendered by package, scoped to its project. */
   private readonly visibleUsageProjects = new Map<string, string>();
+  /** Active accepted requests that own later publications for their package. */
+  private readonly latestUsageRequests = new Map<string, number>();
+  /** Retained after completion to retire older controller lookups; busy refusals never advance it. */
+  private readonly lastAcceptedUsageRequests = new Map<string, number>();
+  private usageRequestSequence = 0;
   /** Cleanup findings have no protocol reset, so retain their real analysis time for an expired empty supersession result. */
   private visibleCleanup: { projectId: string; analyzedAt?: string } | undefined;
   /** Correlation identity for the removal-impact result currently visible in the webview. */
@@ -363,6 +368,8 @@ export class UsageAnalysisCoordinator {
     this.foregroundOperations.cancelActive((consumer) => {
       if (shouldCancelUnderlyingUsageScan(consumer.ownsScan)) consumer.scan.cts.cancel();
     });
+    this.latestUsageRequests.clear();
+    this.lastAcceptedUsageRequests.clear();
     this.referenceStore.clear();
   }
 
@@ -561,132 +568,171 @@ export class UsageAnalysisCoordinator {
 
   /** On-demand, single-package usage scan, never runs a full cleanup pass just to answer one package. */
   async handleWhereUsed(message: WhereUsedMessage, bypassCache = false): Promise<void> {
-    const controller = await this.options.ensureController();
-    if (controller === undefined) return;
-    const row = controller.lastResultRows().find((candidate) => candidate.name === message.package);
-    if (row === undefined) {
-      this.visibleUsageProjects.delete(message.package);
-      this.options.sink.postMessage({
-        status: 'usage-error',
-        package: message.package,
-        error: { code: 'UNKNOWN_PACKAGE', message: 'This package is not part of the current scan.' },
-      });
-      return;
-    }
-    const selected = this.options.getSelectedProject();
-    if (selected === undefined) return;
-
-    const identity = this.identityFor(controller, selected);
-    const performance = createPerformanceSession(
-      'Packageawy usage analysis',
-      this.options.performanceEnabled?.() ?? false
-    );
-    const endCache = performance.start('usage cache lookup');
-    let cached = bypassCache ? undefined : this.analysisState.get(selected.id, message.package, identity);
-    if (cached !== undefined) {
-      const current = (): boolean => !this.disposed && !this.options.isDisposed() &&
-        this.options.getSelectedProject()?.id === selected.id && this.isCurrent(selected.id, identity);
-      const valid = await revalidateOutsideConfigProofs(outsideConfigProofs([cached.result]), current);
-      if (!current()) return;
-      if (!valid) {
-        this.revokeOutsideAuthority(selected.id);
-        return this.handleWhereUsed(message, true);
-      }
-    }
-    if (cached !== undefined) performance.increment('usage cache hits');
-    endCache({ hit: cached !== undefined, bypassed: bypassCache });
-    if (cached !== undefined) {
-      const usageId = this.referenceStore.store(message.package, cached.result, selected.folder);
-      this.visibleUsageProjects.set(message.package, selected.id);
-      this.options.sink.postMessage({
-        status: 'usage-result',
-        package: message.package,
-        analysis: {
-          usageId,
-          result: cached.result,
-          cacheExpiresAt: new Date(cached.cachedAt + USAGE_CACHE_TTL_MS).toISOString(),
-          fromCache: true,
-        },
-      });
-      performance.finish({ cached: true });
-      return;
-    }
-
-    if (this.foregroundOperations.isClaimed()) {
-      this.visibleUsageProjects.delete(message.package);
-      this.options.sink.postMessage(foregroundUsageBusyMessage('usage', message.package));
-      performance.finish({ cached: false, joined: false });
-      return;
-    }
-
-    let scan = this.joinBackgroundScan(selected.id, identity, [message.package]);
-    const joined = scan !== undefined;
-    if (joined) performance.increment('usage joined scans');
-    if (scan === undefined && this.isBusy()) {
-      this.visibleUsageProjects.delete(message.package);
-      this.options.sink.postMessage(foregroundUsageBusyMessage('usage', message.package));
-      performance.finish({ cached: false, joined: false });
-      return;
-    }
-    this.visibleUsageProjects.set(message.package, selected.id);
-    this.options.sink.postMessage({ status: 'usage-analyzing', package: message.package });
-    const source = controller.upgradeSource;
-    scan ??= this.startScan({
-      projectId: selected.id,
-      identity,
-      selected,
-      manifestText: source.manifestText,
-      prettierMajor: prettierMajorFor(controller.root, source),
-      packageNames: [message.package],
-      backgroundOwner: false,
-      performance,
-    });
-    const consumer = this.createForegroundConsumer(scan, !joined);
-    if (consumer === undefined) {
-      if (!joined) scan.cts.cancel();
-      this.visibleUsageProjects.delete(message.package);
-      this.options.sink.postMessage(foregroundUsageBusyMessage('usage', message.package));
-      performance.finish({ cached: false, joined });
-      return;
-    }
+    const request = ++this.usageRequestSequence;
+    const ownsRequest = (): boolean => this.latestUsageRequests.get(message.package) === request;
+    const canAcceptRequest = (): boolean => (this.lastAcceptedUsageRequests.get(message.package) ?? 0) <= request;
+    const acceptRequest = (): void => {
+      this.lastAcceptedUsageRequests.set(message.package, request);
+      this.latestUsageRequests.set(message.package, request);
+    };
     try {
-      const resultsByPackage = await scan.promise;
-      if (
-        consumer.cancelled ||
-        scan.cts.token.isCancellationRequested ||
-        this.disposed || this.options.isDisposed() ||
-        this.options.getSelectedProject()?.id !== selected.id ||
-        !this.isCurrent(selected.id, identity) ||
-        !usageSourceIdentitiesMatch(identity, this.identityFor(controller, selected))
-      ) return;
-
-      const result = resultsByPackage.get(message.package);
-      if (result === undefined) return;
-      const cachedEntry = this.analysisState.set(selected.id, message.package, identity, result);
-      const usageId = this.referenceStore.store(message.package, result, selected.folder);
-      this.visibleUsageProjects.set(message.package, selected.id);
-      this.options.sink.postMessage({
-        status: 'usage-result',
-        package: message.package,
-        analysis: {
-          usageId,
-          result,
-          cacheExpiresAt: new Date(cachedEntry.cachedAt + USAGE_CACHE_TTL_MS).toISOString(),
-          fromCache: false,
-        },
-      });
-    } catch (cause) {
-      const failureAudience = usageScanFailureAudience({
-        backgroundOwner: scan.backgroundOwner,
-        foregroundWaiters: consumer.cancelled ? 0 : 1,
-      });
-      if (failureAudience !== 'quiet' && !consumer.cancelled && !this.options.isDisposed() && this.isCurrent(selected.id, identity)) {
+      const controller = await this.options.ensureController();
+      // A slower controller lookup must not publish over a newer accepted request.
+      if (controller === undefined || this.disposed || this.options.isDisposed() || !canAcceptRequest()) return;
+      const row = controller.lastResultRows().find((candidate) => candidate.name === message.package);
+      if (row === undefined) {
+        acceptRequest();
         this.visibleUsageProjects.delete(message.package);
-        this.options.sink.postMessage({ status: 'usage-error', package: message.package, error: toProtocolError(cause) });
+        this.options.sink.postMessage({
+          status: 'usage-error',
+          package: message.package,
+          error: { code: 'UNKNOWN_PACKAGE', message: 'This package is not part of the current scan.' },
+        });
+        return;
+      }
+      const selected = this.options.getSelectedProject();
+      if (selected === undefined) return;
+
+      let identity = this.identityFor(controller, selected);
+      const sourceIsCurrent = (): boolean => this.options.getSelectedProject()?.id === selected.id &&
+        this.isCurrent(selected.id, identity) &&
+        usageSourceIdentitiesMatch(identity, this.identityFor(controller, selected));
+      const postError = (error: { code: string; message: string }, pendingCache = false): void => {
+        // Source invalidation already ends visible requests with STALE_SOURCE.
+        if (!(pendingCache ? canAcceptRequest() : ownsRequest()) || this.disposed || this.options.isDisposed() || this.visibleUsageProjects.get(message.package) !== selected.id) return;
+        this.visibleUsageProjects.delete(message.package);
+        this.options.sink.postMessage({ status: 'usage-error', package: message.package, error });
+      };
+      const interruptedError = (): { code: string; message: string } => !sourceIsCurrent()
+        ? { code: 'STALE_SOURCE', message: 'Project source or configuration changed. Re-analyze usage.' }
+        : { code: 'CANCELLED', message: 'Usage analysis was cancelled. Analyze usage again.' };
+      const performance = createPerformanceSession(
+        'Packageawy usage analysis',
+        this.options.performanceEnabled?.() ?? false
+      );
+      const endCache = performance.start('usage cache lookup');
+      let cached = bypassCache ? undefined : this.analysisState.get(selected.id, message.package, identity);
+      if (cached !== undefined) {
+        // Make validation visible to source invalidation, but defer ownership
+        // until it can answer or start a scan. A failed proof followed by a busy
+        // refusal must not steal an existing scan's publication rights.
+        this.visibleUsageProjects.set(message.package, selected.id);
+        const current = (): boolean => canAcceptRequest() && !this.disposed && !this.options.isDisposed() && sourceIsCurrent();
+        try {
+          const valid = await revalidateOutsideConfigProofs(outsideConfigProofs([cached.result]), current);
+          if (!current()) {
+            postError(interruptedError(), true);
+            endCache({ hit: false, bypassed: bypassCache });
+            performance.finish({ cached: false });
+            return;
+          }
+          if (!valid) {
+            this.revokeOutsideAuthority(selected.id);
+            // Retry within the same request. A recursive request would get a
+            // newer sequence and could take ownership from a later user action.
+            identity = this.identityFor(controller, selected);
+            cached = undefined;
+          }
+        } catch (cause) {
+          postError(sourceIsCurrent() ? toProtocolError(cause) : interruptedError(), true);
+          endCache({ hit: false, bypassed: bypassCache });
+          performance.finish({ cached: false });
+          return;
+        }
+      }
+      if (cached !== undefined) performance.increment('usage cache hits');
+      endCache({ hit: cached !== undefined, bypassed: bypassCache });
+      if (cached !== undefined) {
+        acceptRequest();
+        const usageId = this.referenceStore.store(message.package, cached.result, selected.folder);
+        this.visibleUsageProjects.set(message.package, selected.id);
+        this.options.sink.postMessage({
+          status: 'usage-result',
+          package: message.package,
+          analysis: {
+            usageId,
+            result: cached.result,
+            cacheExpiresAt: new Date(cached.cachedAt + USAGE_CACHE_TTL_MS).toISOString(),
+            fromCache: true,
+          },
+        });
+        performance.finish({ cached: true });
+        return;
+      }
+
+      if (this.foregroundOperations.isClaimed()) {
+        this.options.sink.postMessage(foregroundUsageBusyMessage('usage', message.package));
+        performance.finish({ cached: false, joined: false });
+        return;
+      }
+
+      let scan = this.joinBackgroundScan(selected.id, identity, [message.package]);
+      const joined = scan !== undefined;
+      if (joined) performance.increment('usage joined scans');
+      if (scan === undefined && this.isBusy()) {
+        this.options.sink.postMessage(foregroundUsageBusyMessage('usage', message.package));
+        performance.finish({ cached: false, joined: false });
+        return;
+      }
+      const source = controller.upgradeSource;
+      scan ??= this.startScan({
+        projectId: selected.id,
+        identity,
+        selected,
+        manifestText: source.manifestText,
+        prettierMajor: prettierMajorFor(controller.root, source),
+        packageNames: [message.package],
+        backgroundOwner: false,
+        performance,
+      });
+      const consumer = this.createForegroundConsumer(scan, !joined);
+      if (consumer === undefined) {
+        if (!joined) scan.cts.cancel();
+        this.options.sink.postMessage(foregroundUsageBusyMessage('usage', message.package));
+        performance.finish({ cached: false, joined });
+        return;
+      }
+      acceptRequest();
+      this.visibleUsageProjects.set(message.package, selected.id);
+      this.options.sink.postMessage({ status: 'usage-analyzing', package: message.package });
+      try {
+        const resultsByPackage = await scan.promise;
+        if (!ownsRequest()) return;
+        if (
+          consumer.cancelled ||
+          scan.cts.token.isCancellationRequested ||
+          this.disposed || this.options.isDisposed() ||
+          !sourceIsCurrent()
+        ) {
+          postError(interruptedError());
+          return;
+        }
+
+        const result = resultsByPackage.get(message.package);
+        if (result === undefined) throw new Error('Usage analysis did not return a result for this package. Analyze usage again.');
+        const cachedEntry = this.analysisState.set(selected.id, message.package, identity, result);
+        const usageId = this.referenceStore.store(message.package, result, selected.folder);
+        this.visibleUsageProjects.set(message.package, selected.id);
+        this.options.sink.postMessage({
+          status: 'usage-result',
+          package: message.package,
+          analysis: {
+            usageId,
+            result,
+            cacheExpiresAt: new Date(cachedEntry.cachedAt + USAGE_CACHE_TTL_MS).toISOString(),
+            fromCache: false,
+          },
+        });
+      } catch (cause) {
+        postError(consumer.cancelled || scan.cts.token.isCancellationRequested || !sourceIsCurrent()
+          ? interruptedError()
+          : toProtocolError(cause));
+      } finally {
+        this.releaseForegroundConsumer(consumer);
+        performance.finish({ cached: false, joined });
       }
     } finally {
-      this.releaseForegroundConsumer(consumer);
-      performance.finish({ cached: false, joined });
+      if (ownsRequest()) this.latestUsageRequests.delete(message.package);
     }
   }
 
