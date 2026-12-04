@@ -4,6 +4,27 @@ All notable changes to Packageawy are listed here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+## [1.0.4] - 2026-12-04
+
+### Changed
+
+- Upgrade review explains what the analysis checks before you start it, and that your project files stay unchanged.
+- The Overview tab no longer repeats the Version and Type rows. The header shows the version tag, such as workspace or git.
+- The transitive fix card has a shorter description.
+- Incomplete or unavailable package manager checks show a short explanation with expandable details.
+- Smart Cleanup starts a new review when reopened or when returning from Manage dependency.
+
+### Fixed
+
+- Smart Cleanup rechecks configs outside the project before showing results and removing packages. It stops removal if a checked config changed.
+- Smart Cleanup keeps its result screen after removing packages instead of showing "Project changed since analysis".
+- Smart Cleanup can be closed and analyzed again when a removal is refused because the project changed.
+- Upgrade review selects the offered version again after Undo upgrade.
+- Usage checks no longer stay on "Checking usage…" after cancellation or a dashboard refresh. Reopening Manage dependency retries unfinished checks.
+- Older usage checks no longer replace newer results.
+- The note at the bottom of Manage dependency now stays above the dialog buttons on every tab.
+- The dashboard retries its render signal and writes failed deliveries to the Packageawy log.
+
 ## [1.0.3] - 2026-11-28
 
 ### Fixed
@@ -237,6 +258,7 @@ First public pre-release.
 - Rejects unresolved `${...}` values in project `.npmrc` registry settings and never stores auth tokens.
 - Re-reads the project right before every change and stops rollback if it sees dependency files changed.
 
+[1.0.4]: https://github.com/Azzam-Aldulaylan/packageawy/releases/tag/v1.0.4
 [1.0.3]: https://github.com/Azzam-Aldulaylan/packageawy/releases/tag/v1.0.3
 [1.0.2]: https://github.com/Azzam-Aldulaylan/packageawy/releases/tag/v1.0.2
 [1.0.1]: https://github.com/Azzam-Aldulaylan/packageawy/releases/tag/v1.0.1
