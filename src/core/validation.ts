@@ -22,6 +22,7 @@ import type {
   UnresolvableReason,
 } from './types.js';
 import type { DependencyFinding, FindingConfidence, FindingSeverity } from './hygiene/types.js';
+import { isImmutableJson } from './immutableJson.js';
 
 /** A failure flattened for transport or persistence. Never a live Error instance. */
 export interface ProtocolError {
@@ -130,6 +131,26 @@ export function isAttributedAdvisory(value: unknown): value is AttributedAdvisor
 }
 
 const UPGRADE_REASONS: ReadonlySet<string> = new Set(['security-fix', 'update']);
+
+// Cache only successful shape checks of graphs with private deep-immutability
+// provenance. A mutable, caller-frozen, or replacement array always revalidates.
+const validatedRows = new WeakSet<object>();
+const standardObjectKeys = new Set([
+  'constructor', '__defineGetter__', '__defineSetter__', 'hasOwnProperty', '__lookupGetter__',
+  '__lookupSetter__', 'isPrototypeOf', 'propertyIsEnumerable', 'toString', 'valueOf', '__proto__', 'toLocaleString',
+]);
+export function isPackageRows(value: unknown): value is PackageRow[] {
+  if (!Array.isArray(value)) return false;
+  // Optional/missing fields are read by the shared guards. Added inherited
+  // fields can change those reads even on frozen own data, so never memoize
+  // while Object.prototype could supply one of the schema's field names.
+  const immutable = isImmutableJson(value) && Object.getPrototypeOf(Object.prototype) === null &&
+    Object.getOwnPropertyNames(Object.prototype).every(key => standardObjectKeys.has(key));
+  if (immutable && validatedRows.has(value)) return true;
+  if (!value.every(isPackageRow)) return false;
+  if (immutable) validatedRows.add(value);
+  return true;
+}
 
 export function isPackageRow(value: unknown): value is PackageRow {
   if (!isRecord(value)) return false;

@@ -271,7 +271,10 @@ export class DashboardPanel {
     };
     this.sink = {
       postMessage: (payload) => {
-        const message = this.requests.prepare(payload);
+        const message = this.requests.prepare(payload, issue => {
+          this.platform.log?.(`outbound: invalid message type=${issue.type} family=${issue.family} field=${issue.fieldPath}`);
+        });
+        if (message === undefined) return;
         if (this.disposed || !this.deliveryReady) return;
         const cancelsRecoveryPaint = this.recoverySnapshotDelivered &&
           DASHBOARD_VIEW_STATUSES.has(message.status) && !('data' in message);

@@ -10,6 +10,7 @@ import type { KeyValueStore } from './keyValueStore.js';
 import type { PersistedProjectCache } from './schema.js';
 import { CACHE_SCHEMA_VERSION, isPersistedProjectCacheCollection } from './schema.js';
 import { WriteBackCache } from './writeBackCache.js';
+import { immutableJsonSubgraph, parseImmutableJson } from '../immutableJson.js';
 
 export const PROJECT_CACHE_STORAGE_KEY = 'packageawy.projectCache';
 
@@ -22,7 +23,18 @@ export const PROJECT_CACHE_STORAGE_KEY = 'packageawy.projectCache';
 export const MAX_PROJECT_CACHE_ENTRIES = 50;
 
 export function loadPersistedProjectCacheEntries(store: KeyValueStore): Array<[string, PersistedProjectCache]> {
-  const raw = store.get(PROJECT_CACHE_STORAGE_KEY);
+  let raw = store.get(PROJECT_CACHE_STORAGE_KEY);
+  // Keep JSON text in Memento/RPC storage so hydration owns the parsed graph.
+  // Legacy object values remain readable, but cannot claim parser ownership.
+  if (typeof raw === 'string') {
+    try {
+      raw = parseImmutableJson(raw);
+      if (typeof raw !== 'object' || raw === null) return [];
+      const entries = immutableJsonSubgraph(raw, 'entries');
+      if (!Array.isArray(entries)) return [];
+      for (let index = 0; index < entries.length; index++) immutableJsonSubgraph(raw, 'entries', index, 1, 'rows');
+    } catch { return []; }
+  }
   if (!isPersistedProjectCacheCollection(raw)) return [];
   return raw.entries;
 }
@@ -38,7 +50,7 @@ export class PersistentProjectCacheStore {
       initialEntries,
       maxEntries: MAX_PROJECT_CACHE_ENTRIES,
       persist: async (entries) => {
-        await store.update(PROJECT_CACHE_STORAGE_KEY, { schemaVersion: CACHE_SCHEMA_VERSION, entries });
+        await store.update(PROJECT_CACHE_STORAGE_KEY, JSON.stringify({ schemaVersion: CACHE_SCHEMA_VERSION, entries }));
       },
     });
   }

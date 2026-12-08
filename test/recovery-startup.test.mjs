@@ -109,8 +109,16 @@ for (const status of ['loading', 'empty', 'fatal-error']) {
     let inspections = 0;
     s.current.upgradeCoordinator.recovery.inspect = async () => { inspections++; };
     await s.ready();
-    s.current.sink.postMessage({ status, ...(status === 'fatal-error' ? { error: { code: 'TEST', message: 'failed' } } : {}) });
+    s.current.sink.postMessage({ status,
+      ...(status === 'empty' ? { data: { ...s.snapshots()[0].data, rows: [] } } : {}),
+      ...(status === 'fatal-error' ? { error: { code: 'TEST', message: 'failed' } } : {}),
+    });
     await new Promise(resolve => setImmediate(resolve));
+    if (status === 'empty') {
+      assert.equal(inspections, 0, 'a valid empty snapshot keeps the bounded paint wait');
+      t.mock.timers.tick(2_000);
+      await new Promise(resolve => setImmediate(resolve));
+    }
     assert.equal(inspections, 1);
     t.mock.timers.tick(2_000);
     await s.current.handle({ type: 'rendered', generatedAt: s.snapshots()[0].data.generatedAt });

@@ -40,7 +40,7 @@ import {
   isAdvisory,
   isAttributedAdvisory,
   isDependencyFinding,
-  isPackageRow,
+  isPackageRows,
   isPatchedVersionResult,
   isProtocolError,
   isRecord,
@@ -1228,8 +1228,7 @@ function isDashboardData(value: unknown): value is DashboardData {
   const rows = value['rows'];
   const hygieneFindings = value['hygieneFindings'];
   return (
-    Array.isArray(rows) &&
-    rows.every(isPackageRow) &&
+    isPackageRows(rows) &&
     isAbsentOr(value['updateAdvisoryContext'], isUpdateAdvisoryContext) &&
     isAbsentOr(value['updateAdvisories'], isUpdateAdvisoryResults) &&
     isScanDataAvailability(value['availability']) &&
@@ -2509,7 +2508,7 @@ function isRequestIdentity(value: unknown): value is RequestIdentity {
   return isRecord(value) && hasOnlyKeys(value, ['id', 'epoch']) &&
     isNonEmptyString(value['id']) && value['id'].length <= 256 && isNonEmptyString(value['epoch']) && value['epoch'].length <= 256;
 }
-function isRequestContext(value: unknown): value is RequestContext {
+export function isRequestContext(value: unknown): value is RequestContext {
   if (!isRecord(value) || !hasOnlyKeys(value, ['id', 'epoch', 'action', 'family', 'projectId'])) return false;
   return isRequestIdentity({ id: value['id'], epoch: value['epoch'] }) && isNonEmptyString(value['projectId']) &&
     typeof value['action'] === 'string' && Object.hasOwn(REQUEST_FAMILIES, value['action']) &&
@@ -2881,9 +2880,9 @@ function isHostPayload(value: unknown): boolean {
     return (
       hasOnlyKeys(value, ['status', 'requestId', 'findings', 'unavailablePackages', 'capability']) &&
       isNonEmptyString(value['requestId']) &&
-      Array.isArray(findings) && findings.length <= 500 &&
+      Array.isArray(findings) &&
       findings.every((finding) => isDependencyFinding(finding) && finding.kind === 'deprecated') &&
-      Array.isArray(unavailablePackages) && unavailablePackages.length <= 500 &&
+      Array.isArray(unavailablePackages) &&
       unavailablePackages.every((name) => isNonEmptyString(name) && name.length <= 214) &&
       new Set(unavailablePackages).size === unavailablePackages.length &&
       capabilityValid
@@ -2958,8 +2957,8 @@ function isRecoveryPresentation(value: unknown): value is RecoveryPresentation {
       (file['current'] === 'absent' || isRecoveryHash(file['current'])) && typeof file['backupPreview'] === 'string' && file['backupPreview'].length <= 5000 && typeof file['currentPreview'] === 'string' && file['currentPreview'].length <= 5000 && typeof file['progress'] === 'string');
 }
 
-function isUsageCorrelation(value: Record<string, unknown>): boolean {
-  return isNonEmptyString(value['projectId']) && isNonEmptyString(value['sessionId']) &&
+export function isUsageCorrelation(value: unknown): boolean {
+  return isRecord(value) && isNonEmptyString(value['projectId']) && isNonEmptyString(value['sessionId']) &&
     isNonEmptyString(value['attemptId']) && Number.isSafeInteger(value['generation']) &&
     (value['generation'] as number) >= 0;
 }

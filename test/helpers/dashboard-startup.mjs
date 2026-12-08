@@ -20,7 +20,7 @@ export async function until(predicate) {
 }
 export const json = body => ({ status: 200, headers: {}, body: JSON.stringify(body), wireBytes: 0 });
 export const row = { name: 'clean-pkg', current: '1.0.0', wanted: '1.0.1', latest: '1.0.1',
-  dev: false, range: '^1.0.0', advisories: [], worstSeverity: null, upgradeTo: null, upgradeReason: null };
+  dev: false, optional: false, range: '^1.0.0', advisories: [], worstSeverity: null, upgradeTo: null, upgradeReason: null };
 export const availability = { updates: 'complete', advisories: 'complete', unavailableUpdatePackages: [] };
 export const manifest = JSON.stringify({ name: 'app', version: '1.0.0', dependencies: { 'clean-pkg': '^1.0.0' } });
 export const lockfile = JSON.stringify({ name: 'app', lockfileVersion: 3, packages: {

@@ -15,6 +15,7 @@
  */
 
 import semver from 'semver';
+import { createImmutableAttributionList, immutableJsonArray, immutableJsonCopy, immutablePatchedVersion } from '../immutableJson.js';
 
 import type { AttributedAdvisory, Advisory, DependencyGraph, DependencyNode, PackageRow } from '../types.js';
 import { directNodes, resolveDependency } from '../lockfile/parse.js';
@@ -55,7 +56,7 @@ function attributeFromRoot(
   root: DependencyNode,
   byName: AdvisoriesByName
 ): AttributedAdvisory[] {
-  const out: AttributedAdvisory[] = [];
+  const out = createImmutableAttributionList();
   const visited = new Set<string>([root.path]);
   const queue: Array<{ node: DependencyNode; chain: readonly string[] }> = [
     { node: root, chain: [root.name] },
@@ -68,7 +69,9 @@ function attributeFromRoot(
     if (current === undefined) continue;
     const { node, chain } = current;
 
-    for (const advisory of applicableAdvisories(node, byName)) {
+    const applicable = applicableAdvisories(node, byName);
+    const path = applicable.length === 0 ? [] : immutableJsonArray(...chain);
+    for (const advisory of applicable) {
       // `patchedVersion` starts as the safe placeholder here: attribution has
       // no registry access and can't compute it. `attachPatchedVersions` (see
       // advisories/remediation.ts) is the only place that fills it in, once
@@ -76,13 +79,8 @@ function attributeFromRoot(
       // is this node's resolved version: the actual vulnerable version
       // in the tree, never the root direct dependency's version for a
       // transitive advisory, and is known here for free from the graph walk.
-      out.push({
-        advisory,
-        flaggedPackage: node.registryName ?? node.name,
-        path: [...chain],
-        flaggedVersion: node.version,
-        patchedVersion: { status: 'unknown' },
-      });
+      out.append(advisory, node.registryName ?? node.name, node.version,
+        path, immutablePatchedVersion('unknown'));
     }
 
     for (const depName of dependencyNames(node)) {
@@ -93,7 +91,7 @@ function attributeFromRoot(
     }
   }
 
-  return out;
+  return out.finish();
 }
 
 /**
@@ -106,8 +104,12 @@ export function attributeAdvisories(
   byName: AdvisoriesByName
 ): Map<string, AttributedAdvisory[]> {
   const result = new Map<string, AttributedAdvisory[]>();
+  // Advisory facts are shared across roots. Audit/copy them once before any
+  // attribution retains them; later caller mutations cannot change a row.
+  const owned = new Map<string, Advisory[]>();
+  for (const [name, facts] of byName) owned.set(name, immutableJsonCopy(facts) as Advisory[]);
   for (const root of directNodes(graph)) {
-    const attributed = attributeFromRoot(graph, root, byName);
+    const attributed = attributeFromRoot(graph, root, owned);
     if (attributed.length > 0) result.set(root.name, attributed);
   }
   return result;

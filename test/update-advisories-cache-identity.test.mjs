@@ -62,8 +62,10 @@ for (const legacy of [false, true]) {
     cache.dispose();
 
     if (legacy) {
-      for (const collection of data.values()) {
+      for (const [key, value] of data) {
+        const collection = JSON.parse(value);
         for (const [, snapshot] of collection.entries) delete snapshot.rows[0].registryName;
+        data.set(key, JSON.stringify(collection));
       }
     }
     const restartedCache = new PersistentProjectCacheStore(storage);
