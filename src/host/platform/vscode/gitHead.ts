@@ -18,6 +18,8 @@ interface GitRepository {
 
 interface GitApi {
   repositories: readonly GitRepository[];
+  onDidOpenRepository(listener: () => void): vscode.Disposable;
+  onDidCloseRepository(listener: () => void): vscode.Disposable;
 }
 
 interface GitExtensionExports {
@@ -39,19 +41,43 @@ export async function watchGitHead(
     const exports = extension.isActive ? extension.exports : await extension.activate();
     const api = exports?.getAPI?.(1);
     if (api === undefined) return undefined;
-    const repository = deepestContainingRepository(
-      api.repositories.map((candidate) => ({ rootPath: candidate.rootUri.fsPath, value: candidate })),
-      projectPath
-    );
-    if (repository === undefined) return undefined;
-
-    let identity = stableGitHeadIdentity(repository.state.HEAD);
-    return repository.state.onDidChange(() => {
-      const next = stableGitHeadIdentity(repository.state.HEAD);
-      if (next === identity) return;
-      identity = next;
-      onHeadChanged();
-    });
+    let repository: GitRepository | undefined;
+    let subscription: vscode.Disposable | undefined;
+    let disposed = false;
+    const bindRepository = (notify: boolean): void => {
+      if (disposed) return;
+      const nextRepository = deepestContainingRepository(
+        api.repositories.map((candidate) => ({ rootPath: candidate.rootUri.fsPath, value: candidate })),
+        projectPath
+      );
+      if (nextRepository?.rootUri.fsPath === repository?.rootUri.fsPath) return;
+      subscription?.dispose();
+      subscription = undefined;
+      repository = nextRepository;
+      if (repository !== undefined) {
+        const observed = repository;
+        let identity = stableGitHeadIdentity(observed.state.HEAD);
+        subscription = observed.state.onDidChange(() => {
+          if (disposed || repository !== observed) return;
+          const next = stableGitHeadIdentity(observed.state.HEAD);
+          if (next === identity) return;
+          identity = next;
+          onHeadChanged();
+        });
+      }
+      // Repository discovery is asynchronous even after activate() resolves.
+      // Its arrival may follow a checkout we could not observe yet.
+      if (notify) onHeadChanged();
+    };
+    const opened = api.onDidOpenRepository(() => bindRepository(true));
+    const closed = api.onDidCloseRepository(() => bindRepository(true));
+    bindRepository(false);
+    return { dispose() {
+      disposed = true;
+      subscription?.dispose();
+      opened.dispose();
+      closed.dispose();
+    } };
   } catch {
     return undefined;
   }

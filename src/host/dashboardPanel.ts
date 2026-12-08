@@ -57,8 +57,7 @@ import { canRetryMutationEnrichment, classifyMutationEnrichmentStart } from './u
 import { UsageAnalysisCoordinator } from './usage/usageCoordinator.js';
 import { SmartCleanupMetadataCoordinator } from './smartCleanupMetadataCoordinator.js';
 import type { SmartCleanupFinalRefreshEvidence } from './smartCleanupCompletionReport.js';
-import { USAGE_FILE_WATCH_GLOB } from './usage/workspaceFiles.js';
-import { shouldInvalidateSourceEvidence } from './usage/sourceEvidenceFiles.js';
+import { shouldInvalidateSourceEvidence, watchSourceEvidenceFiles } from './usage/sourceEvidenceFiles.js';
 import type { HostToWebviewMessage, ProtocolError, SelectedProjectInfo } from './webviewProtocol.js';
 import type { WebviewToHostMessage } from './webviewProtocol.js';
 import { isChangeStartingMessage, isWebviewToHostMessage } from './webviewProtocol.js';
@@ -226,6 +225,7 @@ export class DashboardPanel {
   /** The absolute lockfile path the current persisted entry was built against: needed to purge every npm-workspace sibling sharing it once a reload has just replaced it. Null means the selected project has no lockfile. */
   private selectedLockfilePath: string | null = null;
   private invalidationTimer: NodeJS.Timeout | undefined;
+  private releaseSourceEventBatch: (() => void) | undefined;
   private projectCompatibilityInvalidationTimer: NodeJS.Timeout | undefined;
   /** Advanced before debouncing so final analysis reads can detect events that race their snapshot. */
   private projectCompatibilitySourceGeneration = 0;
@@ -1934,6 +1934,8 @@ export class DashboardPanel {
       clearTimeout(this.projectCompatibilityInvalidationTimer);
       this.projectCompatibilityInvalidationTimer = undefined;
     }
+    this.releaseSourceEventBatch?.();
+    this.releaseSourceEventBatch = undefined;
   }
 
   private setupGitHeadWatcher(manifestPath: string): void {
@@ -1944,7 +1946,7 @@ export class DashboardPanel {
     this.gitWatchedProjectPath = manifestPath;
     this.gitWatcherSetupGeneration += 1;
     const setupGeneration = this.gitWatcherSetupGeneration;
-    // Branch changes then go unnoticed until the panel reopens. Logged only.
+    // The Git adapter also waits for repositories discovered after activation.
     fireAndForget(this.platform.watchGitHead(manifestPath, () => this.onGitHeadChanged()).then((watcher) => {
       if (this.disposed || this.backgroundStopped || setupGeneration !== this.gitWatcherSetupGeneration) {
         watcher?.dispose();
@@ -1965,7 +1967,9 @@ export class DashboardPanel {
     this.controller?.announceRevalidating(this.sink);
     this.projectCompatibilitySourceGeneration += 1;
     this.smartCleanupSourceGeneration += 1;
-    this.usageCoordinator.invalidateProjectSource(this.selectedProject?.id);
+    // Retain the visible request across the whole branch transition. Only the
+    // accepted reload may release this hold; later source events preserve it.
+    this.usageCoordinator.invalidateProjectSource(this.selectedProject?.id, { replaceUsage: true, waitForReload: true });
     this.upgradeCoordinator.handleDependencySourceChanged();
     this.fileChangeCoordinator.discardPending();
     if (this.invalidationTimer !== undefined) {
@@ -1976,6 +1980,8 @@ export class DashboardPanel {
       clearTimeout(this.projectCompatibilityInvalidationTimer);
       this.projectCompatibilityInvalidationTimer = undefined;
     }
+    this.releaseSourceEventBatch?.();
+    this.releaseSourceEventBatch = undefined;
     this.branchChangeCoordinator.notify();
   }
 
@@ -2117,24 +2123,26 @@ export class DashboardPanel {
       : path.join(candidate.folder.path, candidate.dir);
     const onProjectCompatibilitySourceEvent = (filePath: string): void => {
       if (!shouldInvalidateSourceEvidence(this.platform, projectBase, filePath)) return;
+      this.releaseSourceEventBatch ??= this.usageCoordinator.holdSourceEventBatch(candidate.id);
       this.projectCompatibilitySourceGeneration += 1;
       this.smartCleanupSourceGeneration += 1;
       this.usageCoordinator.invalidateProjectSource(candidate.id, { replaceUsage: true });
       this.upgradeCoordinator.handleProjectSourceChanged();
-      if (this.projectCompatibilityInvalidationTimer !== undefined) {
-        clearTimeout(this.projectCompatibilityInvalidationTimer);
-      }
+      // A bounded collection window: continuous relevant events cannot keep
+      // moving the refresh deadline, and pending usage keeps one owner.
+      if (this.projectCompatibilityInvalidationTimer !== undefined) return;
       this.projectCompatibilityInvalidationTimer = setTimeout(() => {
         this.projectCompatibilityInvalidationTimer = undefined;
+        this.releaseSourceEventBatch?.();
+        this.releaseSourceEventBatch = undefined;
         fireAndForget(this.upgradeCoordinator.checkOpenAnalysisFreshness(), this.onBackgroundError('freshness-check', false));
         if (!this.branchChangeCoordinator.hasPending) {
           this.requestAutomaticUsageRefresh();
         }
       }, FILE_EVENT_DEBOUNCE_MS);
     };
-    this.projectCompatibilitySourceWatcher = this.platform.watchFiles(
-      projectBase,
-      USAGE_FILE_WATCH_GLOB,
+    this.projectCompatibilitySourceWatcher = watchSourceEvidenceFiles(
+      this.platform, projectBase,
       onProjectCompatibilitySourceEvent
     );
 

@@ -41,7 +41,7 @@ export interface DidChangeSettingsParams {
 
 export interface FileDidChangeParams {
   watchId: number;
-  path: string;
+  paths: string[];
 }
 
 export interface ProcessDidExitParams {
@@ -138,6 +138,7 @@ export const Methods = {
   filesWatch: 'files/watch',
   filesDidChange: 'files/didChange',
   filesUnwatch: 'files/unwatch',
+  filesWatchPaths: 'files/watchPaths',
   gitWatchHead: 'git/watchHead',
   gitDidChangeHead: 'git/didChangeHead',
   gitUnwatchHead: 'git/unwatchHead',

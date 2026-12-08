@@ -1,3 +1,4 @@
+import { fileWatchMatcher, type FileWatchFilter, type FileWatcher } from '../fileWatchFilter.js';
 /** HostPlatform on the VS Code extension API. */
 
 import { isRecoveryPath } from '../../../core/workspace/scan.js';
@@ -307,13 +308,16 @@ export class VsCodePlatform implements HostPlatform {
     return vscode.workspace.fs.readFile(vscode.Uri.file(filePath));
   }
 
-  watchFiles(baseDir: string, glob: string, listener: (filePath: string) => void): Disposable {
+  watchFiles(baseDir: string, glob: string, listener: (filePath: string) => void, filter?: FileWatchFilter): FileWatcher {
     const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(vscode.Uri.file(baseDir), glob));
-    const onEvent = (uri: vscode.Uri): void => { if (!isRecoveryPath(uri.fsPath)) listener(uri.fsPath); };
+    const matcher = filter === undefined ? undefined : fileWatchMatcher(baseDir, filter);
+    const onEvent = (uri: vscode.Uri): void => {
+      if (!isRecoveryPath(uri.fsPath) && (matcher?.matches(uri.fsPath) ?? true)) listener(uri.fsPath);
+    };
     watcher.onDidChange(onEvent);
     watcher.onDidCreate(onEvent);
     watcher.onDidDelete(onEvent);
-    return watcher;
+    return { dispose: () => watcher.dispose(), updatePaths: (paths, replace) => matcher?.updatePaths(paths, replace) };
   }
 
   watchGitHead(projectPath: string, onHeadChanged: () => void): Promise<Disposable | undefined> {

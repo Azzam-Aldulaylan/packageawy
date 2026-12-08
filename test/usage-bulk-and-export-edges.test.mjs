@@ -7,6 +7,7 @@ import { hasUnreadTemplateImports, scanSourceForImports } from '../out/core/usag
 import { scanStylesheet } from '../out/core/usage/styleScan.js';
 import { analyzeDependencyUsage } from '../out/host/usage/usageAnalyzer.js';
 import { collectProjectCompatibilityEvidence } from '../out/host/projectCompatibility/projectEvidenceCollector.js';
+import { shouldInvalidateSourceEvidence } from '../out/host/usage/sourceEvidenceFiles.js';
 import { usageWorkspace, token, symlinkOrSkip } from './helpers/usage-coverage.mjs';
 
 async function diskWorkspace(t, entries) {
@@ -168,6 +169,15 @@ for (const [call, complete] of [
     assert.equal((await s.compatibility()).truncated, !complete);
   });
 }
+
+test('adding unsupported data beneath a bulk-loader directory invalidates a complete proof', async t => {
+  const s = await diskWorkspace(t, [['index.js', 'import.meta.glob("./local/**/*.js")'], ['local/a.js', 'const x = 1;']]);
+  assert.equal((await s.analyze()).get('only-here').truncated, false);
+  const added = path.join(s.root, 'local/new.txt');
+  await writeFile(added, 'unknown data');
+  assert.equal(shouldInvalidateSourceEvidence(s.platform, s.root, added), true);
+  assert.equal((await s.analyze()).get('only-here').truncated, true);
+});
 
 test('an external symlink nested under a local glob prefix keeps uncertainty', async t => {
   const s = await diskWorkspace(t, [['index.js', 'import.meta.glob("./local/**/*.js")'], ['local/a.js', 'const x = 1;']]);

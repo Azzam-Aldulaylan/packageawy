@@ -1,3 +1,4 @@
+import { USAGE_FILE_WATCH_GLOB } from '../out/host/usage/workspaceFiles.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -202,10 +203,11 @@ test('invalid B1 replacement broadcast is dropped without overwriting the newer 
   const source = path.join(s.root, 'a/index.js');
   await writeFile(source, "import 'clean-pkg';\n");
   s.inject('usage-result', message => ({ ...message, analysis: null }));
-  s.watchers.findLast(w => w.glob.includes('**/*.{js')).listener(source);
+  s.watchers.findLast(w => w.glob === USAGE_FILE_WATCH_GLOB).listener(source);
   const superseded = s.posted.findLast(m => m.status === 'usage-superseded');
   assert.equal(manage(s).usage.phase, 'analyzing');
   await s.current.usageCoordinator.runPendingUsageReplacements();
+  await until(() => s.faults.length > 0);
   assert.equal(s.faults.at(-1).context, undefined);
   assert.equal(manage(s).usage.phase, 'analyzing', 'a broadcast cannot synthesize a request failure or retry');
   assert.equal(s.posted.some(m => m.attemptId === superseded.attemptId && m.status === 'usage-result'), false);

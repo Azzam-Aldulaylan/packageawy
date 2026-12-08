@@ -1,3 +1,4 @@
+import { fileWatchMatcher, type FileWatchFilter, type FileWatcher } from '../fileWatchFilter.js';
 /** HostPlatform over the sidecar's JSON-RPC connection. See ../hostPlatform.ts for the protocol. */
 
 import { isRecoveryPath } from '../../../core/workspace/scan.js';
@@ -139,8 +140,10 @@ export class RpcPlatform implements HostPlatform {
       }
     });
     connection.onNotification(Methods.filesDidChange, (params) => {
-      const { watchId, path } = parseFileDidChange(params);
-      if (!isRecoveryPath(path)) this.fileWatches.get(watchId)?.(path);
+      const { watchId, paths } = parseFileDidChange(params);
+      for (const path of new Set(paths)) {
+        if (!isRecoveryPath(path)) this.fileWatches.get(watchId)?.(path);
+      }
     });
     connection.onNotification(Methods.gitDidChangeHead, (params) => {
       this.headWatches.get(parseIdParam(params, 'watchId'))?.();
@@ -228,14 +231,20 @@ export class RpcPlatform implements HostPlatform {
     return readFile(filePath);
   }
 
-  watchFiles(baseDir: string, glob: string, listener: (filePath: string) => void): Disposable {
+  watchFiles(baseDir: string, glob: string, listener: (filePath: string) => void, filter?: FileWatchFilter): FileWatcher {
     const watchId = this.nextId++;
-    this.fileWatches.set(watchId, listener);
-    this.connection.sendRequest(Methods.filesWatch, { watchId, baseDir, glob }).catch(() => {
+    const matcher = filter === undefined ? undefined : fileWatchMatcher(baseDir, filter);
+    this.fileWatches.set(watchId, file => { if (matcher?.matches(file) ?? true) listener(file); });
+    this.connection.sendRequest(Methods.filesWatch, { watchId, baseDir, glob, ...(filter === undefined ? {} : { filter }) }).catch(() => {
       // No path or raw error: the IDE log can end up in bug reports.
       this.writeLog('files/watch failed');
     });
     return {
+      updatePaths: (paths, replace) => {
+        if (!this.fileWatches.has(watchId)) return;
+        matcher?.updatePaths(paths, replace);
+        this.connection.sendNotification(Methods.filesWatchPaths, { watchId, paths, replace });
+      },
       dispose: () => {
         if (!this.fileWatches.delete(watchId)) return;
         this.connection.sendNotification(Methods.filesUnwatch, { watchId });

@@ -7,6 +7,7 @@ import { deferred, until, panel, manifest } from './helpers/dashboard-startup.mj
 import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { dashboardProjectId } from '../out/host/projectIdentity.js';
+import { USAGE_FILE_WATCH_GLOB } from '../out/host/usage/workspaceFiles.js';
 
 function fixture(t) {
   const messages = [];
@@ -250,7 +251,7 @@ test('real source and manifest watchers share replacement ownership and scan onl
   await until(() => s.posted.some(m => m.status === 'cleanup-result'));
   const usage = s.current.usageCoordinator;
   await usage.handleWhereUsed({ package: 'clean-pkg', sessionId: 'dialog', attemptId: 'initial' });
-  const sourceWatcher = s.watchers.findLast(w => w.glob.includes('**/*.{js'));
+  const sourceWatcher = s.watchers.findLast(w => w.glob === USAGE_FILE_WATCH_GLOB);
   const manifestWatcher = s.watchers.findLast(w => w.glob === 'package.json');
   let reads = 0;
   const gate = deferred();

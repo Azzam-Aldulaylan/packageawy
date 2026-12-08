@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { readFile } from 'node:fs/promises';
+import path from 'node:path';
 import { makeProject, makeCoordinator, review } from './helpers/removal-project.mjs';
 import { ProjectMutationLocks, canonicalProjectRoot } from '../out/host/projectMutationLock.js';
 
@@ -554,4 +555,40 @@ test('failed run reveal uses the process identity and handles a closed JetBrains
   run.release(); assert.equal(await run.reveal(), false);
   assert.equal(client.requests.filter(request => request.method === 'process/reveal').length, 2);
   assert.equal(client.notifications.some(message => message.method === 'process/terminate'), false);
+});
+
+test('source watch sends portable filters, updates evidence paths, and accepts deduplicated RPC batches', async t => {
+  const { trackSourceEvidenceFiles, watchSourceEvidenceFiles } = await import('../out/host/usage/sourceEvidenceFiles.js');
+  const root = path.resolve(FOLDER.path);
+  const folder = { ...FOLDER, path: root };
+  const file = relative => path.join(root, relative);
+  const client = fakeClient();
+  const platform = new RpcPlatform(client, init({ workspaceFolders: [folder] }));
+  const seen = [];
+  const watch = watchSourceEvidenceFiles(platform, folder.path, file => seen.push(file));
+  t.after(() => watch.dispose());
+  const registration = client.requests.find(r => r.method === 'files/watch').params;
+  assert.equal(registration.baseDir, root);
+  assert.equal(registration.glob, '**/*');
+  assert.ok(registration.filter.include.includes('**/*.tsx'));
+  assert.ok(registration.filter.excludeDirectories.includes('node_modules'));
+  const scan = trackSourceEvidenceFiles(platform, folder.path, 'usage');
+  for (const relative of ['vendor/asset.svg', 'vendor/missing', 'vendor/missing.scss']) scan.record(file(relative));
+  await tick();
+  const additions = client.notifications.find(r => r.method === 'files/watchPaths');
+  assert.equal(additions.params.replace, false);
+  assert.deepEqual(additions.params.paths.sort(), ['vendor/asset.svg', 'vendor/missing', 'vendor/missing.scss'].map(file).sort());
+  const emit = paths => client.emit('files/didChange', { watchId: registration.watchId, paths });
+  emit(['dist/debug.log', 'src/main.ts', 'src/main.ts', 'node_modules/pkg/index.js',
+    'vendor/asset.svg', 'vendor/missing'].map(file));
+  assert.deepEqual(seen, ['src/main.ts', 'vendor/asset.svg', 'vendor/missing'].map(file));
+  scan.finish(); await tick();
+  trackSourceEvidenceFiles(platform, folder.path, 'usage').finish(); await tick();
+  const pruned = client.notifications.findLast(r => r.method === 'files/watchPaths');
+  assert.deepEqual(pruned.params, { watchId: registration.watchId, paths: [], replace: true });
+  emit(['vendor/asset.svg', 'vendor/missing'].map(file));
+  assert.equal(seen.length, 3);
+  watch.dispose();
+  emit([file('src/new.ts')]);
+  assert.equal(seen.length, 3);
 });

@@ -82,7 +82,10 @@ export function parseDidChangeSettings(params: unknown): DidChangeSettingsParams
 
 export function parseFileDidChange(params: unknown): FileDidChangeParams {
   const value = record(params, 'params');
-  return { watchId: integer(value['watchId'], 'watchId'), path: string(value['path'], 'path') };
+  // Accept single-path notifications from older clients as well.
+  const paths = value['paths'] === undefined ? [value['path']] : value['paths'];
+  if (!Array.isArray(paths)) throw new ResponseError(ErrorCodes.InvalidParams, 'paths must be an array');
+  return { watchId: integer(value['watchId'], 'watchId'), paths: paths.map(item => string(item, 'path')) };
 }
 
 export function parseIdParam(params: unknown, name: string): number {
