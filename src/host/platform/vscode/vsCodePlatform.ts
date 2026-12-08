@@ -55,19 +55,26 @@ function toVsCodeToken(token: CancellationToken | undefined): {
  * to a caller that subscribes after the process already ended.
  */
 class TaskRun {
-  readonly terminal = new TaskTerminal();
+  readonly terminal = new TaskTerminal(() => {
+    this.terminalReleased = true;
+    this.retire();
+  });
   private native: vscode.Disposable | undefined;
   private execution: vscode.TaskExecution | undefined;
   /** Exits seen before startup resolved. Which one is ours is only known after. */
   private readonly early = new Map<vscode.TaskExecution, { exitCode: number | undefined }>();
   private exit: { exitCode: number | undefined } | undefined;
   private disposed = false;
+  private terminalReleased = false;
+  private delivering = 0;
+  private closing = false;
+  private closeRequested = false;
   private resolveTeardown: () => void = () => undefined;
   readonly teardown = new Promise<void>((resolve) => { this.resolveTeardown = resolve; });
   private readonly listeners = new Set<(exitCode: number | undefined) => void>();
   private readonly replays = new Map<ReturnType<typeof setTimeout>, (exitCode: number | undefined) => void>();
 
-  constructor() {
+  constructor(private readonly retire: () => void) {
     // onDidEndTaskProcess fires for every task in the workspace, so events are matched by execution.
     this.native = vscode.tasks.onDidEndTaskProcess((event) => {
       if (this.execution === undefined) {
@@ -76,6 +83,23 @@ class TaskRun {
       }
       if (event.execution === this.execution) this.finish(event.exitCode);
     });
+  }
+
+  get canRetire(): boolean {
+    return this.disposed || (this.exit !== undefined && this.delivering === 0
+      && this.listeners.size === 0 && this.replays.size === 0
+      && this.terminalReleased && !this.closing);
+  }
+
+  closeAfterSuccess(): void {
+    if (this.closeRequested || this.disposed) return;
+    this.closeRequested = true;
+    this.closing = true;
+    this.retire();
+    fireAndForget(this.terminal.closeAfterSuccess().finally(() => {
+      this.closing = false;
+      this.retire();
+    }), () => undefined);
   }
 
   started(execution: vscode.TaskExecution): void {
@@ -101,20 +125,28 @@ class TaskRun {
       // Never synchronously: callers assign the returned disposable after subscribing.
       const handle = setTimeout(() => {
         this.replays.delete(handle);
-        if (!this.disposed) listener(exit.exitCode);
+        this.delivering += 1;
+        try {
+          if (!this.disposed) listener(exit.exitCode);
+        } finally {
+          this.delivering -= 1;
+          this.retire();
+        }
       }, 0);
       this.replays.set(handle, (exitCode) => listener(exitCode));
+      this.retire();
       return {
         dispose: () => {
           clearTimeout(handle);
           this.replays.delete(handle);
+          this.retire();
         },
       };
     }
     // A wrapper per subscription, so the same function subscribed twice is called twice.
     const entry = (exitCode: number | undefined): void => listener(exitCode);
     this.listeners.add(entry);
-    return { dispose: () => this.listeners.delete(entry) };
+    return { dispose: () => { this.listeners.delete(entry); this.retire(); } };
   }
 
   /** Stops listening for exits. The process itself is never terminated here. */
@@ -150,9 +182,15 @@ class TaskRun {
   private deliver(exitCode: number | undefined): void {
     // Remove each observer only as it is delivered. Reentrant disposal can
     // then settle every remaining observer as unknown exactly once.
-    for (const listener of this.listeners) {
-      this.listeners.delete(listener);
-      listener(this.disposed ? undefined : exitCode);
+    this.delivering += 1;
+    try {
+      for (const listener of this.listeners) {
+        this.listeners.delete(listener);
+        listener(this.disposed ? undefined : exitCode);
+      }
+    } finally {
+      this.delivering -= 1;
+      this.retire();
     }
   }
 }
@@ -162,7 +200,7 @@ export class VsCodePlatform implements HostPlatform {
   readonly hostKind = 'vscode';
   /** Created on first use so a session with no failures adds no output channel. */
   private logChannel: vscode.LogOutputChannel | undefined;
-  /** Every task run until the platform is disposed, so teardown can stop late callbacks. */
+  /** Runs still observing an exit, holding a console or delivering callbacks. */
   private readonly taskRuns = new Set<TaskRun>();
   private disposed = false;
   readonly workspaceState: KeyValueStore;
@@ -197,6 +235,16 @@ export class VsCodePlatform implements HostPlatform {
     this.logChannel = undefined;
     for (const run of this.taskRuns) run.dispose();
     this.taskRuns.clear();
+  }
+
+  private retireTaskRun(run: TaskRun): void {
+    if (this.disposed) {
+      run.dispose();
+      return;
+    }
+    if (run.canRetire) this.taskRuns.delete(run);
+    // A late subscription can queue a replay after the run was retired.
+    else this.taskRuns.add(run);
   }
 
   private channel(): vscode.LogOutputChannel {
@@ -353,7 +401,7 @@ export class VsCodePlatform implements HostPlatform {
     };
     // Listening starts before the task does: a process that exits before
     // executeTask resolves, or before the caller subscribes, is still seen.
-    const run = new TaskRun();
+    const run = new TaskRun(() => this.retireTaskRun(run));
     this.taskRuns.add(run);
     try {
       // Teardown must release the observer even if executeTask never answers.
@@ -363,14 +411,17 @@ export class VsCodePlatform implements HostPlatform {
         run.teardown,
       ]);
     } catch (error) {
-      run.stopObserving();
-      run.terminal.dispose();
+      run.dispose();
       if (!this.disposed) throw error;
     }
     return {
-      onDidExit: (listener) => run.onDidExit(listener),
+      onDidExit: (listener) => {
+        // A retired handle can still be subscribed after platform teardown.
+        if (this.disposed) run.dispose();
+        return run.onDidExit(listener);
+      },
       reveal: () => run.terminal.reveal(),
-      closeAfterSuccess: () => fireAndForget(run.terminal.closeAfterSuccess(), () => undefined),
+      closeAfterSuccess: () => run.closeAfterSuccess(),
       release: () => run.terminal.dispose(),
     };
   }
