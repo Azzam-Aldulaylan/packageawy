@@ -270,6 +270,14 @@ export class UsageAnalysisCoordinator {
 
   constructor(private readonly options: UsageCoordinatorOptions) {}
 
+  private readonly sourceEventBatches = new Set<string>();
+
+  /** Keep one replacement owner while a source-event burst is being collected. */
+  holdSourceEventBatch(projectId: string): () => void {
+    this.sourceEventBatches.add(projectId);
+    return () => { this.sourceEventBatches.delete(projectId); };
+  }
+
   isBusy(): boolean {
     return this.activeScan !== undefined;
   }
@@ -293,7 +301,8 @@ export class UsageAnalysisCoordinator {
     }
     if (!options.replaceUsage) this.pendingSourceReloads.delete(projectId);
     if (options.waitForReload) this.pendingSourceReloads.set(projectId, ++this.sourceReloadSequence);
-    this.supersedeVisibleAnalysis(projectId, options.replaceUsage === true);
+    this.supersedeVisibleAnalysis(projectId, options.replaceUsage === true,
+      options.waitForReload !== true && this.sourceEventBatches.has(projectId));
     return generation;
   }
 
@@ -304,7 +313,7 @@ export class UsageAnalysisCoordinator {
    * again. Revoke opaque reference authority before publishing the
    * supersession messages and scheduling the replacement.
    */
-  private supersedeVisibleAnalysis(projectId: string, replaceUsage: boolean): void {
+  private supersedeVisibleAnalysis(projectId: string, replaceUsage: boolean, coalesceReplacement: boolean): void {
     const packages = [...this.visibleUsageProjects]
       .filter(([, visibleProjectId]) => visibleProjectId === projectId)
       .map(([packageName]) => packageName);
@@ -315,6 +324,7 @@ export class UsageAnalysisCoordinator {
     for (const packageName of packages) {
       const previous = this.visibleUsageContexts.get(packageName);
       if (previous === undefined) continue;
+      if (replaceUsage && coalesceReplacement && this.replacements.get(packageName) === previous) continue;
       previous.settleReplacement?.();
       // Retire the foreground publisher before announcing its replacement.
       this.latestUsageRequests.delete(packageName);
@@ -464,12 +474,13 @@ export class UsageAnalysisCoordinator {
           });
           continue;
         }
-        if (this.pendingSourceReloads.has(projectId) || this.cleanupHasPriority() ||
+        if (this.pendingSourceReloads.has(projectId) || this.sourceEventBatches.has(projectId) || this.cleanupHasPriority() ||
           this.foregroundOperations.isClaimed() || this.isBusy() || (this.options.isUpgradeBusy?.() ?? false)) continue;
+        const generation = this.analysisState.generation(projectId);
         const current = (): boolean => this.replacements.get(packageName) === context &&
           !this.disposed && !this.options.isDisposed() &&
           this.options.getSelectedProject()?.id === projectId &&
-          this.analysisState.generation(projectId) === context.correlation.generation;
+          this.analysisState.generation(projectId) === generation;
         const performance = createPerformanceSession('Packageawy usage recheck', this.options.performanceEnabled?.() ?? false);
         try {
           const controller = await this.options.ensureController();
@@ -485,7 +496,7 @@ export class UsageAnalysisCoordinator {
             });
             continue;
           }
-          if (this.pendingSourceReloads.has(projectId) || this.cleanupHasPriority() ||
+          if (this.pendingSourceReloads.has(projectId) || this.sourceEventBatches.has(projectId) || this.cleanupHasPriority() ||
             this.foregroundOperations.isClaimed() || this.isBusy() || (this.options.isUpgradeBusy?.() ?? false)) continue;
           const selected = this.options.getSelectedProject();
           if (controller === undefined || selected === undefined || !controller.lastResultRows().some(row => row.name === packageName)) {

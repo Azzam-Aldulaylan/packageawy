@@ -26,7 +26,8 @@
  * - The sidecar performs `statFile`, `readFile`, and `readFileChunks` locally
  *   because it shares the client's filesystem.
  * - `watchFiles` is a `files/watch` request with a watch id. The client sends
- *   `files/didChange` notifications with that id and the path. Disposing
+ *   `files/didChange` notifications with that id and a batch of paths. Optional filters run before RPC;
+ *   `files/watchPaths` updates evidence paths and their membership. Disposing
  *   sends a `files/unwatch` notification.
  * - `watchGitHead` is a `git/watchHead` request with a watch id. The client
  *   answers false when the project is not in a repository it can observe,
@@ -71,6 +72,7 @@
  * src/sidecar/main.ts.
  */
 
+import type { FileWatchFilter, FileWatcher } from './fileWatchFilter.js';
 import type { KeyValueStore } from '../../core/cache/keyValueStore.js';
 
 export interface Disposable {
@@ -184,7 +186,7 @@ export interface HostPlatform {
   /** Incremental local reads; the iterator closes its file when the caller stops early. */
   readFileChunks(filePath: string): AsyncIterable<Uint8Array>;
   /** Calls `listener` when a file matching `glob` under `baseDir` is created, changed or deleted. */
-  watchFiles(baseDir: string, glob: string, listener: (filePath: string) => void): Disposable;
+  watchFiles(baseDir: string, glob: string, listener: (filePath: string) => void, filter?: FileWatchFilter): FileWatcher;
   /** Undefined when HEAD cannot be observed for `projectPath`. */
   watchGitHead(projectPath: string, onHeadChanged: () => void): Promise<Disposable | undefined>;
 

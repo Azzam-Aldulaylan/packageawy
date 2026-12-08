@@ -1,3 +1,4 @@
+import { USAGE_FILE_WATCH_GLOB } from '../out/host/usage/workspaceFiles.js';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
@@ -77,7 +78,7 @@ test('hashed Manage and Reanalyze requests reach the real coordinator and return
   assert.equal(s.posted.some(m => m.status === 'usage-error' && m.error.code === 'STALE_SOURCE'), false);
   const source = path.join(s.root, 'a/index.js');
   await writeFile(source, "import 'clean-pkg';\n");
-  s.watchers.findLast(w => w.glob.includes('**/*.{js')).listener(source);
+  s.watchers.findLast(w => w.glob === USAGE_FILE_WATCH_GLOB).listener(source);
   const replacement = s.posted.findLast(m => m.status === 'usage-superseded');
   assert.equal(replacement.supersededAttemptId, request.attemptId);
   assert.equal(manage(s.view).usage.phase, 'analyzing');
@@ -99,7 +100,7 @@ for (const reloadFails of [false, true]) {
     const usage = s.current.usageCoordinator;
     const source = path.join(s.root, 'a/index.js');
     await writeFile(source, "import 'clean-pkg';\n");
-    s.watchers.findLast(w => w.glob.includes('**/*.{js')).listener(source);
+    s.watchers.findLast(w => w.glob === USAGE_FILE_WATCH_GLOB).listener(source);
     const first = s.posted.findLast(m => m.status === 'usage-superseded');
     assert.equal(manage(s.view).usage.phase, 'analyzing');
     assert.equal(first.projectId, s.wireId);

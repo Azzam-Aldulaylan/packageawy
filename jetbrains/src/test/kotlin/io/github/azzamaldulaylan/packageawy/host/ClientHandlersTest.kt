@@ -138,7 +138,7 @@ class ClientHandlersTest {
         val (method, params) = notifications.poll(5, TimeUnit.SECONDS)!!
         assertEquals("files/didChange", method)
         assertEquals("w7", params!!.asJsonObject["watchId"].asString)
-        assertEquals("/x/package.json", params.asJsonObject["path"].asString)
+        assertEquals("/x/package.json", params.asJsonObject["paths"].asJsonArray.single().asString)
         sidecar.sendNotification("files/unwatch", mapOf("watchId" to "w7"))
         assertEquals("unwatch:*.json", nextEvent())
     }

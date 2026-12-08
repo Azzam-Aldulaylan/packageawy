@@ -1,3 +1,4 @@
+import { USAGE_FILE_WATCH_GLOB } from '../out/host/usage/workspaceFiles.js';
 import test from 'node:test';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
@@ -48,7 +49,7 @@ test('a pre-ready watcher usage request is issued once after the joined first re
   await s.prepared();
   const requests = [];
   s.current.usageCoordinator.requestBackgroundUsageRefresh = async options => requests.push(options);
-  const source = s.watchers.findLast(w => w.glob.includes('**/*.{js'));
+  const source = s.watchers.findLast(w => w.glob === USAGE_FILE_WATCH_GLOB);
   source.listener(`${s.root}/a/index.ts`);
   await until(() => s.current.automaticUsagePending);
   const ready = s.ready();
@@ -367,7 +368,7 @@ test('watcher and source usage requests wait for a delivered snapshot and run on
   const original = s.current.usageCoordinator.requestBackgroundUsageRefresh.bind(s.current.usageCoordinator);
   s.current.usageCoordinator.requestBackgroundUsageRefresh = async options => { requests++; return original(options); };
   await s.current.reloadAfterFileChange(new Set(['manifest']), s.current.reloadGeneration);
-  const source = s.watchers.findLast(w => w.glob.includes('**/*.{js'));
+  const source = s.watchers.findLast(w => w.glob === USAGE_FILE_WATCH_GLOB);
   source.listener(`${s.root}/a/index.ts`);
   await new Promise(resolve => setTimeout(resolve, 330));
   assert.equal(requests, 0);

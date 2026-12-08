@@ -1,49 +1,120 @@
 /** Host-only input identities (including resolution misses) for the last and in-flight scans. */
 import * as path from 'node:path';
-import { isExcluded } from '../../core/workspace/scan.js';
+import { isFsError } from '../expectedFsError.js';
 import { canonicalPathSync } from '../pathIdentity.js';
 import type { HostPlatform } from '../platform/hostPlatform.js';
+import { fileWatchMatcher } from '../platform/fileWatchFilter.js';
+import { USAGE_FILE_WATCH_FILTER, USAGE_FILE_WATCH_GLOB } from './workspaceFiles.js';
 
 type ScanKind = 'usage' | 'compatibility';
 interface EvidenceFiles { last: Set<string>; current?: Set<string> }
-const projects = new WeakMap<HostPlatform, Map<string, Map<ScanKind, EvidenceFiles>>>();
+interface EvidenceRoot {
+  base: string;
+  canonical: string;
+  matcher: ReturnType<typeof fileWatchMatcher>;
+  scans: Map<ScanKind, EvidenceFiles>;
+  listeners: Set<(paths: readonly string[], replace: boolean) => void>;
+}
+const projects = new WeakMap<HostPlatform, Map<string, EvidenceRoot>>();
+
+function evidencePath(file: string): string {
+  try { return canonicalPathSync(file); }
+  catch (cause) {
+    if (!isFsError(cause)) throw cause;
+    return path.resolve(file);
+  }
+}
+
+function evidenceRoot(platform: HostPlatform, projectRoot: string): EvidenceRoot {
+  let roots = projects.get(platform);
+  if (roots === undefined) projects.set(platform, roots = new Map());
+  const lexical = path.resolve(projectRoot);
+  const existing = roots.get(lexical);
+  if (existing !== undefined) return existing;
+  // Canonicalize only on registration, never on the file-event hot path.
+  const canonical = evidencePath(projectRoot);
+  const root = roots.get(canonical) ?? { base: lexical, canonical, matcher: fileWatchMatcher(projectRoot, USAGE_FILE_WATCH_FILTER), scans: new Map(), listeners: new Set() };
+  roots.set(lexical, root);
+  roots.set(canonical, root);
+  return root;
+}
+
+function watchedPaths(root: EvidenceRoot): string[] {
+  return [...new Set([...root.scans.values()].flatMap(evidence => [...evidence.last, ...evidence.current ?? []]))];
+}
 
 /** Keep old evidence watched until its replacement finishes; stale scans cannot replace newer ones. */
 export function trackSourceEvidenceFiles(platform: HostPlatform, projectRoot: string, kind: ScanKind): {
   record(file: string): void;
   finish(publish?: boolean): void;
 } {
-  let roots = projects.get(platform);
-  if (roots === undefined) projects.set(platform, roots = new Map());
-  const root = canonicalPathSync(projectRoot);
-  let scans = roots.get(root);
-  if (scans === undefined) roots.set(root, scans = new Map());
-  let evidence = scans.get(kind);
-  if (evidence === undefined) scans.set(kind, evidence = { last: new Set() });
+  const root = evidenceRoot(platform, projectRoot);
+  let evidence = root.scans.get(kind);
+  if (evidence === undefined) root.scans.set(kind, evidence = { last: new Set() });
   const current = new Set<string>();
   evidence.current = current;
   return {
     record: file => {
-      current.add(canonicalPathSync(file));
-      // A deleted or retargeted symlink no longer resolves to its scanned identity.
-      current.add(path.resolve(file));
+      const added: string[] = [];
+      // Record canonical targets and lexical links/misses, so delete/retarget
+      // events need only an in-memory lookup, even inside node_modules.
+      const identities = new Set([evidencePath(file), path.resolve(file)]);
+      for (const identity of [...identities]) {
+        const relative = path.relative(root.canonical, identity);
+        if (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)) {
+          identities.add(path.resolve(root.base, relative));
+        }
+      }
+      for (const identity of identities) {
+        // Keep directories even if their names match a source glob. Callers also
+        // record missing directories; conservatively retain subtree membership
+        // for every evidence path rather than probing the filesystem on events.
+        if (current.has(identity)) continue;
+        current.add(identity);
+        added.push(identity);
+      }
+      root.matcher.updatePaths(added, false);
+      if (added.length > 0) for (const listener of root.listeners) listener(added, false);
     },
     finish: (publish = true) => {
       if (evidence.current !== current) return;
       if (publish) evidence.last = current;
       delete evidence.current;
+      const paths = watchedPaths(root);
+      root.matcher.updatePaths(paths, true);
+      for (const listener of root.listeners) listener(paths, true);
     },
   };
 }
 
-/** Synchronous so a file event revokes removal authority before any async continuation. */
+/** Synchronous, filesystem-free rejection before revoking removal authority. */
 export function shouldInvalidateSourceEvidence(platform: HostPlatform, projectRoot: string, file: string): boolean {
-  const relative = path.relative(projectRoot, file);
-  if (relative === '' || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return false;
-  if (!isExcluded(relative.split(path.sep).join('/'))) return true;
-  const scans = projects.get(platform)?.get(canonicalPathSync(projectRoot));
-  if (scans === undefined) return false;
-  const canonical = canonicalPathSync(file);
-  return [...scans.values()].some(evidence => [canonical, path.resolve(file)]
-    .some(identity => evidence.last.has(identity) || evidence.current?.has(identity)));
+  const root = projects.get(platform)?.get(path.resolve(projectRoot));
+  return (root?.matcher ?? fileWatchMatcher(projectRoot, USAGE_FILE_WATCH_FILTER)).matches(file);
+}
+
+/** Mirror evidence membership additions/pruning to the IDE filter before RPC delivery. */
+export function watchSourceEvidenceFiles(platform: HostPlatform, projectRoot: string, listener: (file: string) => void): { dispose(): void } {
+  const root = evidenceRoot(platform, projectRoot);
+  const watcher = platform.watchFiles(projectRoot, USAGE_FILE_WATCH_GLOB, listener,
+    { ...USAGE_FILE_WATCH_FILTER, paths: watchedPaths(root) });
+  let disposed = false;
+  let pending = new Set<string>();
+  let replacePending = false;
+  let scheduled = false;
+  const update = (paths: readonly string[], replace: boolean): void => {
+    if (replace) { pending = new Set(); replacePending = true; }
+    for (const file of paths) pending.add(file);
+    if (scheduled) return;
+    scheduled = true;
+    queueMicrotask(() => {
+      scheduled = false;
+      if (disposed) return;
+      watcher.updatePaths?.([...pending], replacePending);
+      pending.clear();
+      replacePending = false;
+    });
+  };
+  root.listeners.add(update);
+  return { dispose() { disposed = true; root.listeners.delete(update); watcher.dispose(); } };
 }

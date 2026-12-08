@@ -1,3 +1,4 @@
+import { USAGE_FILE_WATCH_GLOB } from '../out/host/usage/workspaceFiles.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -398,7 +399,7 @@ test('B1 host replacement silence ends locally and a late broadcast cannot overw
     if (message.status === 'usage-result') delivered.push(message);
     else post(message);
   };
-  s.watchers.findLast(w => w.glob.includes('**/*.{js')).listener(source);
+  s.watchers.findLast(w => w.glob === USAGE_FILE_WATCH_GLOB).listener(source);
   await s.current.usageCoordinator.runPendingUsageReplacements();
   assert.equal(manage(s).usage.phase, 'analyzing');
   const start = s.view.sent.length;
@@ -480,7 +481,7 @@ for (const action of ['restore-smart-cleanup', 'inspect-recovery']) test(`${acti
 test('Smart Cleanup usage and removal preparation have independent deadlines and fresh manual retries', async t => {
   const s = await connected(t);
   const source = path.join(s.root, 'a/index.js'); await writeFile(source, 'export const value = 1;\n');
-  s.watchers.findLast(w => w.glob.includes('**/*.{js')).listener(source);
+  s.watchers.findLast(w => w.glob === USAGE_FILE_WATCH_GLOB).listener(source);
   const get = s.current.httpClient.get;
   s.current.httpClient.get = async (url, ...args) => url.endsWith('/clean-pkg/1.0.0')
     ? { status: 200, headers: {}, body: JSON.stringify({ name: 'clean-pkg', version: '1.0.0' }), wireBytes: 0 }
@@ -593,8 +594,9 @@ for (const status of ['usage-analyzing', 'usage-result']) for (const elapsed of 
     if (message.status === 'usage-result') held.push(message);
     else post(message);
   };
-  s.watchers.findLast(w => w.glob.includes('**/*.{js')).listener(source);
+  s.watchers.findLast(w => w.glob === USAGE_FILE_WATCH_GLOB).listener(source);
   await s.current.usageCoordinator.runPendingUsageReplacements();
+  await until(() => held.some(message => message.status === 'usage-result'));
   const result = held.find(message => message.status === 'usage-result');
   assert.ok(result);
   const progress = { status: 'usage-analyzing', package: result.package, projectId: result.projectId,
@@ -620,7 +622,7 @@ for (const status of ['usage-analyzing', 'usage-result']) for (const elapsed of 
 test('a completed B1 replacement rejects delayed progress as well as duplicate terminal broadcasts', async t => {
   const s = await connected(t); s.openManage(); await until(() => manage(s)?.usage.phase === 'done');
   const source = path.join(s.root, 'a/index.js'); await writeFile(source, "import 'clean-pkg';\n");
-  s.watchers.findLast(w => w.glob.includes('**/*.{js')).listener(source);
+  s.watchers.findLast(w => w.glob === USAGE_FILE_WATCH_GLOB).listener(source);
   await s.current.usageCoordinator.runPendingUsageReplacements();
   await until(() => manage(s).usage.phase === 'done');
   const result = s.posted.findLast(m => m.status === 'usage-result'), current = manage(s).usage;

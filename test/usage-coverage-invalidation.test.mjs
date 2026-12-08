@@ -1,3 +1,4 @@
+import { USAGE_FILE_WATCH_GLOB } from '../out/host/usage/workspaceFiles.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import path from 'node:path';
@@ -13,8 +14,9 @@ for (const [file, content] of [['doc.mdx', '# New document'], ['style.scss', '@u
       const s = await panel(t);
       await s.prepared();
       await mkdir(path.join(s.root, 'a/vendor'), { recursive: true });
-      await writeFile(path.join(s.root, 'a/theme.css'), '@import "./vendor/theme.css";');
+      await writeFile(path.join(s.root, 'a/theme.css'), '@import "./vendor/theme.css"; @import "./style-fragment";');
       await writeFile(path.join(s.root, 'a/vendor/theme.css'), '.x {}');
+      await writeFile(path.join(s.root, 'a/style-fragment'), '.x {}');
       const findFiles = s.platform.findFiles;
       s.platform.findFiles = async search => search.include.includes('mdx,css') ? [path.join(s.root, 'a/theme.css')] : findFiles(search);
       s.gate.resolve();
@@ -37,7 +39,7 @@ for (const [file, content] of [['doc.mdx', '# New document'], ['style.scss', '@u
         if (event === 'change') await writeFile(absolutePath, 'old');
         await writeFile(absolutePath, content);
       }
-      const sourceWatcher = s.watchers.findLast(watcher => watcher.glob.includes('**/*.{js'));
+      const sourceWatcher = s.watchers.findLast(watcher => watcher.glob === USAGE_FILE_WATCH_GLOB);
       assert.ok(path.matchesGlob(file, sourceWatcher.glob), 'coverage inputs must use the real usage watcher');
       const before = s.posted.length;
       sourceWatcher.listener(absolutePath);
@@ -66,7 +68,7 @@ for (const file of ['.next/cache/generated.js', 'node_modules/unfollowed/index.j
     let refreshes = 0;
     s.current.requestAutomaticUsageRefresh = () => { refreshes += 1; };
     const before = s.current.projectCompatibilitySourceGeneration;
-    const watcher = s.watchers.findLast(value => value.glob.includes('**/*.{js'));
+    const watcher = s.watchers.findLast(value => value.glob === USAGE_FILE_WATCH_GLOB);
     const created = path.join(s.root, 'a', file);
     await mkdir(path.dirname(created), { recursive: true });
     await writeFile(created, 'import "clean-pkg";');
@@ -104,7 +106,7 @@ test('creating a preferred Sass import-only partial revokes real removal evidenc
   assert.equal(guard.isCurrent(), true);
   const preferred = path.join(root, 'vendor/_theme.import.scss');
   await writeFile(preferred, '@use "pkg:only-here";');
-  const watcher = s.watchers.findLast(value => value.glob.includes('**/*.{js'));
+  const watcher = s.watchers.findLast(value => value.glob === USAGE_FILE_WATCH_GLOB);
   assert.ok(path.matchesGlob('vendor/_theme.import.scss', watcher.glob));
   watcher.listener(preferred);
   assert.equal(guard.isCurrent(), false);
@@ -148,7 +150,7 @@ for (const followed of ['stylesheet', 'plugin', 'compatibility']) {
       const changed = event === 'delete' && followed === 'stylesheet' ? link : actual;
       if (event === 'delete') await rm(changed);
       else await writeFile(changed, '/* changed */');
-      const watcher = s.watchers.findLast(value => value.glob.includes('**/*.{js'));
+      const watcher = s.watchers.findLast(value => value.glob === USAGE_FILE_WATCH_GLOB);
       watcher.listener(changed);
       assert.equal(guard.isCurrent(), false);
     });
@@ -174,6 +176,6 @@ test('a replacement usage scan stops watching excluded files it no longer follow
   await usage.handleAnalyzeRemovalImpact({ requestId: 'replacement', packages: ['clean-pkg'] });
   const guard = usage.smartCleanupRemovalEvidence('replacement', ['clean-pkg']);
   assert.ok(guard);
-  s.watchers.findLast(value => value.glob.includes('**/*.{js')).listener(path.join(root, 'vendor/theme.css'));
+  s.watchers.findLast(value => value.glob === USAGE_FILE_WATCH_GLOB).listener(path.join(root, 'vendor/theme.css'));
   assert.equal(guard.isCurrent(), true);
 });

@@ -64,7 +64,7 @@ export function seed(controller, { age = 0, incomplete = false } = {}) {
 /** Real discovery, project load, controller and pipeline, with held async boundaries. */
 export async function panel(t, { projects = ['a'], target = 'a', early = true, ttl = 30,
   gate = deferred(), discover = async () => {}, load = async () => {}, saved, invalid, workspace,
-  onMessage = () => {} } = {}) {
+  onMessage = () => {}, configurePlatform = () => {} } = {}) {
   const root = workspace ?? await mkdtemp(path.join(tmpdir(), 'packageawy-startup-'));
   for (const name of projects) {
     await mkdir(path.join(root, name), { recursive: true });
@@ -106,6 +106,7 @@ export async function panel(t, { projects = ['a'], target = 'a', early = true, t
     withProgress: async (_title, run) => run({ report() {} }, { isCancellationRequested: false,
       onCancellationRequested: () => ({ dispose() {} }) }),
   };
+  configurePlatform(platform);
   DashboardPanel.create(platform, {
     postMessage: message => { posted.push(message); onMessage(message); },
     onDidReceiveMessage(listener) { receive = listener; }, onDidDispose: listener => { dispose = listener; }, reveal() {},

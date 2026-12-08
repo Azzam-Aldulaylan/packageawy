@@ -10,6 +10,7 @@
  */
 
 import * as path from 'node:path';
+import type { FileWatchFilter } from '../platform/fileWatchFilter.js';
 
 import { DEFAULT_EXCLUDED_DIRS, isExcluded } from '../../core/workspace/scan.js';
 import { CONFIG_FILE_GLOBS } from '../../core/usage/configHeuristics.js';
@@ -50,12 +51,21 @@ export const USAGE_SOURCE_FILE_GLOB = `**/*.{${USAGE_SOURCE_EXTENSIONS.join(',')
 export const USAGE_COVERAGE_FILE_GLOB = '**/*.{mdx,css,scss,sass,less,styl,stylus,pcss,postcss}';
 export const USAGE_CONFIG_FILE_GLOB = `{${CONFIG_FILE_GLOBS.join(',')}}`;
 /**
- * Exact watcher authority for usage-analysis identity. Config entries are
- * deliberately shared with discovery, including extensionless `.eslintrc`
- * and `.babelrc`. The final glob also watches extensionless or asset targets
- * followed by stylesheet resolution, so cached coverage cannot outlive a change.
+ * Watch all usage-analysis inputs, including extensionless configs and asset
+ * targets followed by stylesheet resolution. Keep this as a single catch-all:
+ * VS Code's glob matcher does not support nesting source/config braces inside another
+ * brace group. Source evidence filtering excludes unrelated generated files.
  */
-export const USAGE_FILE_WATCH_GLOB = `{${USAGE_SOURCE_FILE_GLOB},${USAGE_COVERAGE_FILE_GLOB},${CONFIG_FILE_GLOBS.join(',')},**/*}`;
+export const USAGE_FILE_WATCH_GLOB = '**/*';
+export const USAGE_FILE_WATCH_FILTER: FileWatchFilter = {
+  include: [
+    ...[...USAGE_SOURCE_EXTENSIONS, 'mdx', 'css', 'scss', 'sass', 'less', 'styl', 'stylus', 'pcss', 'postcss']
+      .map(extension => `**/*.${extension}`),
+    ...CONFIG_FILE_GLOBS, '**/tsconfig*.json', '**/jsconfig*.json',
+  ],
+  excludeDirectories: DEFAULT_EXCLUDED_DIRS,
+  paths: [],
+};
 const EXCLUDE_GLOB = `**/{${DEFAULT_EXCLUDED_DIRS.join(',')}}/**`;
 
 /** `dir` is the project's workspace-folder-relative directory ("" for the folder root. See DiscoveredProject.dir). */
