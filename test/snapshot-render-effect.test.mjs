@@ -59,10 +59,10 @@ test('the App snapshot effect cancels a superseded acknowledgement retry', t => 
   assert.equal(view.sent.filter(message => message.type === 'rendered').length, 1);
 });
 
-test('unmounting the App snapshot effect removes the retry timer and visibility callback', t => {
+test('unmounting the App removes snapshot and watchdog timers and visibility callbacks', t => {
   const f = fixture(t);
   f.view.event(ready('unmounted')); f.view.paint();
-  assert.equal(f.timerCount, 1);
+  assert.equal(f.timerCount, 2);
   f.view.unmount();
   assert.equal(f.timerCount, 0);
   f.view.visibility('visible'); f.advance(1000);

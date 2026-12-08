@@ -8,6 +8,8 @@ import { panel, until } from './helpers/dashboard-startup.mjs';
 import { isHostToWebviewMessage, isWebviewToHostMessage } from '../out/host/webviewProtocol.js';
 
 const manage = view => view.find('ManageDependencyModal')?.props;
+const usageReply = (s, request) => s.posted.find(m => m.status === 'usage-result' &&
+  m.delivery?.context?.id === request.request.id);
 
 /** Real discovery, App bridge, inbound panel channel, delivery and coordinators. */
 async function connected(t) {
@@ -38,8 +40,9 @@ async function connected(t) {
   const ensureController = s.current.ensureController.bind(s.current);
   s.current.ensureController = async () => { lookups++; return ensureController(); };
   view.find('Dashboard').props.onOpenManage('clean-pkg'); view.render();
-  await until(() => manage(view)?.usage.phase === 'done');
+  await until(() => view.sent.some(m => m.type === 'where-used'));
   const initial = view.sent.findLast(m => m.type === 'where-used');
+  await until(() => usageReply(s, initial) && manage(view)?.usage.phase === 'done');
   assert.equal(initial.projectId, wireId);
   assert.ok(lookups > 0, 'hashed Manage requests must reach the controller');
   return { ...s, view, rawId, wireId, initial };
@@ -64,8 +67,9 @@ test('hashed Manage and Reanalyze requests reach the real coordinator and return
   assertUsageReply(s, s.initial);
   const usageId = manage(s.view).usage.usageId;
   manage(s.view).onReanalyzeUsage('clean-pkg'); s.view.render();
-  await until(() => manage(s.view).usage.phase === 'done' && manage(s.view).usage.usageId !== usageId);
   const request = s.view.sent.findLast(m => m.type === 'reanalyze-usage');
+  await until(() => usageReply(s, request) && manage(s.view).usage.phase === 'done');
+  assert.notEqual(manage(s.view).usage.usageId, usageId);
   assert.equal(request.projectId, s.wireId);
   assert.notEqual(request.attemptId, s.initial.attemptId);
   const reply = assertUsageReply(s, request);
@@ -79,7 +83,7 @@ test('hashed Manage and Reanalyze requests reach the real coordinator and return
   assert.equal(manage(s.view).usage.phase, 'analyzing');
   await s.current.usageCoordinator.runPendingUsageReplacements();
   await until(() => manage(s.view).usage.phase === 'done');
-  const terminal = s.posted.findLast(m => m.status === 'usage-result');
+  const terminal = s.posted.find(m => m.status === 'usage-result' && m.attemptId === replacement.attemptId);
   assert.equal(terminal.attemptId, replacement.attemptId);
   assert.equal(terminal.projectId, s.wireId);
   assert.equal(terminal.sessionId, request.sessionId);
@@ -129,8 +133,8 @@ for (const reloadFails of [false, true]) {
     if (!reloadFails) {
       // A new explicit request must use the raw generation (2), not the wire-ID default (0).
       manage(s.view).onReanalyzeUsage('clean-pkg'); s.view.render();
-      await until(() => manage(s.view).usage.phase === 'done');
       const request = s.view.sent.findLast(m => m.type === 'reanalyze-usage');
+      await until(() => usageReply(s, request) && manage(s.view).usage.phase === 'done');
       assert.equal(assertUsageReply(s, request).generation, 2);
     }
   });

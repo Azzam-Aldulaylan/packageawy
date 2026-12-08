@@ -143,6 +143,7 @@ export interface OpenUsageReferenceMessage {
 }
 
 export interface UsageCoordinatorOptions {
+  trackReplacement?(id: string, projectId: string, predecessorAttemptId: string): () => void;
   platform: HostPlatform;
   sink: MessageSink;
   ensureController(): Promise<DashboardController | undefined>;
@@ -156,12 +157,16 @@ export interface UsageCoordinatorOptions {
 }
 
 export const USAGE_CACHE_TTL_MS = USAGE_ANALYSIS_REUSE_MS;
+const MAX_STALE_USAGE_RETRIES = 3;
 
 interface UsagePublication {
   /** Raw discovery identity for generations, reload holds and ownership. */
   projectId: string | undefined;
   /** Webview identity, echoed unchanged on every publication. */
   correlation: UsageCorrelation;
+  settleReplacement?: (() => void) | undefined;
+  /** Carried across replacement attempts until a result or a fresh user request. */
+  staleRetries?: number;
 }
 
 interface ActiveUsageScan {
@@ -310,15 +315,17 @@ export class UsageAnalysisCoordinator {
     for (const packageName of packages) {
       const previous = this.visibleUsageContexts.get(packageName);
       if (previous === undefined) continue;
+      previous.settleReplacement?.();
       // Retire the foreground publisher before announcing its replacement.
       this.latestUsageRequests.delete(packageName);
       if (replaceUsage && this.options.getSelectedProject()?.id === projectId) {
-        const context = {
+        const context: UsagePublication = {
           ...previous,
           correlation: { ...previous.correlation,
             generation: this.analysisState.generation(projectId),
             attemptId: randomUUID() },
         };
+        context.settleReplacement = this.options.trackReplacement?.(context.correlation.attemptId, context.correlation.projectId, previous.correlation.attemptId);
         this.visibleUsageContexts.set(packageName, context);
         this.replacements.set(packageName, context);
         this.options.sink.postMessage({ status: 'usage-superseded', package: packageName,
@@ -401,9 +408,35 @@ export class UsageAnalysisCoordinator {
     } };
   }
 
+  /** Stale owned work hands its wait to a tracked replacement, including its read watchdog. */
+  private replaceStaleUsage(packageName: string, context: UsagePublication, error: ProtocolError): boolean {
+    const projectId = context.projectId;
+    if (error.code !== 'STALE_SOURCE' || projectId === undefined ||
+      this.options.getSelectedProject()?.id !== projectId ||
+      this.visibleUsageProjects.get(packageName) !== projectId ||
+      this.visibleUsageContexts.get(packageName) !== context) return false;
+    if ((context.staleRetries ?? 0) >= MAX_STALE_USAGE_RETRIES) {
+      this.replacements.delete(packageName);
+      this.visibleUsageProjects.delete(packageName);
+      this.visibleUsageContexts.delete(packageName);
+      context.settleReplacement?.();
+      this.options.sink.postMessage({ status: 'usage-error', package: packageName, ...context.correlation,
+        error: { code: 'USAGE_SOURCE_UNSTABLE', message: 'Project files keep changing. Try analyzing usage again after changes finish.' } });
+      return true;
+    }
+    context.staleRetries = (context.staleRetries ?? 0) + 1;
+    // Preserve any reload hold. The replacement must use the refreshed source,
+    // and its generation must advance even for a controller fingerprint change.
+    this.invalidateProjectSource(projectId, { replaceUsage: true });
+    this.triggerPendingBackgroundRefresh();
+    return true;
+  }
+
   private finishReplacementError(packageName: string, context: UsagePublication, error: ProtocolError): void {
     if (this.replacements.get(packageName) !== context) return;
+    if (this.replaceStaleUsage(packageName, context, error)) return;
     this.replacements.delete(packageName);
+    context.settleReplacement?.();
     this.options.sink.postMessage({ status: 'usage-error', package: packageName, ...context.correlation, error });
   }
 
@@ -487,6 +520,8 @@ export class UsageAnalysisCoordinator {
           const entry = this.analysisState.set(selected.id, packageName, identity, result);
           const usageId = this.referenceStore.store(packageName, result, selected.folder);
           this.replacements.delete(packageName);
+          context.staleRetries = 0;
+          context.settleReplacement?.();
           this.options.sink.postMessage({
             status: 'usage-result', package: packageName, ...context.correlation,
             analysis: { usageId, result, cacheExpiresAt: new Date(entry.cachedAt + USAGE_CACHE_TTL_MS).toISOString(), fromCache: false },
@@ -548,6 +583,7 @@ export class UsageAnalysisCoordinator {
     this.foregroundOperations.cancelActive((consumer) => {
       if (shouldCancelUnderlyingUsageScan(consumer.ownsScan)) consumer.scan.cts.cancel();
     });
+    for (const context of this.replacements.values()) context.settleReplacement?.();
     this.replacements.clear();
     this.visibleUsageContexts.clear();
     this.pendingSourceReloads.clear();
@@ -769,6 +805,8 @@ export class UsageAnalysisCoordinator {
     const ownsRequest = (): boolean => this.latestUsageRequests.get(message.package) === request;
     const canAcceptRequest = (): boolean => (this.lastAcceptedUsageRequests.get(message.package) ?? 0) <= request;
     const acceptRequest = (): void => {
+      publication.staleRetries = 0;
+      this.replacements.get(message.package)?.settleReplacement?.();
       this.replacements.delete(message.package);
       this.visibleUsageContexts.set(message.package, publication);
       this.lastAcceptedUsageRequests.set(message.package, request);
@@ -810,6 +848,7 @@ export class UsageAnalysisCoordinator {
         // A retired visible attempt was already settled by supersession. A
         // validation that never owned visibility still needs its own reply.
         if (!ownsVisible && (!pendingCache || cacheValidationHadVisibility)) return;
+        if (ownsVisible && this.replaceStaleUsage(message.package, publication, error)) return;
         if (ownsVisible) this.visibleUsageProjects.delete(message.package);
         postUsage({ status: 'usage-error', package: message.package, error });
       };

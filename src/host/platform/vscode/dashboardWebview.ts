@@ -67,9 +67,14 @@ function buildHtml(webview: vscode.Webview, extensionUri: vscode.Uri, performanc
 }
 
 export function createChannel(panel: vscode.WebviewPanel, context: vscode.ExtensionContext): WebviewChannel {
+  const visibility = (): void => { panel.webview.postMessage({ type: 'packageawy-visibility', visible: panel.visible }).then(undefined, () => {}); };
+  panel.onDidChangeViewState(visibility, null, context.subscriptions);
   return {
     postMessage: (message) => panel.webview.postMessage(message),
-    onDidReceiveMessage: (listener) => panel.webview.onDidReceiveMessage(listener, null, context.subscriptions),
+    onDidReceiveMessage: (listener) => panel.webview.onDidReceiveMessage(message => {
+      if (message?.type === 'ready') visibility();
+      listener(message);
+    }, null, context.subscriptions),
     onDidDispose: (listener) => panel.onDidDispose(listener, null, context.subscriptions),
     reveal: () => panel.reveal(vscode.ViewColumn.One),
   };

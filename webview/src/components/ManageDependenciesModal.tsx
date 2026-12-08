@@ -1,6 +1,6 @@
 import { DialogFooter } from './DialogFooter.js';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { MouseEvent as ReactMouseEvent, ReactElement } from 'react';
+import type { MouseEvent as ReactMouseEvent, ReactElement, ReactNode } from 'react';
 
 import {
   bulkReviewStatus,
@@ -174,6 +174,7 @@ const TYPE_IDS = Object.keys(TYPE_LABELS) as TypeCriterion[];
  * component entirely when it closes (see onClose in App.tsx).
  */
 export function ManageDependenciesModal({
+  requestNotice,
   rows,
   hygieneFindings,
   initialCriteria,
@@ -186,6 +187,7 @@ export function ManageDependenciesModal({
   onCancelRemovalImpact,
   onClose,
 }: {
+  requestNotice?: ReactNode;
   rows: readonly PackageRow[];
   hygieneFindings: readonly DependencyFinding[];
   /** Dashboard filters active when the modal opened. Local edits remain modal-owned afterward. */
@@ -407,7 +409,8 @@ export function ManageDependenciesModal({
         aria-describedby="manage-dependencies-step"
         ref={dialogRef}
       >
-        <header className="modal__header">
+        {requestNotice}
+          <header className="modal__header">
           <div className="modal__header-text">
             <p className="modal__eyebrow">Project maintenance</p>
             <h2 className="modal__title" id="manage-dependencies-title" ref={titleRef} tabIndex={-1}>

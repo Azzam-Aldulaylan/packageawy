@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import type { AttemptOutcome, ChangeAdmission, HostToWebviewMessage, HostDeliveryMessage, OperationOutcome, OperationStatusFacts, RequestContext, WebviewToHostMessage } from './webviewProtocol.js';
-import { isOperationRequest, isRequestContext, isUsageCorrelation, REPLY_FLOWS, REQUEST_FAMILIES } from './webviewProtocol.js';
+import { isOperationRequest, isRequestContext, isUsageCorrelation, REPLY_FLOWS, REQUEST_FAMILIES, READ_LIFETIMES_MS } from './webviewProtocol.js';
 import { isValidOutbound, logInvalidOutbound, type OutboundValidationIssue } from './outboundValidation.js';
 
 export interface OperationRecord {
@@ -15,7 +15,7 @@ export interface OperationRecord {
   retireEpoch?: () => void;
 }
 interface AttemptRecord { action: WebviewToHostMessage['type']; root: string; epoch: string; outcome: AttemptOutcome }
-interface ActiveRequest { owner: RequestDelivery; tracked: boolean; context: RequestContext; operation?: OperationRecord; answered: boolean; usageAttempt?: string }
+interface ActiveRequest { owner: RequestDelivery; tracked: boolean; context: RequestContext; operation?: OperationRecord; answered: boolean; stopLiveness?: () => void; usageAttempt?: string }
 
 /** Async chains keep their own identity, including progress callbacks and detached continuations. */
 const requests = new AsyncLocalStorage<ActiveRequest>();
@@ -135,15 +135,62 @@ export function bindRequest<Args extends unknown[], Result>(run: (...args: Args)
 export function withoutRequest<T>(run: () => T): T { return requests.exit(run); }
 
 export class RequestDelivery {
+  private readonly liveReads = new Map<string, { family: RequestContext['family']; requestId: string | undefined; attemptId: string | undefined; stop(): void }>();
+  private disposed = false;
+
+  /** Small control messages only: never capture, clone or inspect a result payload. */
+  watchRead(context: RequestContext, options: {
+    supersedeFamily?: boolean; requestId?: string | undefined; attemptId?: string | undefined;
+  } = {}): () => void {
+    const lifetime = READ_LIFETIMES_MS[context.family];
+    if (this.disposed || lifetime === undefined || this.emit === undefined) return () => {};
+    // A newer display in the same family supersedes its predecessor's heartbeat.
+    if (options.supersedeFamily !== false) {
+      for (const read of this.liveReads.values()) if (read.family === context.family) read.stop();
+    }
+    let sequence = 0;
+    const started = Date.now(), startedMonotonic = performance.now();
+    const stop = () => { clearInterval(timer); this.liveReads.delete(context.id); };
+    const timer = setInterval(() => {
+      if (Date.now() - started >= lifetime || performance.now() - startedMonotonic >= lifetime) { stop(); return; }
+      this.emit?.({ status: 'request-liveness', sequence: ++sequence, delivery: { kind: 'reply', context } });
+    }, 15_000);
+    timer.unref();
+    this.liveReads.set(context.id, { family: context.family, requestId: options.requestId, attemptId: options.attemptId, stop });
+    return stop;
+  }
+
+  /** Queued host-owned B1 generations use the same bounded history and heartbeat. */
+  replacement(id: string, projectId: string, root: string, predecessorAttemptId?: string): () => void {
+    const context: RequestContext = { id, epoch: this.epoch, action: 'where-used', family: 'usage', projectId };
+    this.history.register(context, root, false);
+    // Several previously viewed packages can be queued at once. Replacing one
+    // package must not silence another package's still-visible replacement.
+    for (const read of this.liveReads.values()) {
+      if (read.family === 'usage' && read.attemptId === predecessorAttemptId) read.stop();
+    }
+    const stop = this.watchRead(context, { supersedeFamily: false, attemptId: id });
+    return () => { stop(); this.history.answered(id); };
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    for (const read of this.liveReads.values()) read.stop();
+  }
+
   private session = { epoch: randomUUID() as string, retired: false };
   get epoch(): string { return this.session.epoch; }
-  set epoch(value: string) { this.session = { epoch: value, retired: false }; }
+  set epoch(value: string) {
+    for (const read of this.liveReads.values()) read.stop();
+    this.session = { epoch: value, retired: false };
+  }
   get epochRetired(): boolean { return this.session.retired; }
   retirement(): () => void {
     const session = this.session;
     return () => { session.retired = true; };
   }
-  constructor(private readonly projectId: () => string, private readonly admission: () => ChangeAdmission, private readonly history = requestHistory) {}
+  constructor(private readonly projectId: () => string, private readonly admission: () => ChangeAdmission, private readonly history = requestHistory,
+    private readonly emit?: (message: HostToWebviewMessage) => void) {}
 
   context(message: WebviewToHostMessage): RequestContext {
     return { id: message.request?.id ?? randomUUID(), epoch: message.type === 'ready' ? this.epoch : message.request?.epoch ?? this.epoch,
@@ -157,10 +204,32 @@ export class RequestDelivery {
   async run(context: RequestContext, run: () => Promise<void>, message?: WebviewToHostMessage, tracked = true): Promise<void> {
     const operation = this.history.operation(context.id);
     const usageAttempt = message !== undefined && 'attemptId' in message ? message.attemptId : undefined;
-    await requests.run({ owner: this, tracked, context, answered: false,
+    const active: ActiveRequest = { owner: this, tracked, context, answered: false,
       ...(operation === undefined ? {} : { operation }),
       ...(usageAttempt === undefined ? {} : { usageAttempt }),
-    }, run);
+    };
+    const cancelledFamily: Partial<Record<WebviewToHostMessage['type'], RequestContext['family']>> = {
+      'cancel-usage-analysis': 'usage', 'cancel-removal-impact': 'removal-impact',
+      'cancel-smart-cleanup-metadata': 'cleanup-metadata', 'cancel-upgrade-targets': 'upgrade-targets',
+      'cancel-remediation-analysis': 'remediation-analysis',
+      'cancel-upgrade': 'upgrade-analysis', 'cancel-remove': 'remove-analysis',
+    };
+    const family = cancelledFamily[context.action];
+    const requestId = message !== undefined && 'requestId' in message ? message.requestId : undefined;
+    if (tracked && family !== undefined) {
+      for (const read of this.liveReads.values()) {
+        if (read.family === family && (requestId === undefined || read.requestId === requestId)) read.stop();
+      }
+    }
+    if (tracked && context.action === 'cancel-usage-analysis') {
+      for (const read of this.liveReads.values()) if (read.family === 'cleanup') read.stop();
+    }
+    if (tracked && context.action === 'change-project') {
+      for (const read of this.liveReads.values()) read.stop();
+    }
+    if (tracked) active.stopLiveness = this.watchRead(context, { requestId, attemptId: usageAttempt });
+    try { await requests.run(active, run); }
+    finally { active.stopLiveness?.(); }
   }
 
   /** Called before recording or sending, including when the panel has already closed. */
@@ -184,7 +253,7 @@ export class RequestDelivery {
       status = safeMessage['status'];
       terminal = flow?.terminal.some(value => value === status) === true ||
         (typeof status === 'string' && ['display-unavailable', 'stale-session', 'request-rejected'].includes(status));
-      progress = flow?.progress.some(value => value === status) === true;
+      progress = status === 'request-liveness' || flow?.progress.some(value => value === status) === true;
       reply = context !== undefined && (terminal || progress);
       // Only valid correlation can identify B1's replacement generation.
       // Malformed foreground correlation must fail through the active request.
@@ -198,7 +267,7 @@ export class RequestDelivery {
           if (explicit.plain && isRequestContext(explicit.values)) {
             replyContext = { ...explicit.values };
             const explicitFlow = REPLY_FLOWS[replyContext.family];
-            progress = explicitFlow.progress.some(value => value === status);
+            progress = status === 'request-liveness' || explicitFlow.progress.some(value => value === status);
             terminal = explicitFlow.terminal.some(value => value === status) ||
               (typeof status === 'string' && ['display-unavailable', 'stale-session', 'request-rejected'].includes(status));
           }
@@ -224,6 +293,7 @@ export class RequestDelivery {
     if (active !== undefined && prepared.delivery.kind === 'reply' &&
         prepared.delivery.context.id === context?.id && !active.answered && terminal) {
       active.answered = true;
+      active.stopLiveness?.();
       if (active.tracked) {
         if (active.operation === undefined) this.history.answered(active.context.id);
         else this.history.cache(active.context.id, prepared);

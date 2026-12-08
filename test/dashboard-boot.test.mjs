@@ -15,7 +15,7 @@ function open({ performance = false, mode = 1, testFlag = false, paths = path, e
   let now = 1000;
   const panel = {
     webview: { asWebviewUri: uri => uri, cspSource: 'webview:', onDidReceiveMessage() {} },
-    onDidDispose() {},
+    onDidDispose() {}, onDidChangeViewState() {},
   };
   const exports = {};
   const context = {

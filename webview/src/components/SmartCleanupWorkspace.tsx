@@ -70,6 +70,7 @@ const PHASE_TITLE: Record<SmartCleanupState['phase'], string> = {
 };
 
 export interface SmartCleanupWorkspaceProps {
+  requestNotice?: ReactNode;
   state: SmartCleanupState;
   dispatch: Dispatch<SmartCleanupAction>;
   onClose: () => void;
@@ -986,6 +987,7 @@ function announcementForState(state: SmartCleanupState, blockedMessage?: string,
 }
 
 export function SmartCleanupWorkspace({
+  requestNotice,
   state,
   dispatch,
   onClose,
@@ -1060,6 +1062,7 @@ export function SmartCleanupWorkspace({
         data-phase={state.phase}
         ref={dialogRef}
       >
+        {requestNotice}
         <header className="smart-cleanup-header">
           <span className="smart-cleanup-header__icon" aria-hidden="true"><IconBroom /></span>
           <div className="smart-cleanup-header__copy">

@@ -11,8 +11,8 @@ import type { ChangeDisplayState } from '../changeDisplayState.js';
 import { UpgradeChangeResult } from './ChangeResult.js';
 
 /** Standalone completion for coordinated changes, including Smart plans. */
-export function ChangeResultModal({ result, enrichment, onClose }: { result: UpgradeResultPresentation; enrichment: UpgradeEnrichmentUiState | null; onClose(): void }): ReactElement {
-  return <ChangeResultDialog headingId="upgrade-result-heading" onClose={onClose}><UpgradeChangeResult result={result} enrichment={enrichment} /></ChangeResultDialog>;
+export function ChangeResultModal({ requestNotice, result, enrichment, onClose }: { requestNotice?: ReactNode; result: UpgradeResultPresentation; enrichment: UpgradeEnrichmentUiState | null; onClose(): void }): ReactElement {
+  return <ChangeResultDialog headingId="upgrade-result-heading" onClose={onClose}>{requestNotice}<UpgradeChangeResult result={result} enrichment={enrichment} /></ChangeResultDialog>;
 }
 
 export type RemovalChangeResultOutcome = { result: RemoveResultPresentation } | { error: ProtocolError; details: RemovalFailureDetails };

@@ -2,7 +2,7 @@ import { DialogFooter } from './DialogFooter.js';
 import { ChangeApplyingLoading, upgradeApplyingLabel, useApplyingFailureFocus } from './AnalysisLoading.js';
 import { DependencyChangeStatus } from './DependencyChangeStatus.js';
 import { memo, useCallback, useContext, useEffect, useRef } from 'react';
-import type { ReactElement } from 'react';
+import type { ReactElement, ReactNode } from 'react';
 
 import { UpgradeSecurityAcknowledgement, useUpgradeSecurityAcknowledgement } from './UpgradeSecurityAcknowledgement.js';
 import { upgradeConfirmationAction } from '../../../src/host/actionButtonSemantics.js';
@@ -175,6 +175,7 @@ export const UpgradeAnalysisBody = memo(UpgradeAnalysisBodyContent);
  * summary and final-result reveal in UpgradeReviewPanel.tsx.
  */
 export function UpgradeAnalysisModal({
+  requestNotice,
   packageName,
   targetVersion,
   currentVersion = 'Unknown',
@@ -194,6 +195,7 @@ export function UpgradeAnalysisModal({
   publisherLtsByPackage,
   advisoriesOff = false,
 }: {
+  requestNotice?: ReactNode;
   packageName: string;
   targetVersion: string;
   currentVersion?: string;
@@ -279,6 +281,7 @@ export function UpgradeAnalysisModal({
         aria-labelledby="upgrade-analysis-title"
         ref={dialogRef}
       >
+        {requestNotice}
         <header className="modal__header">
           <div className="modal__header-text">
             <p className="modal__eyebrow">Review upgrade</p>

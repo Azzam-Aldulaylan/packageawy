@@ -247,6 +247,7 @@ function TabButton({
  *    usage-reference components.
  */
 export function ManageDependencyModal({
+  requestNotice,
   row,
   allRows,
   remediation,
@@ -280,6 +281,7 @@ export function ManageDependencyModal({
   onClose,
   closeLabel = 'Close',
 }: {
+  requestNotice?: ReactNode;
   row: PackageRow;
   /** Every host-issued row in the same completed scan, used only to aggregate graph-proven vulnerability roots and paths. */
   allRows: readonly PackageRow[];
@@ -606,6 +608,7 @@ export function ManageDependencyModal({
         ref={dialogRef}
       >
         <div className="manage-modal__scroll">
+          {requestNotice}
           <header className="modal__header">
             <div className="modal__header-text">
               <span className="manage-modal__header-icon" aria-hidden="true">

@@ -298,6 +298,39 @@ test('a controller snapshot replaced during a scan cannot publish usage from its
   s.controller.upgradeSource = { ...s.controller.upgradeSource,
     manifestText: JSON.stringify({ dependencies: { react: '*', lodash: '*' }, scripts: { test: 'react' } }) };
   gate.resolve(); await running;
-  assert.equal(terminals(s, replacement.attemptId).length, 1);
-  assert.equal(terminals(s, replacement.attemptId)[0].error.code, 'STALE_SOURCE');
+  const latest = superseded(s);
+  assert.equal(latest.supersededAttemptId, replacement.attemptId);
+  assert.ok(latest.generation > replacement.generation);
+  assert.equal(terminals(s, replacement.attemptId).length, 0);
+  await until(() => terminals(s, latest.attemptId).length === 1);
+  const result = terminals(s, latest.attemptId)[0];
+  assert.equal(result.status, 'usage-result');
+  assert.ok(result.analysis.result.references.some(reference => reference.kind === 'script'));
+});
+
+test('consecutive stale scans exhaust one visible request retry budget with a correlated real error', async t => {
+  const s = await visible(t);
+  const startScan = s.coordinator.startScan.bind(s.coordinator);
+  let scans = 0;
+  s.coordinator.startScan = input => {
+    const scan = startScan(input);
+    scan.promise = scan.promise.then(results => {
+      // Change the controller without a watcher, just as a concurrent reload can.
+      s.controller.upgradeSource.manifestText += ' ';
+      scans++;
+      assert.ok(scans <= 4, 'staleness must not create unbounded replacements');
+      return results;
+    });
+    return scan;
+  };
+  s.coordinator.invalidateProjectSource('project', { replaceUsage: true });
+  await s.coordinator.runPendingUsageReplacements();
+  await until(() => s.messages.some(m => m.status === 'usage-error'));
+  const latest = superseded(s), replies = terminals(s, latest.attemptId);
+  assert.equal(scans, 4);
+  assert.equal(replies.length, 1);
+  assert.equal(replies[0].error.code, 'USAGE_SOURCE_UNSTABLE');
+  assert.equal(replies[0].generation, latest.generation);
+  assert.equal(replies[0].sessionId, latest.sessionId);
+  assert.equal(s.messages.some(m => m.status === 'usage-error' && m.error.code === 'STALE_SOURCE'), false);
 });
