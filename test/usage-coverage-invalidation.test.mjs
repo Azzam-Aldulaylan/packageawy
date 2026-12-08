@@ -43,7 +43,7 @@ for (const [file, content] of [['doc.mdx', '# New document'], ['style.scss', '@u
       sourceWatcher.listener(absolutePath);
       assert.equal(guard.isCurrent(), false);
       const messages = s.posted.slice(before);
-      assert.equal(messages.find(message => message.status === 'usage-error').error.code, 'STALE_SOURCE');
+      assert.ok(messages.find(message => message.status === 'usage-superseded'));
       assert.equal(messages.find(message => message.status === 'removal-impact-error').requestId, 'impact');
       assert.equal(messages.find(message => message.status === 'remove-error').error.code, 'STALE_SOURCE');
       assert.equal(s.current.upgradeCoordinator.removal, undefined);

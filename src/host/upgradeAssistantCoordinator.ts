@@ -2634,7 +2634,14 @@ export class UpgradeAssistantCoordinator {
 
   async handleRetryRemediation(message: RemediationAnalysisMessage): Promise<void> {
     const stored = this.remediationPlans.get(message.analysisId);
-    if (stored === undefined) return;
+    if (stored === undefined) {
+      this.options.sink.postMessage({
+        status: 'remediation-unavailable',
+        analysisId: message.analysisId,
+        message: 'This transitive fix is no longer available. Check it again before applying.',
+      });
+      return;
+    }
     const packageName = stored.packageName;
     this.handleCancelRemediationPlan(message);
     await this.handleAnalyzeRemediation({ package: packageName });
@@ -2877,7 +2884,14 @@ export class UpgradeAssistantCoordinator {
 
   private async executeStoredRemediation(analysisId: string, optIn: VerificationOptInRequest = {}): Promise<void> {
     const stored = this.remediationPlans.get(analysisId);
-    if (stored === undefined) return;
+    if (stored === undefined) {
+      this.options.sink.postMessage({
+        status: 'remediation-unavailable',
+        analysisId: analysisId,
+        message: 'This transitive fix is no longer available. Check it again before applying.',
+      });
+      return;
+    }
     if (stored.stale || Date.now() >= stored.expiresAt) {
       stored.stale = true;
       this.options.sink.postMessage({
