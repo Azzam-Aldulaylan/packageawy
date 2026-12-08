@@ -970,3 +970,227 @@ test('terminal reveal refuses a reused console and pending ownership changes', a
   tasks.processStart(other, 801);
   assert.equal(await running.reveal(), false);
 });
+
+function assertNoTaskSubscriptions(tasks) {
+  for (const name of ['native', 'taskStarts', 'taskEnds', 'processStarts', 'opens', 'closes']) {
+    assert.equal(tasks[name].size, 0, `${name} has no retained subscription`);
+  }
+}
+
+test('completed released runs retire without accumulating task runs or subscriptions', async t => {
+  const { tasks, platform } = setup();
+  t.after(() => platform.dispose());
+  for (let index = 0; index < 100; index += 1) {
+    const { execution, running } = await launch(tasks, platform);
+    const { calls } = record(running);
+    tasks.end(execution, index % 2);
+    assert.equal(platform.taskRuns.size, 1, 'completion alone keeps console ownership');
+    running.release();
+    running.release();
+    assert.deepEqual(calls, [index % 2]);
+    assert.equal(platform.taskRuns.size, 0);
+    assertNoTaskSubscriptions(tasks);
+  }
+});
+
+for (const lateSubscription of [false, true]) test(`release before exit keeps observation with a ${lateSubscription ? 'late' : 'live'} subscription`, async t => {
+  const { tasks, platform } = setup();
+  t.after(() => platform.dispose());
+  const { execution, running } = await launch(tasks, platform);
+  running.release();
+  const observed = lateSubscription ? undefined : record(running);
+  await settle();
+  assert.equal(platform.taskRuns.size, 1, 'a pending run is never retired by time or release');
+  assert.equal(tasks.native.size, 1);
+  tasks.end(execution, 7);
+  const result = observed ?? record(running);
+  await settle();
+  assert.deepEqual(result.calls, [7]);
+  assert.equal(platform.taskRuns.size, 0);
+  assertNoTaskSubscriptions(tasks);
+});
+
+test('release inside exit delivery retains the run until every listener returns', async t => {
+  const { tasks, platform } = setup();
+  t.after(() => platform.dispose());
+  const { execution, running } = await launch(tasks, platform);
+  const calls = [];
+  running.onDidExit(code => {
+    calls.push(['first', code]);
+    running.release();
+    assert.equal(platform.taskRuns.size, 1);
+  });
+  running.onDidExit(code => {
+    calls.push(['second', code]);
+    assert.equal(platform.taskRuns.size, 1);
+  });
+  tasks.end(execution, 0);
+  assert.deepEqual(calls, [['first', 0], ['second', 0]]);
+  assert.equal(platform.taskRuns.size, 0);
+  assertNoTaskSubscriptions(tasks);
+});
+
+test('release during exit delivery still lets teardown settle the remaining listener as unknown', async () => {
+  const { tasks, platform } = setup();
+  const { execution, running } = await launch(tasks, platform);
+  running.onDidExit(() => { running.release(); platform.dispose(); });
+  const { calls } = record(running);
+  tasks.end(execution, 0);
+  assert.deepEqual(calls, [undefined]);
+  assert.equal(platform.taskRuns.size, 0);
+  assertNoTaskSubscriptions(tasks);
+});
+
+for (const teardown of [false, true]) test(`a retired run with a queued replay is tracked until ${teardown ? 'teardown' : 'delivery'}`, async t => {
+  const { tasks, platform } = setup();
+  t.after(() => platform.dispose());
+  const { execution, running } = await launch(tasks, platform);
+  tasks.end(execution, 0);
+  running.release();
+  assert.equal(platform.taskRuns.size, 0);
+  const { calls } = record(running);
+  assert.equal(platform.taskRuns.size, 1, 'the replay restores teardown tracking');
+  assert.deepEqual(calls, []);
+  if (teardown) platform.dispose();
+  await settle();
+  assert.deepEqual(calls, [teardown ? undefined : 0]);
+  assert.equal(platform.taskRuns.size, 0);
+  assertNoTaskSubscriptions(tasks);
+});
+
+test('cancelling the final replay retires a released run and a later subscription observes teardown', async t => {
+  const timers = trackTimers(t);
+  const { tasks, platform } = setup();
+  const { execution, running } = await launch(tasks, platform);
+  tasks.end(execution, 0);
+  running.release();
+  const cancelled = record(running);
+  cancelled.subscription.dispose();
+  assert.equal(platform.taskRuns.size, 0);
+  assert.equal(timers.size, 0);
+  platform.dispose();
+  const late = record(running);
+  await settle();
+  assert.deepEqual(cancelled.calls, []);
+  assert.deepEqual(late.calls, [undefined]);
+  assert.equal(timers.size, 0);
+  assertNoTaskSubscriptions(tasks);
+});
+
+test('an async success close keeps a released run tracked until the close finishes', async t => {
+  const { tasks, platform } = setup();
+  t.after(() => platform.dispose());
+  const { execution, running } = await launch(tasks, platform, 101);
+  let resolvePid;
+  const own = terminal(tasks, new Promise(resolve => { resolvePid = resolve; }));
+  tasks.end(execution, 0);
+  running.closeAfterSuccess();
+  running.closeAfterSuccess();
+  running.release();
+  await settle();
+  assert.equal(platform.taskRuns.size, 1, 'release does not retire a pending close');
+  assertNoTaskSubscriptions(tasks);
+  resolvePid(101);
+  await settle();
+  assert.equal(own.disposed, 0, 'release prevents the delayed close');
+  assert.equal(platform.taskRuns.size, 0);
+});
+
+for (const release of ['closed console', 'unknown exit']) test(`${release} releases tracking without an explicit release call`, async t => {
+  const { tasks, platform } = setup();
+  t.after(() => platform.dispose());
+  const { execution, running } = await launch(tasks, platform, 101);
+  const own = terminal(tasks, 101);
+  await settle();
+  const { calls } = record(running);
+  tasks.end(execution, release === 'unknown exit' ? undefined : 1);
+  if (release === 'closed console') tasks.close(own);
+  assert.deepEqual(calls, [release === 'unknown exit' ? undefined : 1]);
+  assert.equal(platform.taskRuns.size, 0);
+  assertNoTaskSubscriptions(tasks);
+});
+
+test('rejected launches leave no retained run or subscriptions', async t => {
+  const { tasks, platform } = setup();
+  t.after(() => platform.dispose());
+  for (const synchronous of [false, true]) {
+    tasks.executeTask = () => {
+      if (synchronous) throw new Error('launch failed');
+      return Promise.reject(new Error('launch failed'));
+    };
+    await assert.rejects(platform.runProcess(REQUEST), /launch failed/);
+    assert.equal(platform.taskRuns.size, 0);
+    assertNoTaskSubscriptions(tasks);
+  }
+});
+
+test('successful verification records completion before closing and retiring its run', async t => {
+  const { tasks, platform } = setup();
+  t.after(() => platform.dispose());
+  let own;
+  tasks.executeTask = async () => {
+    const execution = {};
+    tasks.start(execution, 101);
+    own = terminal(tasks, 101);
+    tasks.end(execution, 0);
+    return execution;
+  };
+  const session = new UpgradeExecutionSession({ isWorkspaceTrusted: () => true, runProcess: request => platform.runProcess(request) },
+    () => ({ executable: process.execPath, prefixArgs: [], version: '22.0.0' }));
+  t.after(() => session.dispose());
+  let recorded;
+  const recording = new Promise(resolve => { recorded = resolve; });
+  let complete;
+  const completion = new Promise(resolve => { complete = resolve; });
+  const phases = [];
+  session.journal = { async record(_step, phase) {
+    phases.push(phase);
+    if (phase === 'finished') { recorded(); await completion; }
+  } };
+  const verifying = session.verify({ cwd: REQUEST.cwd, packageName: 'pkg', packageManager: 'npm', scripts: [{ id: 'test', scriptName: 'test' }] });
+  await recording;
+  assert.deepEqual(phases, ['intent', 'finished']);
+  assert.equal(tasks.native.size, 0, 'the exit was observed');
+  assert.equal(own.disposed, 0, 'recording must finish before the cosmetic close');
+  assert.equal(platform.taskRuns.size, 1);
+  complete();
+  assert.equal((await verifying).status, 'passed');
+  await settle();
+  assert.equal(own.disposed, 1);
+  assert.equal(platform.taskRuns.size, 0);
+  assertNoTaskSubscriptions(tasks);
+});
+
+test('failed verification retains at most 64 task runs and releases them with the session', async t => {
+  const { tasks, platform } = setup();
+  t.after(() => platform.dispose());
+  let pid = 100;
+  tasks.executeTask = async () => {
+    const execution = {};
+    tasks.start(execution, ++pid);
+    const own = terminal(tasks, pid);
+    own.show = () => undefined;
+    tasks.end(execution, 7);
+    return execution;
+  };
+  const session = new UpgradeExecutionSession({ isWorkspaceTrusted: () => true, runProcess: request => platform.runProcess(request) },
+    () => ({ executable: process.execPath, prefixArgs: [], version: '22.0.0' }));
+  t.after(() => session.dispose());
+  const ids = [];
+  for (let index = 0; index < 70; index += 1) {
+    const result = await session.verify({ cwd: REQUEST.cwd, packageName: 'pkg', packageManager: 'npm', scripts: [{ id: 'test', scriptName: 'test' }] });
+    assert.equal(result.status, 'failed');
+    ids.push(result.checks[0].commandId);
+    assert.equal(platform.taskRuns.size, Math.min(index + 1, 64));
+    assert.equal(tasks.native.size, 0);
+    for (const name of ['taskStarts', 'taskEnds', 'processStarts', 'opens', 'closes']) {
+      assert.equal(tasks[name].size, Math.min(index + 1, 64));
+    }
+  }
+  assert.equal(await session.revealCheckTerminal(ids[0]), false, 'the oldest handle was evicted');
+  assert.equal(await session.revealCheckTerminal(ids.at(-1)), true, 'a retained console is still available');
+  session.dispose();
+  assert.equal(platform.taskRuns.size, 0);
+  assertNoTaskSubscriptions(tasks);
+  assert.ok(tasks.terminals.every(own => own.disposed === 0), 'releasing handles leaves failed consoles open');
+});

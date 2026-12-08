@@ -15,7 +15,7 @@ export class TaskTerminal {
   private invalid = false;
   private generation = 0;
 
-  constructor() {
+  constructor(private readonly onReleased: () => void) {
     this.subscriptions = [
       vscode.tasks.onDidStartTask((event) => {
         const execution = event.execution.task.execution;
@@ -46,6 +46,7 @@ export class TaskTerminal {
   }
 
   started(execution: vscode.TaskExecution): void {
+    if (this.invalid) return;
     this.execution = execution;
     const pid = this.starts.get(execution);
     if (pid !== undefined) this.identify(pid);
@@ -98,11 +99,17 @@ export class TaskTerminal {
   }
 
   dispose(): void {
+    if (this.invalid) return;
     this.invalid = true;
     for (const subscription of this.subscriptions) subscription.dispose();
+    this.subscriptions.length = 0;
+    this.existing.clear();
     this.starts.clear();
     this.pendingStarts.clear();
+    this.terminal = undefined;
+    this.execution = undefined;
     this.wakePendingCleanup();
+    this.onReleased();
   }
 
   private wakePendingCleanup(): void {
