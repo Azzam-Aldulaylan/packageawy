@@ -20,7 +20,7 @@ import type { PackageManagerKind, PackageRow, ScanDataAvailability } from '../ty
 import type { AuditUnavailableReason } from '../diagnostics.js';
 import { isAuditUnavailableReason } from '../diagnostics.js';
 import type { ProtocolError } from '../validation.js';
-import { isAbsentOr, isDependencyFinding, isPackageRow, isProtocolError, isRecord, isScanDataAvailability, isStringOrNull } from '../validation.js';
+import { isAbsentOr, isDependencyFinding, isPackageRows, isProtocolError, isRecord, isScanDataAvailability, isStringOrNull } from '../validation.js';
 import type { ProjectSourceFingerprint } from './sourceFingerprint.js';
 import { isSourceFingerprint } from './sourceFingerprint.js';
 
@@ -133,8 +133,7 @@ export function isPersistedProjectCache(value: unknown): value is PersistedProje
     isValidIsoTimestamp(value['generatedAt']) &&
     isStringOrNull(value['lockfilePath']) &&
     isSourceFingerprint(value['sourceFingerprint']) &&
-    Array.isArray(rows) &&
-    rows.every(isPackageRow) &&
+    isPackageRows(rows) &&
     isScanDataAvailability(value['availability']) &&
     isAbsentOr(value['advisoriesError'], isProtocolError) &&
     isAbsentOr(value['auditUnavailable'], (v) => typeof v === 'boolean') &&

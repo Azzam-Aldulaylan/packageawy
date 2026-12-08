@@ -43,7 +43,7 @@ test('exact-document and packument scans persist equal security snapshots and gr
     await controller.handleReady({ postMessage: m => messages.push(m) });
     assert.deepEqual(messages.findLast(m => 'data' in m).data.updateAdvisories, updateAdvisories, 'replay embeds the settled offered-version checks');
     cache.dispose();
-    assert.deepEqual(data.get(PROJECT_CACHE_STORAGE_KEY).entries[0][1], snapshot, 'the snapshot reaches the backing store');
+    assert.deepEqual(JSON.parse(data.get(PROJECT_CACHE_STORAGE_KEY)).entries[0][1], snapshot, 'the snapshot reaches the backing store');
     return { persisted, eligibility, updateAdvisories, calls: client.calls };
   };
   const exact = await run(PUBLIC);

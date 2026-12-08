@@ -1,7 +1,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import type { AttemptOutcome, ChangeAdmission, HostToWebviewMessage, HostDeliveryMessage, OperationOutcome, OperationStatusFacts, RequestContext, WebviewToHostMessage } from './webviewProtocol.js';
-import { isOperationRequest, REPLY_FLOWS, REQUEST_FAMILIES } from './webviewProtocol.js';
+import { isOperationRequest, isRequestContext, isUsageCorrelation, REPLY_FLOWS, REQUEST_FAMILIES } from './webviewProtocol.js';
+import { isValidOutbound, logInvalidOutbound, type OutboundValidationIssue } from './outboundValidation.js';
 
 export interface OperationRecord {
   readonly id: string;
@@ -19,6 +20,19 @@ interface ActiveRequest { owner: RequestDelivery; tracked: boolean; context: Req
 /** Async chains keep their own identity, including progress callbacks and detached continuations. */
 const requests = new AsyncLocalStorage<ActiveRequest>();
 const recordHistories = new WeakMap<OperationRecord, RequestHistory>();
+
+/** Read own data descriptors only, even when the original shape is invalid. */
+function outboundProperties(value: unknown): { values: Record<string, unknown>; plain: boolean } {
+  const values: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  if (value === null || typeof value !== 'object') return { values, plain: false };
+  const prototype: unknown = Object.getPrototypeOf(value);
+  let plain = (prototype === Object.prototype || prototype === null) && Object.getOwnPropertySymbols(value).length === 0;
+  for (const [key, descriptor] of Object.entries(Object.getOwnPropertyDescriptors(value))) {
+    if (!descriptor.enumerable || !('value' in descriptor)) plain = false;
+    if ('value' in descriptor) values[key] = descriptor.value;
+  }
+  return { values, plain };
+}
 
 /** Outcome facts never depend on retaining a presentation payload. Shared by all panels in this process. */
 export class RequestHistory {
@@ -150,30 +164,96 @@ export class RequestDelivery {
   }
 
   /** Called before recording or sending, including when the panel has already closed. */
-  prepare(message: HostToWebviewMessage): HostDeliveryMessage {
+  prepare(message: HostToWebviewMessage, log: (issue: OutboundValidationIssue) => void = () => {}): HostDeliveryMessage | undefined {
     const stored = requests.getStore();
     const active = stored?.owner === this ? stored : undefined;
-    if (message.delivery !== undefined) return message as HostDeliveryMessage;
-    const snapshot = ['ready', 'empty', 'stale', 'partial-error', 'fatal-error'].includes(message.status);
     const context = active?.context;
     const flow = context === undefined ? undefined : REPLY_FLOWS[context.family];
-    const terminal = flow?.terminal.some(status => status === message.status) === true;
-    const progress = flow?.progress.some(status => status === message.status) === true;
-    const fallback = 'request' in message && ['display-unavailable', 'stale-session', 'request-rejected'].includes(message.status);
-    // A superseded usage attempt now belongs to B1's replacement generation.
-    const usageMatches = context?.family !== 'usage' || !('attemptId' in message) || active?.usageAttempt === message.attemptId;
-    const reply = context !== undefined && active !== undefined && (terminal || progress || fallback) && usageMatches;
-    const prepared: HostDeliveryMessage = { ...message,
-      ...(snapshot ? { sessionEpoch: context?.epoch ?? this.epoch } : {}),
-      delivery: reply ? { kind: 'reply', context } : { kind: 'broadcast', projectId: context?.projectId ?? this.projectId(), epoch: context?.epoch ?? this.epoch } };
-    if (reply && !active.answered && (terminal || fallback)) {
+    let status: unknown;
+    let reply = false;
+    let terminal = false;
+    let progress = false;
+    let replyContext = context;
+    let prepared: HostDeliveryMessage | undefined;
+    let safeMessage: Record<string, unknown> = {};
+    try {
+      // Inspect the original before a spread, classification, or field read can
+      // execute accessors and turn them into ordinary data properties.
+      const original = outboundProperties(message);
+      safeMessage = original.values;
+      status = safeMessage['status'];
+      terminal = flow?.terminal.some(value => value === status) === true ||
+        (typeof status === 'string' && ['display-unavailable', 'stale-session', 'request-rejected'].includes(status));
+      progress = flow?.progress.some(value => value === status) === true;
+      reply = context !== undefined && (terminal || progress);
+      // Only valid correlation can identify B1's replacement generation.
+      // Malformed foreground correlation must fail through the active request.
+      if (context?.family === 'usage' && isUsageCorrelation(safeMessage) &&
+          active?.usageAttempt !== safeMessage['attemptId']) reply = false;
+      if (safeMessage['delivery'] !== undefined) {
+        const envelope = outboundProperties(safeMessage['delivery']);
+        reply = envelope.values['kind'] === 'reply';
+        if (reply) {
+          const explicit = outboundProperties(envelope.values['context']);
+          if (explicit.plain && isRequestContext(explicit.values)) {
+            replyContext = { ...explicit.values };
+            const explicitFlow = REPLY_FLOWS[replyContext.family];
+            progress = explicitFlow.progress.some(value => value === status);
+            terminal = explicitFlow.terminal.some(value => value === status) ||
+              (typeof status === 'string' && ['display-unavailable', 'stale-session', 'request-rejected'].includes(status));
+          }
+        }
+        if (original.plain) prepared = message as HostDeliveryMessage;
+      } else if (original.plain) {
+        const snapshot = typeof status === 'string' && ['ready', 'empty', 'stale', 'partial-error', 'fatal-error'].includes(status);
+        prepared = { ...safeMessage,
+          ...(snapshot ? { sessionEpoch: context?.epoch ?? this.epoch } : {}),
+          delivery: reply && context !== undefined ? { kind: 'reply', context } :
+            { kind: 'broadcast', projectId: context?.projectId ?? this.projectId(), epoch: context?.epoch ?? this.epoch } } as HostDeliveryMessage;
+      }
+    } catch {
+      // Validation also covers payload construction. It never changes a host outcome.
+    }
+    if (prepared === undefined || !isValidOutbound(prepared)) {
+      logInvalidOutbound(status, reply ? replyContext?.family : undefined, log);
+      if (!reply || progress || replyContext === undefined) return undefined;
+      prepared = this.unavailable(replyContext, safeMessage);
+      if (prepared === undefined) return undefined;
+      terminal = true;
+    }
+    if (active !== undefined && prepared.delivery.kind === 'reply' &&
+        prepared.delivery.context.id === context?.id && !active.answered && terminal) {
       active.answered = true;
       if (active.tracked) {
-        if (active.operation === undefined) this.history.answered(context.id);
-        else this.history.cache(context.id, prepared);
+        if (active.operation === undefined) this.history.answered(active.context.id);
+        else this.history.cache(active.context.id, prepared);
       }
     }
     return prepared;
+  }
+
+  private unavailable(context: RequestContext, message: Record<string, unknown>): HostDeliveryMessage | undefined {
+    const fallback: HostDeliveryMessage = { status: 'display-unavailable', request: context,
+      reason: 'The response is not available for display.', delivery: { kind: 'reply', context },
+      ...(context.action === 'ready' ? { sessionEpoch: context.epoch } : {}) };
+    try {
+      const facts = message.status === 'operation-status' ? {
+        operationId: message.operationId, operationKind: message.operationKind, outcome: message.outcome, admission: message.admission,
+      } : 'facts' in message ? message.facts : undefined;
+      if (facts !== undefined) {
+        const withFacts = { ...fallback, facts };
+        if (isValidOutbound(withFacts)) return withFacts;
+      }
+    } catch {
+      // A bad presentation cannot prevent a fresh authoritative facts lookup.
+    }
+    try {
+      const withFacts = { ...fallback, facts: this.facts(context) };
+      if (isValidOutbound(withFacts)) return withFacts;
+    } catch {
+      // Facts are optional. A failed admission lookup must not hide the fallback.
+    }
+    return isValidOutbound(fallback) ? fallback : undefined;
   }
 
   answered(): boolean { return requests.getStore()?.answered === true; }

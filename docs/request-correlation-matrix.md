@@ -1,10 +1,10 @@
 # Request correlation and terminal replies
 
-Internal contract for Packageawy 1.0.5 stage F. `REQUEST_FAMILIES` and
+Internal contract for Packageawy 1.0.5 stages F and B3. `REQUEST_FAMILIES` and
 `REPLY_FLOWS` in `src/host/webviewProtocol.ts` are the compiler checked source
 for action classification, progress and terminal reply families. The webview
-validates reply envelopes against that matrix. B3 outbound validation, W1
-read-only deadlines and W2 liveness are separate stages and are not enabled here.
+validates reply envelopes against that matrix. W1 read-only deadlines and W2
+liveness are separate stages and are not enabled here.
 
 ## Identity and delivery
 
@@ -31,6 +31,27 @@ attempt cannot complete the original request.
 Foreground cleanup subscribers each receive a terminal reply in their own request
 context, including coalesced callers and callers without a legacy requestId.
 The shared background result remains a separate broadcast.
+
+The shared sink validates the envelope and payload with the webview's
+`isHostToWebviewMessage` guard before marking an attempt answered, caching its
+presentation, changing dashboard delivery state, recording integration events or
+serializing. A plain-data check also rejects cycles, accessors, non-finite numbers
+and values that JSON would silently change. Producer-identified dashboard rows
+use a cheaper value/cycle check under the pipeline's plain-data invariant;
+metadata, envelopes, coordinator state and unidentified data retain the deep
+descriptor check (see `outbound-validation-performance.md`). Valid payloads retain their fields.
+Invalid progress and broadcasts are dropped. An invalid terminal reply becomes
+a validated `display-unavailable` for its request. Valid supplied status facts
+are preserved, otherwise facts come from the authoritative history and current
+admission. An unavailable facts lookup can only omit optional facts. Validation,
+fallback construction and diagnostic logging never throw into a coordinator.
+
+Diagnostics contain only an allowlisted status type, reply family (or broadcast)
+and the field path `$`. The existing boolean guards report rejection of the whole
+shape, so `$` deliberately identifies the root rather than guessing a nested
+field. Payloads, request IDs, package names and exception messages are never logged.
+Fault injection in the B3 regression tests wraps the real sink inside test files
+only. It adds no production injection module or runtime switch.
 
 The host issues a fresh epoch for each new ready ID and includes the epoch on
 every dashboard snapshot, including fatal and empty snapshots. Changes and

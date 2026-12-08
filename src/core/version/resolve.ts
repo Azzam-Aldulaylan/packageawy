@@ -18,6 +18,8 @@
  * told it's "behind" an older stable release.
  */
 
+import { immutablePatchedVersion } from '../immutableJson.js';
+
 import semver from 'semver';
 
 /** True when the version carries a prerelease tag (e.g. 1.0.0-beta.1). */
@@ -120,11 +122,11 @@ export function resolveFirstPatchedVersion(
   vulnerableVersions: string,
   resolvedVersion: string | null
 ): PatchedVersionResult {
-  if (semver.validRange(vulnerableVersions) === null) return { status: 'unknown' };
-  if (resolvedVersion === null || semver.valid(resolvedVersion) === null) return { status: 'unknown' };
+  if (semver.validRange(vulnerableVersions) === null) return immutablePatchedVersion('unknown');
+  if (resolvedVersion === null || semver.valid(resolvedVersion) === null) return immutablePatchedVersion('unknown');
 
   const valid = versions.filter((v) => semver.valid(v) !== null);
-  if (valid.length === 0) return { status: 'unknown' };
+  if (valid.length === 0) return immutablePatchedVersion('unknown');
 
   const includePrerelease = isPrerelease(resolvedVersion);
   const candidates = valid.filter((v) => {
@@ -134,11 +136,11 @@ export function resolveFirstPatchedVersion(
     return true;
   });
 
-  if (candidates.length === 0) return { status: 'none' };
+  if (candidates.length === 0) return immutablePatchedVersion('none');
 
   const sorted = [...candidates].sort(semver.compare);
   const first = sorted[0];
-  return first === undefined ? { status: 'none' } : { status: 'known', version: first };
+  return first === undefined ? immutablePatchedVersion('none') : immutablePatchedVersion('known', first);
 }
 
 /**

@@ -45,7 +45,7 @@ test('set/get round-trip in memory, and the underlying store receives the persis
   assert.deepEqual(store.get('project-a'), entry([{ name: 'x' }]));
 
   await flushed();
-  const persisted = kv.raw.get(PROJECT_CACHE_STORAGE_KEY);
+  const persisted = JSON.parse(kv.raw.get(PROJECT_CACHE_STORAGE_KEY));
   assert.equal(persisted.schemaVersion, CACHE_SCHEMA_VERSION);
   assert.deepEqual(persisted.entries, [['project-a', entry([{ name: 'x' }])]]);
 });
@@ -108,7 +108,7 @@ test('the store is bounded: entries beyond MAX_PROJECT_CACHE_ENTRIES are evicted
   }
   await flushed();
 
-  const persisted = kv.raw.get(PROJECT_CACHE_STORAGE_KEY);
+  const persisted = JSON.parse(kv.raw.get(PROJECT_CACHE_STORAGE_KEY));
   assert.ok(persisted.entries.length <= 50, `expected at most 50 entries, got ${persisted.entries.length}`);
   assert.equal(store.get('project-0'), undefined, 'the oldest entries are the ones evicted');
   assert.notEqual(store.get('project-54'), undefined, 'the most recently written entry survives');

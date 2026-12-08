@@ -20,6 +20,8 @@ import { AuditUnavailableError, NodeAuditRunner } from '../out/core/audit/npmAud
 import { PerformanceSession } from '../out/core/performance/measurement.js';
 import { buildPackageRows } from '../out/core/pipeline.js';
 import { MemoryEtagStore } from '../out/core/registry/versions.js';
+import { toDashboardData } from '../out/host/dashboardData.js';
+import { isImmutableJson } from '../out/core/immutableJson.js';
 import { currentVersionDisplay } from '../out/host/versionDisplay.js';
 
 const REGISTRY = 'https://registry.npmjs.org';
@@ -166,6 +168,17 @@ test('a clean row and a vulnerable row are both fully populated', async () => {
   const result = await buildPackageRows(baseOptions(client, { auditRunner: runner }));
 
   assert.equal(result.rows.length, 2);
+  const dashboard = toDashboardData(result, { id: 'project', label: 'project', manifestPath: 'package.json' }, false,
+    { extensionVersion: 'test', builtAt: 'test' });
+  assert.equal(dashboard.rows, result.rows, 'the real pipeline crosses the dashboard boundary without another copy');
+  assert.ok(isImmutableJson(result.rows));
+  const assertFrozen = value => {
+    if (value === null || typeof value !== 'object') return;
+    assert.ok(Object.isFrozen(value));
+    for (const child of Object.values(value)) assertFrozen(child);
+  };
+  assertFrozen(result.rows);
+
   assert.deepEqual(result.availability, {
     updates: 'complete',
     advisories: 'complete',

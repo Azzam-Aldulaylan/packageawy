@@ -11,6 +11,8 @@
  * Nothing here may import 'vscode'. See types.ts.
  */
 
+import { immutableJsonArray, immutableJsonCopy } from './immutableJson.js';
+
 import semver from 'semver';
 
 import type { AuditRunner } from './audit/npmAudit.js';
@@ -469,7 +471,7 @@ export async function buildPackageRows(
   options.onProgress?.({ stage: 'rows' });
   const endRows = recorder.start('row composition');
   const declaredByName = new Map(manifest.dependencies.map((dependency) => [dependency.name, dependency]));
-  const rows: PackageRow[] = roots.map((node) => {
+  const rows: PackageRow[] = immutableJsonArray(...roots.map((node) => {
     const info = versionsByName.get(node.name);
     const advisories: AttributedAdvisory[] = attributed.get(node.name) ?? [];
     const fixAvailable = fixes.get(node.name);
@@ -511,8 +513,8 @@ export async function buildPackageRows(
     if (info?.license !== undefined) row.license = info.license;
     if (info?.deprecated !== undefined) row.deprecated = info.deprecated;
     if (node.unresolvable !== undefined) row.unresolvable = node.unresolvable;
-    return row;
-  });
+    return immutableJsonCopy(row);
+  }));
 
   const hygieneFindings = computeGraphHygieneFindings(rows);
   endRows({ rows: rows.length, 'hygiene findings': hygieneFindings.length });

@@ -16,7 +16,18 @@
 import { safeDiagnosticCode } from '../core/diagnostics.js';
 import type { ScanSnapshot } from '../core/cache/schema.js';
 import type { DashboardData, HostToWebviewMessage, SelectedProjectInfo } from './webviewProtocol.js';
+import { immutableJsonCopy } from '../core/immutableJson.js';
 import { updatesSettled } from './registrySignIn.js';
+
+/** Caller-built/legacy cache rows still cross the descriptor-audited copy boundary. */
+function immutableRows(rows: DashboardData['rows']): DashboardData['rows'] {
+  try {
+    return immutableJsonCopy(rows);
+  } catch {
+    // Retain invalid input for the normal outbound drop/correlated fallback.
+    return rows;
+  }
+}
 
 /** Static per-session identity for the running extension build. See DashboardData's doc. */
 export interface BuildInfo {
@@ -42,7 +53,7 @@ export function toDashboardData(
   readOnlyReason?: string
 ): DashboardData {
   const data: DashboardData = {
-    rows: result.rows,
+    rows: immutableRows(result.rows),
     availability: result.availability,
     generatedAt,
     project,

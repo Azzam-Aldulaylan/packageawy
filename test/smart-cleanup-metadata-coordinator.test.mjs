@@ -2,6 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { SmartCleanupMetadataCoordinator } from '../out/host/smartCleanupMetadataCoordinator.js';
+import { RequestDelivery, RequestHistory } from '../out/host/requestContext.js';
+import { isHostToWebviewMessage } from '../out/host/webviewProtocol.js';
+import { isValidOutbound } from '../out/host/outboundValidation.js';
 
 function row(name, current) {
   return {
@@ -160,6 +163,36 @@ test('packages without exact registry-checkable installed versions are reported 
   assert.equal(result.status, 'smart-cleanup-metadata-result');
   assert.deepEqual(result.unavailablePackages, ['workspace-package']);
   assert.deepEqual(result.findings, []);
+});
+
+for (const unavailable of [true, false]) test(`real metadata coordinator delivers more than 500 ${unavailable ? 'unavailable packages' : 'deprecation findings'}`, async () => {
+  const rows = Array.from({ length: 601 }, (_, i) => row(`package-${i}`, '1.0.0'));
+  const { coordinator, messages } = harness(new Map(), { rows, get: async url => unavailable
+    ? { status: 404, headers: {}, body: '', wireBytes: 0 }
+    : { status: 200, headers: {}, body: JSON.stringify({ name: url.split('/').at(-2), version: '1.0.0', deprecated: 'Retired' }), wireBytes: 100 } });
+  const history = new RequestHistory();
+  const delivery = new RequestDelivery(() => 'wire-project', () => 'allowed', history);
+  const context = delivery.context({ type: 'analyze-smart-cleanup-metadata' });
+  history.register(context, '/project', false);
+  const delivered = [];
+  coordinator.options.sink.postMessage = message => {
+    messages.push(message);
+    assert.equal(isHostToWebviewMessage(message), true, 'webview guard accepts coordinator output');
+    const prepared = delivery.prepare(message);
+    assert.equal(isValidOutbound(prepared), true, 'host outbound guard accepts coordinator output');
+    assert.equal(prepared.status, message.status, 'the real result must not become display-unavailable');
+    delivered.push(prepared);
+  };
+  await delivery.run(context, async () => {
+    await coordinator.analyze('large-project');
+    assert.equal(delivery.answered(), true);
+  });
+  const result = delivered.at(-1);
+  assert.equal(result.status, 'smart-cleanup-metadata-result');
+  assert.equal(result.unavailablePackages.length, unavailable ? rows.length : 0);
+  assert.equal(result.findings.length, unavailable ? 0 : rows.length);
+  if (unavailable) assert.deepEqual(new Set(result.unavailablePackages), new Set(rows.map(row => row.name)));
+  assert.equal(history.facts(context.id, 'read-only', 'allowed').outcome, 'answered');
 });
 
 test('a watcher generation change rejects metadata even before in-memory source strings change', async () => {

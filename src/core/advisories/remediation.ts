@@ -13,6 +13,7 @@
  * owns every other registry call in this pipeline.
  */
 
+import { createImmutableAttributionList, immutableJsonCopy, isImmutableAttributionList } from '../immutableJson.js';
 import { resolveFirstPatchedVersion } from '../version/resolve.js';
 import type { AttributedAdvisory } from '../types.js';
 
@@ -29,17 +30,20 @@ export function attachPatchedVersions(
 ): Map<string, AttributedAdvisory[]> {
   const result = new Map<string, AttributedAdvisory[]>();
   for (const [root, entries] of attributedByRoot) {
-    result.set(
-      root,
-      entries.map((entry) => ({
-        ...entry,
-        patchedVersion: resolveFirstPatchedVersion(
-          packumentsByPackage.get(entry.flaggedPackage) ?? [],
-          entry.advisory.vulnerableVersions,
-          entry.flaggedVersion
-        ),
-      }))
-    );
+    const owned = isImmutableAttributionList(entries);
+    // Public callers can supply arbitrary entries. Audit before field reads or
+    // spread; preserve extras so malformed values still reach outbound checks.
+    const safeEntries = owned ? entries : immutableJsonCopy(entries);
+    const output = createImmutableAttributionList();
+    const copies: AttributedAdvisory[] = [];
+    for (const entry of safeEntries) {
+      const patchedVersion = resolveFirstPatchedVersion(
+        packumentsByPackage.get(entry.flaggedPackage) ?? [],
+        entry.advisory.vulnerableVersions, entry.flaggedVersion);
+      if (owned) output.append(entry.advisory, entry.flaggedPackage, entry.flaggedVersion, entry.path, patchedVersion);
+      else copies.push({ ...entry, patchedVersion });
+    }
+    result.set(root, owned ? output.finish() : immutableJsonCopy(copies));
   }
   return result;
 }
