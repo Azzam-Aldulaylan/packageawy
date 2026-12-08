@@ -47,11 +47,12 @@ function assertOverhead(t, path, count, budget, timings) {
   const metric = useWallTime ? 'wall' : 'CPU';
   const addedMs = useWallTime ? timings.addedMs : timings.addedCpuMs;
   const baselineMs = useWallTime ? timings.baseline.totalMs : timings.baseline.totalCpuMs;
-  // Shared runners vary in speed and GC worker CPU. Allow at most one extra
-  // baseline's time (2x total), with a 2x local-budget floor for small fixtures.
-  // macOS/Linux retain the existing strict local 6/20 ms added-CPU ceilings.
-  const limitMs = ci ? Math.max(budget * 2, baselineMs) : budget * 2;
-  const rule = `${useWallTime ? 'win32-paired-wall' : 'paired-cpu'}-${ci ? 'ci-baseline-ceiling' : 'local-fixed-ceiling'}`;
+  // CI checks only large regressions: 5x the 3/10 ms local wall targets gives
+  // 15/50 ms floors, comfortably above the observed 7.32/26.65 ms runner noise.
+  // Above those floors, one extra baseline total catches a doubling of cost.
+  // Local added-time ceilings remain 6/20 ms on every OS.
+  const limitMs = ci ? Math.max(budget * 5, baselineMs) : budget * 2;
+  const rule = `${useWallTime ? 'win32-paired-wall' : 'paired-cpu'}-${ci ? 'ci-large-regression-ceiling' : 'local-fixed-ceiling'}`;
   t.diagnostic(JSON.stringify({ path, advisoriesPerRow: count, platform: process.platform,
     ci, rule, metric, limitMs, ...timings }));
   assert.ok(addedMs < limitMs,
