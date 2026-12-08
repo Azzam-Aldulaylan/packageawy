@@ -12,6 +12,10 @@ const snapshot = generatedAt => ({ status: 'ready', data: {
   project: { id: 'app', label: 'app', manifestPath: 'package.json' }, canChangeProject: false,
   extensionVersion: 'test', builtAt: 'test', hygieneFindings: [],
 } });
+const payloads = messages => messages.map(({ delivery, sessionEpoch, ...payload }) => {
+  assert.ok(delivery?.kind === 'reply' || delivery?.kind === 'broadcast');
+  return payload;
+});
 const settle = async () => { for (let i = 0; i < 40; i++) await Promise.resolve(); };
 function deferred() {
   let resolve, reject;
@@ -53,10 +57,10 @@ for (const failure of ['false', 'rejection', 'throw']) {
         return failure === 'false' ? Promise.resolve(false) : Promise.reject(new Error('private delivery details'));
       });
       view.post(message); await settle();
-      assert.deepEqual(view.posted, [message]);
+      assert.deepEqual(payloads(view.posted), [message]);
       assert.deepEqual(view.logs, ['runtime: webview-delivery failed (Error)']);
       view.post(message); await settle();
-      assert.deepEqual(view.posted, [message, message]);
+      assert.deepEqual(payloads(view.posted), [message, message]);
       assert.deepEqual(view.logs, Array(2).fill('runtime: webview-delivery failed (Error)'));
       assert.equal(view.panel.runtimeFailed, false);
       assert.equal(view.panel.backgroundStopped, false);
@@ -64,7 +68,7 @@ for (const failure of ['false', 'rejection', 'throw']) {
       view.panel.upgradeCoordinator.handleConfirmUpgrade = async () => { confirmations++; };
       await view.panel.handle({ type: 'confirm-upgrade', analysisId: 'review' });
       assert.equal(confirmations, 1, 'delivery failure leaves dependency changes available');
-      assert.deepEqual(view.posted, [message, message], 'no recursive error message is posted');
+      assert.deepEqual(payloads(view.posted), [message, message], 'no recursive error message is posted');
     });
   }
 }
@@ -76,7 +80,7 @@ test('visibility changes alone never resend a failed post', async t => {
   view.post(message); await settle();
   for (let i = 0; i < 10; i++) { view.visible(true); view.visible(false); }
   await settle();
-  assert.deepEqual(view.posted, [message]);
+  assert.deepEqual(payloads(view.posted), [message]);
   assert.deepEqual(view.logs, ['runtime: webview-delivery failed (Error)']);
 });
 
@@ -91,14 +95,14 @@ for (const outcome of ['false', 'rejection']) {
     const old = snapshot('old'), current = snapshot('current');
     const result = { status: 'cleanup-result', findings: [], analyzedAt: 'now', cacheExpiresAt: 'later' };
     view.post(old); view.post(current); view.post(result);
-    assert.deepEqual(view.posted, [old, current, result], 'later messages post immediately');
+    assert.deepEqual(payloads(view.posted), [old, current, result], 'later messages post immediately');
     assert.equal(app.find('Dashboard').props.data.generatedAt, 'current');
     assert.equal(app.find('Dashboard').props.cleanupAnalyzed, true);
     if (outcome === 'false') first.resolve(false);
     else first.reject(new Error('late failure'));
     await settle();
     view.visible(false); view.visible(true); await settle();
-    assert.deepEqual(view.posted, [old, current, result]);
+    assert.deepEqual(payloads(view.posted), [old, current, result]);
     assert.equal(app.find('Dashboard').props.data.generatedAt, 'current');
     assert.equal(app.find('Dashboard').props.cleanupAnalyzed, true);
     assert.deepEqual(view.logs, ['runtime: webview-delivery failed (Error)']);
@@ -181,7 +185,7 @@ test('a late failure after disposal logs once and sends nothing else', async t =
   const message = snapshot('disposed');
   view.post(message); view.dispose(); pending.reject(new Error('disposed')); await settle();
   view.post(snapshot('ignored'));
-  assert.deepEqual(view.posted, [message]);
+  assert.deepEqual(payloads(view.posted), [message]);
   assert.deepEqual(view.logs, ['runtime: webview-delivery failed (Error)']);
 });
 
@@ -190,7 +194,7 @@ test('a failed host log does not resend or pause changes', async t => {
   view.panel.platform.log = () => { throw new Error('log failed'); };
   const message = snapshot('logging');
   view.post(message); await settle();
-  assert.deepEqual(view.posted, [message]);
+  assert.deepEqual(payloads(view.posted), [message]);
   assert.equal(view.panel.runtimeFailed, false);
   assert.equal(view.panel.backgroundStopped, false);
 });

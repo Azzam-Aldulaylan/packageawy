@@ -23,6 +23,12 @@ test('other runtime errors never expose paths or raw content in dashboard banner
   assert.doesNotMatch(dashboardError(new SyntaxError(`${path.join(path.sep, 'Users', 'owner', 'package.json')}: private content`)).message, /owner|private content/);
 });
 
+function payload(message) {
+  const { delivery, sessionEpoch, ...value } = message;
+  assert.ok(delivery);
+  return value;
+}
+
 for (const watcher of [false, true]) {
   test(`deleted manifest settles failed ${watcher ? 'watcher' : 'manual'} refresh and blocks Analyze until recovery`, async t => {
     const s = await panel(t);
@@ -63,19 +69,19 @@ for (const watcher of [false, true]) {
       if (watcher) await s.current.reloadAfterFileChange(new Set(['manifest']), s.current.reloadGeneration);
       else await s.refresh();
       const failure = { status: 'fatal-error', error: { code: 'MISSING_MANIFEST', message: MISSING_MANIFEST_MESSAGE } };
-      assert.deepEqual(s.posted.at(-1), failure);
+      assert.deepEqual(payload(s.posted.at(-1)), failure);
       const requests = s.client.requests.length;
       const start = s.posted.length;
       if (replay === 'ready') {
         await s.ready();
-        assert.deepEqual(s.posted.slice(start).filter(message => message.status === 'fatal-error'), [failure]);
+        assert.deepEqual(s.posted.slice(start).filter(message => message.status === 'fatal-error').map(payload), [failure]);
       } else {
         s.current.onBackgroundTick();
         assert.equal(c.needsBackgroundRefresh(), false, 'a timer cannot recover failed disk inputs');
         assert.deepEqual(await c.refreshInBackground(s.current.sink, 'time'), { status: 'failed', error: failure.error });
       }
       assert.deepEqual(s.posted.slice(start).filter(message => ['stale', 'loading', 'scan-progress'].includes(message.status)), []);
-      assert.deepEqual(s.posted.at(-1), failure);
+      assert.deepEqual(payload(s.posted.at(-1)), failure);
       assert.equal(s.current.shownDashboardStatus, 'fatal-error');
       assert.equal(s.client.requests.length, requests, 'no network scan uses the retained disk inputs');
       assert.equal(c.scanRunning(), false);
@@ -96,7 +102,7 @@ for (const watcher of [false, true]) {
       const recovery = s.refresh();
       await entered.promise;
       await s.ready();
-      assert.deepEqual(s.posted.at(-1), failure, 'only a completed disk read clears the error');
+      assert.deepEqual(payload(s.posted.at(-1)), failure, 'only a completed disk read clears the error');
       assert.deepEqual(await c.refreshInBackground(s.current.sink, 'time'), { status: 'failed', error: failure.error });
       assert.equal(c.isEligible(), false);
       release.resolve(); await recovery;
@@ -116,7 +122,7 @@ for (const lockfileName of ['package-lock.json', 'npm-shrinkwrap.json']) {
     await writeFile(path.join(s.root, 'a', lockfileName), lockfile.replace('"lockfileVersion":3', '"lockfileVersion":99'));
     await s.ready();
     assert.equal(s.controllers.at(-1).upgradeSource.lockfileName, lockfileName);
-    assert.deepEqual(s.posted.at(-1), { status: 'fatal-error', error: {
+    assert.deepEqual(payload(s.posted.at(-1)), { status: 'fatal-error', error: {
       code: 'UnsupportedLockfileError',
       message: 'Unsupported npm lockfile version. Supported versions are 1, 2 and 3.',
     } });
@@ -152,9 +158,9 @@ test('an invalid manifest settles as unreadable and a successful Refresh recover
   await writeFile(path.join(s.root, 'a', 'package.json'), '{');
   await s.refresh();
   assert.equal(s.posted.at(-1).error.code, 'SyntaxError');
-  const failure = s.posted.at(-1);
+  const failure = payload(s.posted.at(-1));
   await s.ready();
-  assert.deepEqual(s.posted.at(-1), failure, 'ready preserves the precise settled format error');
+  assert.deepEqual(payload(s.posted.at(-1)), failure, 'ready preserves the precise settled format error');
   assert.deepEqual(await s.current.controller.refreshInBackground(s.current.sink, 'time'), { status: 'failed', error: failure.error });
   const result = s.current.controller.validateUpgradeRequest({ package: 'clean-pkg', target: '1.0.1' });
   assert.equal(result.reason, 'project-unavailable');

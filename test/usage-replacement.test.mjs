@@ -6,6 +6,7 @@ import { OutsideConfigProof, retainOutsideConfigProof } from '../out/host/usage/
 import { deferred, until, panel, manifest } from './helpers/dashboard-startup.mjs';
 import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { dashboardProjectId } from '../out/host/projectIdentity.js';
 
 function fixture(t) {
   const messages = [];
@@ -30,7 +31,7 @@ function fixture(t) {
     ensureController: async () => controller, getSelectedProject: () => selected, isDisposed: () => false });
   t.after(() => { coordinator.dispose(); gate?.resolve(); });
   const request = (packageName = 'react', sessionId = 'manage') => ({ package: packageName,
-    projectId: selected.id, sessionId, attemptId: `request-${messages.length}` });
+    projectId: dashboardProjectId(selected.id), sessionId, attemptId: `request-${messages.length}` });
   return { coordinator, controller, messages, request, get discoveries() { return discoveries; },
     hold() { gate = deferred(); return gate; }, switchProject() { selected = { ...selected, id: 'other-project' }; } };
 }
@@ -44,13 +45,27 @@ async function visible(t) {
   return s;
 }
 
+test('raw and foreign wire project IDs cannot authorize usage controller lookup', async t => {
+  const s = fixture(t);
+  s.coordinator.options.ensureController = async () => { assert.fail('a mismatched project cannot start work'); };
+  for (const projectId of ['project', dashboardProjectId('another-project')]) {
+    const request = { ...s.request(), projectId };
+    await s.coordinator.handleWhereUsed(request);
+    const replies = terminals(s, request.attemptId);
+    assert.equal(replies.length, 1);
+    assert.equal(replies[0].error.code, 'STALE_SOURCE');
+    assert.equal(replies[0].projectId, projectId);
+  }
+  assert.equal(s.discoveries, 0);
+});
+
 test('repeated source and manifest saves coalesce to one replacement for the latest generation', async t => {
   const s = await visible(t);
   const before = s.discoveries;
   for (let i = 0; i < 3; i++) s.coordinator.invalidateProjectSource('project', { replaceUsage: true, waitForReload: i === 1 });
   const latest = superseded(s);
   assert.equal(latest.generation, 3);
-  assert.equal(latest.projectId, 'project');
+  assert.equal(latest.projectId, dashboardProjectId('project'));
   assert.equal(latest.sessionId, 'manage');
   assert.equal(new Set(s.messages.filter(m => m.status === 'usage-superseded').map(m => m.attemptId)).size, 3);
   const attempts = s.messages.filter(m => ['usage-result', 'usage-superseded'].includes(m.status));
@@ -168,7 +183,7 @@ test('a project switch during replacement cannot publish over usage from the new
   await until(() => !s.coordinator.isBusy());
   await s.coordinator.handleWhereUsed(s.request());
   const result = s.messages.findLast(m => m.status === 'usage-result');
-  assert.equal(result.projectId, 'other-project');
+  assert.equal(result.projectId, dashboardProjectId('other-project'));
   s.coordinator.invalidateProjectSource('project');
   assert.equal(s.messages.findLast(m => m.status === 'usage-result'), result);
   assert.equal(terminals(s, replacement.attemptId).length, 1);

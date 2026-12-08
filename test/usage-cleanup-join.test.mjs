@@ -394,7 +394,7 @@ test('a busy refusal after cached proof failure preserves the existing request o
   assert.equal(f.coordinator.latestUsageRequests.size, 0);
 });
 
-test('cleanup observes a held background scan and repeated clicks coalesce into one publication', async t => {
+test('cleanup observes a held background scan and repeated clicks coalesce into one foreground publication', async t => {
   const f = fixture(t);
   const background = f.coordinator.requestBackgroundUsageRefresh({ force: true });
   await until(() => f.scans.length === 1);
@@ -409,7 +409,7 @@ test('cleanup observes a held background scan and repeated clicks coalesce into 
   await background;
   assert.equal(f.scans.length, 1);
   assert.equal(f.lookups.length, 2, 'one lookup for the scheduled background pass and one for cleanup');
-  assert.equal(f.count('cleanup-result'), 1);
+  assert.equal(f.count('cleanup-result'), 2, 'the background publication and one foreground terminal reply');
   assert.equal(f.count('cleanup-error'), 0);
   assert.equal(scan.progressSubscribers.size, 0);
 });
@@ -666,7 +666,7 @@ for (const joined of [true, false]) test(`Cancel then Retry survives an old prog
   assert.equal(await retry, true);
   assert.equal(await old, false);
   await background;
-  assert.equal(f.count('cleanup-result'), 1);
+  assert.equal(f.count('cleanup-result'), joined ? 2 : 1, 'each foreground subscriber receives a terminal reply alongside any background publication');
   assert.equal(f.count('cleanup-error'), 0);
 });
 

@@ -106,7 +106,9 @@ for (const mode of ['missing-result', 'launch-rejection', 'platform-disposal', '
   app.receive(emptyRecovery('blocked'));
   html = app.html(); assert.doesNotMatch(html, /<h1[^>]*>Dependency recovery/);
   app.tree().props.value.openRecovery();
-  assert.deepEqual(sent.at(-1), { type: 'inspect-recovery' });
+  assert.equal(sent.at(-1).type, 'inspect-recovery');
+  assert.ok(sent.at(-1).request.id);
+  assert.ok(sent.at(-1).request.epoch);
   assert.match(app.html(), /Dependency recovery/);
 });
 
@@ -326,7 +328,9 @@ for (const correlation of ['requestId', 'analysisId']) for (const lifecycle of [
     assert.equal(component(tree, 'ManageDependencyModal'), null);
   }
   tree.props.value.openRecovery();
-  assert.deepEqual(sent.at(-1), { type: 'inspect-recovery' });
+  assert.equal(sent.at(-1).type, 'inspect-recovery');
+  assert.ok(sent.at(-1).request.id);
+  assert.ok(sent.at(-1).request.epoch);
   assert.match(app.html(), /Dependency recovery/);
 });
 
@@ -402,7 +406,9 @@ test('Smart Cleanup open with an unknown outcome shows only the shared blocked p
   assert.equal((html.match(/Start recovery/g) ?? []).length, 1);
   assert.doesNotMatch(html, /rollback|restor|\d+ (?:cleanup )?actions?|What changed|Failed actions|Removed dependencies/i);
   app.tree().props.value.openRecovery();
-  assert.deepEqual(sent.at(-1), { type: 'inspect-recovery' });
+  assert.equal(sent.at(-1).type, 'inspect-recovery');
+  assert.ok(sent.at(-1).request.id);
+  assert.ok(sent.at(-1).request.epoch);
   assert.match(app.html(), /Dependency recovery/);
 });
 

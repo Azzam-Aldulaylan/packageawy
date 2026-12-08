@@ -1,3 +1,4 @@
+import { beginOperation, currentOperation, settleOperation, type OperationRecord } from './requestContext.js';
 import { lockKey } from './pathIdentity.js';
 import { RECOVERY_MESSAGES } from './recoveryCopy.js';
 import { RecoveryLock } from './recoveryLock.js';
@@ -73,6 +74,7 @@ class Handle implements OwnerHandle {
   journal: RecoveryJournal | undefined;
   refusal: string | undefined;
   private invalidationReason: string | undefined;
+  private requestOperation: OperationRecord | undefined;
   /** The key the project lock registry stored this handle under, or undefined for a project without a resolved target. */
   lockKey: string | undefined;
 
@@ -101,6 +103,7 @@ class Handle implements OwnerHandle {
     }
     if (this.lockKey !== key) { this.refusal = RECOVERY_MESSAGES.unsafe; return false; }
     // Hold admission across the asynchronous bootstrap, including a panel close.
+    this.requestOperation = beginOperation();
     this.state = 'mutating';
     try {
       // Ordinary activation and scans never need journal filesystem machinery.
@@ -145,6 +148,7 @@ class Handle implements OwnerHandle {
     if (this.settled) return this.ignored('complete');
     if (result === 'unknown') { await this.fail('The task result was not observed.'); return false; }
     this.result = result;
+    settleOperation(result === 'not-started' ? 'rejected-before-writing' : 'settled', this.requestOperation ?? currentOperation());
     if (this.journal !== undefined) {
       try {
         if (!await this.journal.finish(result)) {
@@ -176,6 +180,7 @@ class Handle implements OwnerHandle {
     this.invalidationReason = reason;
     this.state = 'unknown';
     this.result = 'unknown';
+    settleOperation('unknown', this.requestOperation ?? currentOperation());
     this.journal?.fence();
     if (this.lockKey !== undefined) this.owner.locks.reportTaskState(this.lockKey, this, 'idle');
     this.log(`Dependency change for ${this.label} has an unknown outcome and stays locked: ${reason}`);

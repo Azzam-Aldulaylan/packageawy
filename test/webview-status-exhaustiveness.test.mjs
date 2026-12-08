@@ -14,7 +14,7 @@ test('adding a host status without an App handler fails the TypeScript never che
   host.readFile = file => {
     let source = readFile(file);
     if (source !== undefined && file.endsWith('/src/host/webviewProtocol.ts')) {
-      source = source.replace('export type HostToWebviewMessage =', "export type HostToWebviewMessage =\n  | { status: 'fixture-unhandled' }");
+      source = source.replace('type HostMessagePayload =', "type HostMessagePayload =\n  | { status: 'fixture-unhandled' }");
       source = source.replace('export const HOST_MESSAGE_STATUSES = {', "export const HOST_MESSAGE_STATUSES = {\n  'fixture-unhandled': true,");
     }
     return source;

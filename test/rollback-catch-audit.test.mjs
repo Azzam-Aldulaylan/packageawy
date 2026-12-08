@@ -23,6 +23,7 @@ import { AuditUnavailableError } from '../out/core/audit/npmAudit.js';
 import { UnsupportedLockfileError } from '../out/core/lockfile/parse.js';
 import { UnsupportedPnpmLockfileError } from '../out/core/lockfile/pnpm.js';
 import { isChangeStartingMessage } from '../out/host/webviewProtocol.js';
+import { currentOperation, settleOperation } from '../out/host/requestContext.js';
 import { YAMLException } from 'js-yaml';
 
 withoutFsync();
@@ -121,7 +122,7 @@ for (const row of catchTable.filter(row => row.mode !== 'refuse' && !row.mode.st
   if (row.mode === 'preserve') await handle.fail('Primary outcome unknown');
   class RestoreConflictError extends RecoveryError {}
   class StorageFenceError extends RecoveryError {}
-  const scope = { AuditUnavailableError, UnsupportedLockfileError, UnsupportedPnpmLockfileError, isChangeStartingMessage,
+  const scope = { currentOperation, settleOperation, lifecycle: {}, change: true, AuditUnavailableError, UnsupportedLockfileError, UnsupportedPnpmLockfileError, isChangeStartingMessage,
     isCancellation: () => false, isAbortOrTimeout: () => false, signal: undefined, cwd: fixture.root, runner: {},
     controller: { signal: { aborted: false } }, message: { type: 'confirm-remove' }, changeTarget: 'audit',
     RECOVERY_INSPECTION_MAX_ATTEMPTS: 3, RECOVERY_INSPECTION_RETRY_MS: 250,

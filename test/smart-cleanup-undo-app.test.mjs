@@ -285,7 +285,7 @@ for (const hostKind of ['vscode', 'jetbrains']) for (const discovery of ['ordina
       assert.match(renderToStaticMarkup(undoSections(view)[0]), /Cleanup done/);
       assert.equal(view.find('StatusBanner'), undefined);
       button.props.onClick(); view.render();
-      assert.deepEqual(JSON.parse(JSON.stringify(view.sent.findLast(m => m.type === 'restore-smart-cleanup'))),
+      assert.deepEqual(JSON.parse(JSON.stringify(view.sent.findLast(m => m.type === 'restore-smart-cleanup'), (key, value) => key === 'request' ? undefined : value)),
         { type: 'restore-smart-cleanup', analysisId: first.analysisId });
       await reopened.coordinator.handleRestoreSmartCleanup(view.sent.findLast(m => m.type === 'restore-smart-cleanup'));
     }

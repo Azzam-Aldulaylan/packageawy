@@ -4,11 +4,12 @@ import type { RecoveryChoice, RecoveryPresentation, WebviewToHostMessage } from 
 import { undoLabel, RECOVERY_MESSAGES } from '../../../src/host/recoveryCopy.js';
 
 /** Choices belong to this visible review only. Reopening never replays an action. */
-export function RecoveryScreen({ recovery, send, close, changesBlocked = false }: {
+export function RecoveryScreen({ recovery, send, close, changesBlocked = false, discoveryUnavailable = null }: {
   recovery: RecoveryPresentation;
   send(message: WebviewToHostMessage): void;
   close(): void;
   changesBlocked?: boolean;
+  discoveryUnavailable?: { id: string; message: string } | null;
 }): ReactElement {
   const headingRef = useRef<HTMLHeadingElement | null>(null);
   const discardHeading = useRef<HTMLHeadingElement | null>(null);
@@ -20,6 +21,9 @@ export function RecoveryScreen({ recovery, send, close, changesBlocked = false }
   const [discard, setDiscard] = useState(false);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [pending, setPending] = useState('');
+  useEffect(() => {
+    if (discoveryUnavailable !== null) setPending('');
+  }, [discoveryUnavailable]);
   const busy = pending !== '';
   const [choices, setChoices] = useState<RecoveryChoice[]>(defaults);
   const previousState = useRef<RecoveryPresentation['state'] | undefined>(undefined);
@@ -80,6 +84,7 @@ export function RecoveryScreen({ recovery, send, close, changesBlocked = false }
         <p>Restoring puts package.json and the lockfile back. It does not undo script side effects.</p>
       </>}
       <p role="status" aria-live="polite">{pending || recovery.message}</p>
+      {discoveryUnavailable !== null ? <p role="alert">{discoveryUnavailable.message}</p> : null}
       {!completed ? <p className="recovery__warning">{RECOVERY_MESSAGES.warning}</p> : null}
       <details className="recovery__contents">
         <summary>View backup</summary>

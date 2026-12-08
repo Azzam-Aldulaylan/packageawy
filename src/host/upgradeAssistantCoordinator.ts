@@ -1,3 +1,4 @@
+import type { WebviewToHostMessage } from './webviewProtocol.js';
 import { projectChecks, snapshotProjectScripts } from './projectChecks.js';
 import { describeRejection } from '../core/upgrade/validate.js';
 import { isExpectedFsError } from './expectedFsError.js';
@@ -818,6 +819,20 @@ export class UpgradeAssistantCoordinator {
       this.options.sink.postMessage({ status: 'dependency-task', state });
       if (state === 'idle') fireAndForget(this.recovery.inspect(), this.onBackgroundError('deferred-changes', false));
     });
+  }
+
+  requestMutationRoot(message?: WebviewToHostMessage): string | undefined {
+    if (message?.type === 'restore-smart-cleanup') return this.cleanupBackups.get(message.analysisId)?.target.root ?? this.currentMutationRootKey();
+    if (message === undefined || message.type === 'query-operation-status' || message.type === 'start-recovery' ||
+        message.type === 'apply-recovery' || message.type === 'dismiss-recovery') return this.recovery.mutationRoot ?? this.currentMutationRootKey();
+    return this.currentMutationRootKey();
+  }
+
+  /** Admission is live ownership and recovery state, never presentation history. */
+  changeAdmission(root?: string): import('./webviewProtocol.js').ChangeAdmission {
+    const key = root === undefined ? this.currentMutationRootKey() : canonicalProjectRoot(root);
+    return this.options.changesPaused?.() || this.mutationLocks.admissionClosed || key === undefined ||
+      this.mutationLocks.holderOf(key) !== undefined || this.session.isBusy() || this.recovery.admissionBlocked ? 'blocked' : 'allowed';
   }
 
   isBusy(): boolean {

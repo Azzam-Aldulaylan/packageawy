@@ -63,7 +63,8 @@ export function seed(controller, { age = 0, incomplete = false } = {}) {
 
 /** Real discovery, project load, controller and pipeline, with held async boundaries. */
 export async function panel(t, { projects = ['a'], target = 'a', early = true, ttl = 30,
-  gate = deferred(), discover = async () => {}, load = async () => {}, saved, invalid, workspace } = {}) {
+  gate = deferred(), discover = async () => {}, load = async () => {}, saved, invalid, workspace,
+  onMessage = () => {} } = {}) {
   const root = workspace ?? await mkdtemp(path.join(tmpdir(), 'packageawy-startup-'));
   for (const name of projects) {
     await mkdir(path.join(root, name), { recursive: true });
@@ -74,7 +75,7 @@ export async function panel(t, { projects = ['a'], target = 'a', early = true, t
   const folder = { id: `file://${root}`, name: 'workspace', path: root };
   const watchers = [];
   const picks = [], notices = [], searches = [];
-  let dispose;
+  let dispose, receive;
   const posted = [];
   const platform = {
     workspaceFolders: () => [folder], isWorkspaceTrusted: () => true,
@@ -106,8 +107,8 @@ export async function panel(t, { projects = ['a'], target = 'a', early = true, t
       onCancellationRequested: () => ({ dispose() {} }) }),
   };
   DashboardPanel.create(platform, {
-    postMessage: message => posted.push(message),
-    onDidReceiveMessage() {}, onDidDispose: listener => { dispose = listener; }, reveal() {},
+    postMessage: message => { posted.push(message); onMessage(message); },
+    onDidReceiveMessage(listener) { receive = listener; }, onDidDispose: listener => { dispose = listener; }, reveal() {},
   }, { extensionVersion: 'test', integrationTestMode: true, speculativeStartup: early,
     ...(target == null ? {} : { initialManifestPath: path.join(root, target, 'package.json') }) });
   const current = DashboardPanel.current;
@@ -126,7 +127,7 @@ export async function panel(t, { projects = ['a'], target = 'a', early = true, t
   let closed = false;
   const close = () => { if (!closed) { closed = true; dispose(); } };
   t.after(async () => { close(); gate.resolve(); await rm(root, { recursive: true, force: true }); });
-  return { current, controllers, posted, client, gate, platform, root, watchers, picks, notices, searches, close,
+  return { current, controllers, posted, client, gate, platform, root, watchers, picks, notices, searches, close, receive,
     refresh: () => DashboardPanel.refresh(),
     ready: () => DashboardPanel.dispatchIntegrationTestMessage({ type: 'ready' }),
     open: name => DashboardPanel.openManifest(path.join(root, name, 'package.json')),

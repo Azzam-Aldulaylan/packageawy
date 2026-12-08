@@ -1020,9 +1020,9 @@
     "fsMode": "Strict mutation or parse boundary"
   },
   {
-    "id": "dashboardPanel.ts#1",
+    "id": "dashboardPanel.ts#2",
     "file": "src/host/dashboardPanel.ts",
-    "line": 533,
+    "line": 601,
     "func": "handle",
     "allowed": "none",
     "mode": "propagate",
@@ -1030,20 +1030,10 @@
     "fsMode": "Production dispatch settlement"
   },
   {
-    "id": "dashboardPanel.ts#2",
-    "file": "src/host/dashboardPanel.ts",
-    "line": 541,
-    "func": "handle",
-    "allowed": "none",
-    "mode": "preserve",
-    "decision": "Preserve prior unknown settlement and fence.",
-    "fsMode": "Preserve prior outcome"
-  },
-  {
     "id": "dashboardPanel.ts#3",
     "file": "src/host/dashboardPanel.ts",
-    "line": 554,
-    "func": "reportRuntimeFailure",
+    "line": 609,
+    "func": "handle",
     "allowed": "none",
     "mode": "preserve",
     "decision": "Preserve prior unknown settlement and fence.",
@@ -1052,7 +1042,7 @@
   {
     "id": "dashboardPanel.ts#4",
     "file": "src/host/dashboardPanel.ts",
-    "line": 561,
+    "line": 622,
     "func": "reportRuntimeFailure",
     "allowed": "none",
     "mode": "preserve",
@@ -1062,7 +1052,7 @@
   {
     "id": "dashboardPanel.ts#5",
     "file": "src/host/dashboardPanel.ts",
-    "line": 564,
+    "line": 629,
     "func": "reportRuntimeFailure",
     "allowed": "none",
     "mode": "preserve",
@@ -1072,8 +1062,8 @@
   {
     "id": "dashboardPanel.ts#6",
     "file": "src/host/dashboardPanel.ts",
-    "line": 596,
-    "func": "settleFailedRequest",
+    "line": 632,
+    "func": "reportRuntimeFailure",
     "allowed": "none",
     "mode": "preserve",
     "decision": "Preserve prior unknown settlement and fence.",
@@ -1082,7 +1072,7 @@
   {
     "id": "dashboardPanel.ts#7",
     "file": "src/host/dashboardPanel.ts",
-    "line": 599,
+    "line": 667,
     "func": "settleFailedRequest",
     "allowed": "none",
     "mode": "preserve",
@@ -1090,10 +1080,10 @@
     "fsMode": "Preserve prior outcome"
   },
   {
-    "id": "dashboardPanel.ts#10",
+    "id": "dashboardPanel.ts#8",
     "file": "src/host/dashboardPanel.ts",
-    "line": 646,
-    "func": "postRuntimeError",
+    "line": 670,
+    "func": "settleFailedRequest",
     "allowed": "none",
     "mode": "preserve",
     "decision": "Preserve prior unknown settlement and fence.",
@@ -1102,7 +1092,7 @@
   {
     "id": "dashboardPanel.ts#11",
     "file": "src/host/dashboardPanel.ts",
-    "line": 649,
+    "line": 717,
     "func": "postRuntimeError",
     "allowed": "none",
     "mode": "preserve",
@@ -1112,7 +1102,17 @@
   {
     "id": "dashboardPanel.ts#12",
     "file": "src/host/dashboardPanel.ts",
-    "line": 737,
+    "line": 720,
+    "func": "postRuntimeError",
+    "allowed": "none",
+    "mode": "preserve",
+    "decision": "Preserve prior unknown settlement and fence.",
+    "fsMode": "Preserve prior outcome"
+  },
+  {
+    "id": "dashboardPanel.ts#13",
+    "file": "src/host/dashboardPanel.ts",
+    "line": 814,
     "func": "inspectRecoveryInBackground",
     "allowed": "none",
     "mode": "propagate",
@@ -1120,14 +1120,24 @@
     "fsMode": "Production dispatch settlement"
   },
   {
-    "id": "dashboardPanel.ts#15",
+    "id": "dashboardPanel.ts#16",
     "file": "src/host/dashboardPanel.ts",
-    "line": 1283,
+    "line": 1381,
     "func": "reloadAndScan",
     "allowed": "Default: any errno. Strict: read or SyntaxError",
     "mode": "propagate",
     "decision": "Default preserves the origin/main filesystem fallback. Strict propagates unlisted failures. Non-errno code failures propagate in both modes.",
     "fsMode": "Graceful default / explicit strict"
+  },
+  {
+    "id": "dashboardPanel.ts#17",
+    "file": "src/host/dashboardPanel.ts",
+    "line": 1604,
+    "func": "refreshMutationEnrichmentInBackground",
+    "allowed": "none",
+    "mode": "preserve",
+    "decision": "Derived refresh failure reports a correlated display error. It cannot change the settled transaction or its ownership.",
+    "fsMode": "Preserve prior outcome"
   },
   {
     "id": "dashboardController.ts#1",
@@ -1358,5 +1368,15 @@
     "decision": "Only reveals or releases a completed console handle. Failure preserves transaction settlement and leaves the console open.",
     "fsMode": "No filesystem or recovery mutation",
     "line": 614
+  },
+  {
+    "id": "dashboardPanel.ts#1",
+    "file": "src/host/dashboardPanel.ts",
+    "line": 569,
+    "func": "handleRequestOnce",
+    "allowed": "none",
+    "mode": "dispatch",
+    "decision": "Escaped request errors settle the current owner and report a correlated unavailable display. Unexpected mutation failures remain unknown and locked.",
+    "fsMode": "Production dispatch settlement"
   }
 ]

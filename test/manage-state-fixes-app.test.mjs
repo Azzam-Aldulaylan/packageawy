@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { appHarness } from './helpers/app-harness.mjs';
 import { selectUpgradeTargets } from '../out/core/upgrade/targets.js';
+import { REQUEST_FAMILIES } from '../out/host/webviewProtocol.js';
 
 const row = { name: 'chalk', current: '4.1.2', range: '^4.1.2', wanted: '5.0.0', latest: '5.0.0',
   dev: false, optional: false, advisories: [], worstSeverity: null, upgradeTo: '5.0.0', upgradeReason: 'update' };
@@ -16,6 +17,10 @@ const usageContext = view => {
   return { projectId, sessionId, attemptId, generation: 0 };
 };
 const manage = view => view.find('ManageDependencyModal').props;
+function unavailable(request) {
+  const context = { ...request.request, action: request.type, family: REQUEST_FAMILIES[request.type], projectId: request.projectId };
+  return { status: 'display-unavailable', request: context, reason: 'Usage display unavailable.', delivery: { kind: 'reply', context } };
+}
 function openManage(view) {
   view.find('Dashboard').props.onOpenManage('chalk');
   view.render();
@@ -245,4 +250,39 @@ test('a delayed supersession above a fresh attempt generation floor cannot steal
   view.event({ status: 'usage-analyzing', package: 'chalk', ...current });
   view.event(usageResult(current, 'current'));
   assert.equal(manage(view).usage.usageId, 'current');
+});
+
+for (const progress of [false, true]) test(`usage display loss after source replacement and Reanalyze ends its live owner with progress ${progress}`, t => {
+  const view = appHarness(t);
+  view.event(snapshot('before')); openManage(view);
+  const initial = usageContext(view);
+  view.event(usageResult(initial, 'initial'));
+  let previous = initial;
+  for (let generation = 1; generation <= 3; generation++) {
+    const replacement = { ...initial, generation, attemptId: `replacement-${generation}` };
+    view.event({ status: 'usage-superseded', package: 'chalk', ...replacement, supersededAttemptId: previous.attemptId });
+    previous = replacement;
+  }
+  view.event(usageResult(previous));
+  manage(view).onReanalyzeUsage('chalk'); view.render();
+  const request = view.sent.findLast(message => message.type === 'reanalyze-usage');
+  if (progress) view.event({ status: 'usage-analyzing', package: 'chalk', ...usageContext(view), generation: 3 });
+  assert.equal(manage(view).usage.phase, 'analyzing');
+  view.event(unavailable(request));
+  assert.equal(manage(view).usage.phase, 'error');
+  assert.equal(manage(view).usage.message, 'Usage display unavailable.');
+  assert.equal(view.find('Dashboard').props.actionsDisabled, false);
+});
+
+test('an unavailable superseded usage request cannot end its B1 replacement owner', t => {
+  const view = appHarness(t);
+  view.event(snapshot('before')); openManage(view);
+  const request = view.sent.findLast(message => message.type === 'where-used');
+  const initial = usageContext(view);
+  const replacement = { ...initial, generation: 3, attemptId: 'host-replacement' };
+  view.event({ status: 'usage-superseded', package: 'chalk', ...replacement, supersededAttemptId: initial.attemptId });
+  view.event(unavailable(request));
+  assert.equal(manage(view).usage.phase, 'analyzing');
+  view.event(usageResult(replacement));
+  assert.equal(manage(view).usage.phase, 'done');
 });

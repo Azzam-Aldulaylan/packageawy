@@ -9,6 +9,7 @@
  * from the extension host reaches this bundle through it.
  */
 
+import { createRequestIdentity } from './requestIdentity.js';
 import type { WebviewToHostMessage } from '../../src/host/webviewProtocol.js';
 
 export interface VsCodeApi {
@@ -21,4 +22,10 @@ declare global {
   function acquireVsCodeApi(): VsCodeApi;
 }
 
-export const vscode: VsCodeApi = acquireVsCodeApi();
+const bridge = acquireVsCodeApi();
+export const requestIdentity = createRequestIdentity();
+export const vscode: VsCodeApi = {
+  postMessage: message => bridge.postMessage(requestIdentity.prepare(message)),
+  getState: () => bridge.getState(),
+  setState: state => bridge.setState(state),
+};
