@@ -594,7 +594,10 @@ export class DashboardPanel {
     if (message.type === 'retry-upgrade-enrichment' && this.mutationEnrichment?.refreshId === message.refreshId) {
       this.mutationEnrichment = { ...this.mutationEnrichment, state: 'failed' };
     }
-    const answer = failedRequestSettlement(message, changeTarget);
+    let answer = failedRequestSettlement(message, changeTarget);
+    if (answer?.status === 'usage-error' && (message.type === 'where-used' || message.type === 'reanalyze-usage')) {
+      answer = { ...answer, ...this.usageCoordinator.usageCorrelation(message) };
+    }
     if (answer === undefined) return;
     try {
       this.sink.postMessage(answer);
@@ -940,6 +943,7 @@ export class DashboardPanel {
         this.sink.postMessage({
           status: 'usage-error',
           package: message.package,
+          ...this.usageCoordinator.usageCorrelation(message),
           error: { code: 'UPGRADE_IN_PROGRESS', message: 'A dependency change is currently being applied to this project.' },
         });
         return;
@@ -952,6 +956,7 @@ export class DashboardPanel {
         this.sink.postMessage({
           status: 'usage-error',
           package: message.package,
+          ...this.usageCoordinator.usageCorrelation(message),
           error: { code: 'UPGRADE_IN_PROGRESS', message: 'A dependency change is currently being applied to this project.' },
         });
         return;
@@ -1261,6 +1266,7 @@ export class DashboardPanel {
   ): Promise<BackgroundRefreshOutcome> {
     if (candidate === undefined) return { status: 'superseded' }; // nothing selected yet
 
+    const usageReloadToken = this.usageCoordinator.sourceReloadToken(candidate.id);
     const previousProjectId = this.selectedProject?.id;
     const sameProjectReload = isSameProjectReload(previousProjectId, candidate.id);
     if (!sameProjectReload) {
@@ -1315,6 +1321,7 @@ export class DashboardPanel {
         const settled = revalidation?.controller.settleProjectLoadFailure(cause, path.join(candidate.folder.path, candidate.dir), revalidation.generationAtReadStart);
         if (sameProjectReload && settled === false) return { status: 'superseded' };
         const error = this.toProtocolError(cause);
+        this.usageCoordinator.finishSourceReload(candidate.id, usageReloadToken, error);
         if (options.clearOnLoadFailure === true) {
           this.clearCurrentProjectForBranch(
             'The selected package.json disappeared while this branch was loading. Select a project and try again.',
@@ -1384,6 +1391,7 @@ export class DashboardPanel {
     // usage analysis, or the mutation lock this call may itself still be
     // running under, e.g. an upgrade's `reloadFinalState`) is still busy.
     // See UsageAnalysisCoordinator.requestBackgroundUsageRefresh's doc.
+    this.usageCoordinator.finishSourceReload(candidate.id, usageReloadToken);
     this.requestAutomaticUsageRefresh({ force: options.forceUsageRecheck === true });
 
     // Whatever is pending now is guaranteed to be from the *currently
@@ -2018,7 +2026,7 @@ export class DashboardPanel {
       if (!shouldInvalidateSourceEvidence(this.platform, projectBase, filePath)) return;
       this.projectCompatibilitySourceGeneration += 1;
       this.smartCleanupSourceGeneration += 1;
-      this.usageCoordinator.invalidateProjectSource(candidate.id);
+      this.usageCoordinator.invalidateProjectSource(candidate.id, { replaceUsage: true });
       this.upgradeCoordinator.handleProjectSourceChanged();
       if (this.projectCompatibilityInvalidationTimer !== undefined) {
         clearTimeout(this.projectCompatibilityInvalidationTimer);
@@ -2080,7 +2088,7 @@ export class DashboardPanel {
     this.controller?.beginRevalidation();
     this.controller?.announceRevalidating(this.sink);
     this.smartCleanupSourceGeneration += 1;
-    this.usageCoordinator.invalidateProjectSource(this.selectedProject?.id);
+    this.usageCoordinator.invalidateProjectSource(this.selectedProject?.id, { replaceUsage: true, waitForReload: true });
     this.upgradeCoordinator.handleDependencySourceChanged();
     if (this.branchChangeCoordinator.hasPending) return;
     this.fileChangeCoordinator.notify(kind);
@@ -2131,6 +2139,7 @@ export class DashboardPanel {
     // discarded) so `updateProjectSnapshot` (inside `reloadControllerFromDisk`
     // below) can tell whether anything else called `beginRevalidation()`
     // while this disk read was in flight. See that method's doc.
+    const usageReloadToken = this.usageCoordinator.sourceReloadToken(candidate.id);
     const generationAtReadStart = controller.beginRevalidation();
     controller.announceRevalidating(this.sink);
     const previousLockfilePath = this.selectedLockfilePath;
@@ -2164,6 +2173,7 @@ export class DashboardPanel {
     } catch (cause) {
       if (this.disposed || this.backgroundStopped || generation !== this.reloadGeneration || candidate !== this.selectedProject) return;
       if (!controller.settleProjectLoadFailure(cause, path.join(candidate.folder.path, candidate.dir), generationAtReadStart)) return;
+      this.usageCoordinator.finishSourceReload(candidate.id, usageReloadToken, this.toProtocolError(cause));
       this.sink.postMessage({ status: 'fatal-error', error: this.toProtocolError(cause) });
       return;
     }
@@ -2181,6 +2191,7 @@ export class DashboardPanel {
 
     this.setupFileWatchers(candidate, path.join(outcome.project.root, 'package.json'));
     this.selectedLockfilePath = outcome.project.lockfilePath;
+    this.usageCoordinator.finishSourceReload(candidate.id, usageReloadToken);
     // The watcher event cleared the likely-unused findings. Bring them back
     // for the new source. Some editors report a change only after the
     // change's own refresh has already run.

@@ -13,7 +13,7 @@ test('upgrade result keeps Manage context, patches local facts, and preserves us
   assert.doesNotMatch(resultBranch, /setManageRow\(/);
   assert.doesNotMatch(resultBranch, /setManageTab\(/);
   assert.doesNotMatch(resultBranch, /setUsageByPackage\(/);
-  assert.match(app, /if \(pendingUpgradeResult === null\) setUsageByPackage\(new Map\(\)\)/);
+  assert.match(app, /if \(pendingUpgradeResult === null\) setUsageByPackage\(previous => new Map\(/);
 });
 
 test('Manage renders completion and section-level refreshing states without blanking usage', () => {

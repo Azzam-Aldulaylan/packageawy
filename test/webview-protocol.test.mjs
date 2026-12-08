@@ -1701,10 +1701,10 @@ test('open-usage-reference rejects a negative, non-integer, missing, or forged-s
 const USAGE_REFERENCE = { filePath: 'src/app.ts', line: 4, column: 1, snippet: `import x from 'foo';`, kind: 'import' };
 
 test('usage-analyzing, usage-result, and usage-error are accepted', () => {
-  assert.equal(isHostToWebviewMessage({ status: 'usage-analyzing', package: 'foo' }), true);
+  assert.equal(isHostToWebviewMessage({ status: 'usage-analyzing', projectId: 'project', sessionId: 'manage', attemptId: 'usage', generation: 0, package: 'foo' }), true);
   assert.equal(
     isHostToWebviewMessage({
-      status: 'usage-result',
+      status: 'usage-result', projectId: 'project', sessionId: 'manage', attemptId: 'usage', generation: 0,
       package: 'foo',
       analysis: {
         usageId: 'abc',
@@ -1715,14 +1715,14 @@ test('usage-analyzing, usage-result, and usage-error are accepted', () => {
     }),
     true
   );
-  assert.equal(isHostToWebviewMessage({ status: 'usage-error', package: 'foo', error: { code: 'X', message: 'Y' } }), true);
+  assert.equal(isHostToWebviewMessage({ status: 'usage-error', projectId: 'project', sessionId: 'manage', attemptId: 'usage', generation: 0, package: 'foo', error: { code: 'X', message: 'Y' } }), true);
 });
 
 test('a script/config reference (no meaningful line) is accepted with line 0', () => {
   const scriptReference = { filePath: 'package.json', line: 0, column: 0, snippet: '"lint": "eslint ."', kind: 'script', context: 'lint' };
   assert.equal(
     isHostToWebviewMessage({
-      status: 'usage-result',
+      status: 'usage-result', projectId: 'project', sessionId: 'manage', attemptId: 'usage', generation: 0,
       package: 'eslint',
       analysis: {
         usageId: 'abc',
@@ -1738,7 +1738,7 @@ test('a script/config reference (no meaningful line) is accepted with line 0', (
 test('an unrecognized reference kind is rejected', () => {
   assert.equal(
     isHostToWebviewMessage({
-      status: 'usage-result',
+      status: 'usage-result', projectId: 'project', sessionId: 'manage', attemptId: 'usage', generation: 0,
       package: 'foo',
       analysis: {
         usageId: 'abc',
@@ -2204,7 +2204,7 @@ test('rendered accepts exactly a type and a non-empty generatedAt string', () =>
 
 test('usage coverage reasons accept only an optional array of strings', () => {
   const message = {
-    status: 'usage-result', package: 'foo', analysis: {
+    status: 'usage-result', projectId: 'project', sessionId: 'manage', attemptId: 'usage', generation: 0, package: 'foo', analysis: {
       usageId: 'coverage', fromCache: false, cacheExpiresAt: '2026-08-01T00:10:00.000Z',
       result: { packageName: 'foo', references: [], truncated: true, scannedFileCount: 1, scannedAt: '2026-08-01T00:00:00.000Z' },
     },
@@ -2320,5 +2320,40 @@ test('cleanup review IDs survive the request and every reply validation boundary
     assert.equal(isHostToWebviewMessage(reply), true, 'background replies have no review ID');
     assert.equal(isHostToWebviewMessage({ ...reply, requestId: 'review-2' }), true);
     for (const requestId of ['', null, 12]) assert.equal(isHostToWebviewMessage({ ...reply, requestId }), false);
+  }
+});
+
+test('usage replacement messages require complete project, dialog, generation and attempt correlation', () => {
+  const correlation = { projectId: 'project', sessionId: 'manage', attemptId: 'replacement', generation: 2 };
+  for (const status of ['usage-superseded', 'usage-analyzing', 'usage-error', 'usage-result']) {
+    const message = { status, package: 'foo', ...correlation,
+      ...(status === 'usage-superseded' ? { supersededAttemptId: 'previous' } : {}),
+      ...(status === 'usage-error' ? { error: { code: 'UNAVAILABLE', message: 'Try again.' } } : {}),
+      ...(status === 'usage-result' ? { analysis: { usageId: 'usage',
+        result: { packageName: 'foo', references: [], truncated: false, scannedFileCount: 0, scannedAt: 'now' },
+        cacheExpiresAt: 'later', fromCache: false } } : {}) };
+    assert.equal(isHostToWebviewMessage(message), true, status);
+    for (const key of Object.keys(correlation)) {
+      const incomplete = { ...message }; delete incomplete[key];
+      assert.equal(isHostToWebviewMessage(incomplete), false, `${status} missing ${key}`);
+    }
+    for (const generation of [-1, 1.5, Infinity, NaN, Number.MAX_SAFE_INTEGER + 1]) {
+      assert.equal(isHostToWebviewMessage({ ...message, generation }), false);
+    }
+    if (status === 'usage-superseded') {
+      for (const supersededAttemptId of [undefined, '', null, 12]) {
+        assert.equal(isHostToWebviewMessage({ ...message, supersededAttemptId }), false);
+      }
+    }
+  }
+  assert.equal(isWebviewToHostMessage({ type: 'where-used', package: 'foo', projectId: 'project' }), false);
+  assert.equal(isWebviewToHostMessage({ type: 'where-used', package: 'foo', projectId: 'project', sessionId: 'dialog', attemptId: 'request' }), true);
+});
+
+test('remediation unavailable is correlated without a package and rejects incomplete or forged shapes', () => {
+  const reply = { status: 'remediation-unavailable', analysisId: 'fix', message: 'Check again.' };
+  assert.equal(isHostToWebviewMessage(reply), true);
+  for (const invalid of [{ ...reply, analysisId: '' }, { ...reply, message: '' }, { ...reply, package: 'foo' }]) {
+    assert.equal(isHostToWebviewMessage(invalid), false);
   }
 });

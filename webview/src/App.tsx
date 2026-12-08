@@ -94,7 +94,7 @@ import type { UpgradeTargetLoadState } from './components/UpgradeTargetSelector.
 import type { UsageRequestState } from './components/UsageReferencesPanel.js';
 import { IconBrand, IconBroom, IconHistory, IconListChecks, IconRefresh, IconSliders } from './icons.js';
 import type { RemovalImpactState } from './removalImpactState.js';
-import { remediationPlanFromState } from './transitiveRemediationState.js';
+import { remediationPlanFromState, remediationUnavailable } from './transitiveRemediationState.js';
 import type { TransitiveFixUiState } from './transitiveRemediationState.js';
 import {
   beginManageRemoval,
@@ -419,6 +419,13 @@ export function App(): ReactElement {
   const upgradeEnrichmentRef = useRef<UpgradeEnrichmentUiState | null>(null);
   const pendingEnrichmentDashboardMessageRef = useRef<HostToWebviewMessage | null>(null);
   const [usageByPackage, setUsageByPackage] = useState<ReadonlyMap<string, UsageRequestState>>(() => new Map());
+  const usageSessionPrefix = useRef(`${Date.now()}-${Math.random()}`);
+  const usageSessionSequence = useRef(0);
+  const usageAttemptSequence = useRef(0);
+  const usageDialogSession = useRef<string | null>(null);
+  const usageAttempts = useRef(new Map<string, {
+    projectId: string; sessionId: string; attemptId: string; generation?: number; generationFloor: number; replacement: boolean;
+  }>());
   const manageUsageSessionRef = useRef<{ packageName: string | null; opening: boolean }>({ packageName: null, opening: false });
   const [cleanupState, setCleanupState] = useState<
     | { phase: 'idle' }
@@ -450,6 +457,21 @@ export function App(): ReactElement {
   const smartCleanupExecutionRef = useRef<SmartCleanupExecutionSnapshot | null>(null);
   const smartCleanupDrilldownRef = useRef(false);
   const dashboardDataRef = useRef<DashboardData | null>(null);
+  const postUsageRequest = useCallback((type: 'where-used' | 'reanalyze-usage', packageName: string) => {
+    const projectId = dashboardDataRef.current?.project.id;
+    const sessionId = usageDialogSession.current;
+    if (projectId === undefined || sessionId === null) return;
+    const context = { projectId, sessionId, attemptId: `usage-attempt-${++usageAttemptSequence.current}` };
+    const previous = usageAttempts.current.get(packageName);
+    const generationFloor = previous?.generation ?? previous?.generationFloor ?? -1;
+    usageAttempts.current.set(packageName, { ...context, generationFloor, replacement: false });
+    setUsageByPackage(previous => {
+      const next = new Map(previous);
+      next.set(packageName, { phase: 'analyzing' });
+      return next;
+    });
+    vscode.postMessage({ type, package: packageName, ...context });
+  }, []);
   const dashboardSnapshotStatusRef = useRef<'empty' | 'ready' | 'stale' | 'partial-error' | null>(null);
   // The one shared removal-impact preview state. See removalImpactState.ts's
   // own doc for why the bulk Review step and the single-package "Analyze
@@ -1141,6 +1163,11 @@ export function App(): ReactElement {
           return;
         }
 
+        case 'remediation-unavailable': {
+          setRemediationByPackage(previous => remediationUnavailable(previous, incoming.analysisId, incoming.message));
+          return;
+        }
+
         case 'remediation-error': {
           if (incoming.error.code === 'OUTCOME_UNKNOWN') {
             setRemediationByPackage(previous => { const next = new Map(previous); next.delete(incoming.package); return next; });
@@ -1163,34 +1190,38 @@ export function App(): ReactElement {
           return;
         }
 
-        case 'usage-analyzing': {
-          setUsageByPackage((previous) => {
-            const next = new Map(previous);
-            next.set(incoming.package, { phase: 'analyzing' });
-            return next;
-          });
-          return;
-        }
-
-        case 'usage-result': {
-          setUsageByPackage((previous) => {
-            const next = new Map(previous);
-            next.set(incoming.package, {
-              phase: 'done',
-              usageId: incoming.analysis.usageId,
-              result: incoming.analysis.result,
-              cacheExpiresAt: incoming.analysis.cacheExpiresAt,
-              fromCache: incoming.analysis.fromCache,
-            });
-            return next;
-          });
-          return;
-        }
-
+        case 'usage-superseded':
+        case 'usage-analyzing':
+        case 'usage-result':
         case 'usage-error': {
+          const owner = usageAttempts.current.get(incoming.package);
+          if (owner === undefined || manageRowRef.current !== incoming.package ||
+            owner.projectId !== incoming.projectId || owner.sessionId !== incoming.sessionId ||
+            usageDialogSession.current !== incoming.sessionId || incoming.generation < owner.generationFloor) return;
+          if (incoming.status === 'usage-superseded') {
+            if (incoming.supersededAttemptId !== owner.attemptId ||
+              incoming.generation <= (owner.generation ?? owner.generationFloor)) return;
+            usageAttempts.current.set(incoming.package, {
+              projectId: incoming.projectId, sessionId: incoming.sessionId, attemptId: incoming.attemptId,
+              generation: incoming.generation, generationFloor: incoming.generation, replacement: true,
+            });
+          } else {
+            if (owner.attemptId !== incoming.attemptId ||
+              (owner.generation !== undefined && owner.generation !== incoming.generation)) return;
+            owner.generation = incoming.generation;
+          }
           setUsageByPackage((previous) => {
             const next = new Map(previous);
-            next.set(incoming.package, { phase: 'error', message: incoming.error.message });
+            if (incoming.status === 'usage-result') {
+              next.set(incoming.package, {
+                phase: 'done', usageId: incoming.analysis.usageId, result: incoming.analysis.result,
+                cacheExpiresAt: incoming.analysis.cacheExpiresAt, fromCache: incoming.analysis.fromCache,
+              });
+            } else if (incoming.status === 'usage-error') {
+              next.set(incoming.package, { phase: 'error', message: incoming.error.message });
+            } else {
+              next.set(incoming.package, { phase: 'analyzing' });
+            }
             return next;
           });
           return;
@@ -1375,6 +1406,8 @@ export function App(): ReactElement {
             const previousData = dashboardDataRef.current;
             const projectChanged = previousData !== null && smartCleanupProjectKey(previousData) !== smartCleanupProjectKey(incoming.data);
             if (projectChanged) {
+              usageAttempts.current.clear();
+              usageDialogSession.current = null;
               pendingStandaloneRemoval.current = null;
               setStandaloneRemoval(null);
               setRemediationByPackage(new Map());
@@ -1403,6 +1436,8 @@ export function App(): ReactElement {
               ) === null
             ) {
               setManageRemoval(null);
+              usageDialogSession.current = null;
+              usageAttempts.current.clear();
               manageRowRef.current = null;
               setManageRow(null);
               setManageTab('overview');
@@ -1519,8 +1554,11 @@ export function App(): ReactElement {
           // a scan just replaced, never carried forward as if they still
           // describe the current dependency set. `cleanupState` itself is left
           // alone: a running "Analyze cleanup" scan is independent host-side
-          // work this message doesn't affect.
-          if (pendingUpgradeResult === null) setUsageByPackage(new Map());
+          // work this message doesn't affect. Host-owned usage replacements
+          // also keep waiting across a same-project dependency reload.
+          if (pendingUpgradeResult === null) setUsageByPackage(previous => new Map(
+            [...previous].filter(([packageName, state]) => state.phase === 'analyzing' && usageAttempts.current.get(packageName)?.replacement === true)
+          ));
           setCleanupFindings([]);
           setCleanupError(null);
           cleanupShouldSelectFilter.current = false;
@@ -1959,11 +1997,7 @@ export function App(): ReactElement {
       const plan = remediationPlanFromState(state);
       if (plan === null) return previous;
       const next = new Map(previous);
-      if (state.phase === 'result' && state.result.outcome === 'unverified') {
-        next.set(packageName, { phase: 'applying', plan, progress: 'verifying-security', cancelRequested: false });
-      } else {
-        next.set(packageName, { phase: 'analyzing' });
-      }
+      next.set(packageName, { phase: 'analyzing', analysisId });
       return next;
     });
     vscode.postMessage({ type: 'retry-remediation', analysisId });
@@ -1978,13 +2012,15 @@ export function App(): ReactElement {
       setUpgradeEnrichment(null);
       pendingEnrichmentDashboardMessageRef.current = null;
     }
+    usageDialogSession.current = `${usageSessionPrefix.current}-${++usageSessionSequence.current}`;
+    usageAttempts.current.clear();
     manageRowRef.current = packageName;
     setManageRow(packageName);
     setManageTab('overview');
     if (manageRemovalRef.current?.phase !== 'running') setManageRemoval(null);
   }, [setManageRemoval]);
 
-  // Each Manage session retries unfinished usage. During that session only a
+  // Each Manage opening binds usage to its dialog session. During that session only a
   // missing entry retries (after a snapshot settles), never progress or errors.
   // Consume the opening flag before posting so rerenders cannot duplicate it.
   useEffect(() => {
@@ -2000,23 +2036,13 @@ export function App(): ReactElement {
     const opening = session.opening;
     session.opening = false;
     const usage = usageByPackage.get(manageRow);
-    if (usage?.phase === 'done' || (!opening && usage !== undefined)) return;
-    setUsageByPackage((previous) => {
-      const next = new Map(previous);
-      next.set(manageRow, { phase: 'analyzing' });
-      return next;
-    });
-    vscode.postMessage({ type: 'where-used', package: manageRow });
-  }, [manageRow, message?.status, usageByPackage]);
+    if (!opening && usage !== undefined) return;
+    postUsageRequest('where-used', manageRow);
+  }, [manageRow, message?.status, usageByPackage, postUsageRequest]);
 
   const requestReanalyzeUsage = useCallback((packageName: string) => {
-    setUsageByPackage((previous) => {
-      const next = new Map(previous);
-      next.set(packageName, { phase: 'analyzing' });
-      return next;
-    });
-    vscode.postMessage({ type: 'reanalyze-usage', package: packageName });
-  }, []);
+    postUsageRequest('reanalyze-usage', packageName);
+  }, [postUsageRequest]);
 
   const requestOpenUsageReference = useCallback((usageId: string, referenceIndex: number) => {
     vscode.postMessage({ type: 'open-usage-reference', usageId, referenceIndex });
@@ -2108,6 +2134,8 @@ export function App(): ReactElement {
     if (removalImpact.phase === 'analyzing') requestCancelRemovalImpact();
     if (upgradeOrigin === 'manage-dependency' && activeUpgrade !== null) requestCancelUpgrade();
     if (removeOrigin === 'manage-dependency' && activeRemove !== null) requestCancelRemove();
+    usageDialogSession.current = null;
+    usageAttempts.current.clear();
     manageRowRef.current = null;
     setManageRow(null);
     setManageRemoval(null);

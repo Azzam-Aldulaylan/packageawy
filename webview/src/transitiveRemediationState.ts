@@ -11,7 +11,7 @@ import type {
  * tab switch never reduces the review back to a status-only sentence.
  */
 export type TransitiveFixUiState =
-  | { phase: 'analyzing' }
+  | { phase: 'analyzing'; analysisId?: string }
   | { phase: 'not-needed'; message: string }
   | { phase: 'legacy-result'; status: RemediationOutcomeStatus }
   | { phase: 'plan'; plan: TransitiveRemediationPlanSummary; reviewed: boolean }
@@ -31,4 +31,19 @@ export function remediationPlanFromState(state: TransitiveFixUiState | undefined
     return state.plan;
   }
   return null;
+}
+
+/** Missing plans can only end the local operation that still owns their analysis ID. */
+export function remediationUnavailable(
+  previous: ReadonlyMap<string, TransitiveFixUiState>,
+  analysisId: string,
+  message: string
+): ReadonlyMap<string, TransitiveFixUiState> {
+  const entry = [...previous].find(([, state]) =>
+    (state.phase === 'analyzing' && state.analysisId === analysisId) ||
+    (state.phase === 'applying' && state.plan.analysisId === analysisId));
+  if (entry === undefined) return previous;
+  const next = new Map(previous);
+  next.set(entry[0], { phase: 'error', message });
+  return next;
 }

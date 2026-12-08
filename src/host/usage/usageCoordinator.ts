@@ -32,6 +32,7 @@
  */
 
 import * as path from 'node:path';
+import { randomUUID } from 'node:crypto';
 
 import { buildDependencyGraph } from '../../core/lockfile/build.js';
 import { parseManifest } from '../../core/manifest/parse.js';
@@ -54,7 +55,7 @@ import type { DashboardController, MessageSink } from '../dashboardController.js
 import { CancellationTokenSource } from '../platform/cancellation.js';
 import type { HostPlatform, ProgressReporter, WorkspaceFolder } from '../platform/hostPlatform.js';
 import type { DiscoveredProject } from '../projectResolution.js';
-import type { RemovalImpactAssessment } from '../webviewProtocol.js';
+import type { UsageCorrelation, UsageRequestContext, ProtocolError, RemovalImpactAssessment } from '../webviewProtocol.js';
 import { shouldRunBackgroundUsageRefresh } from './backgroundUsageRefreshGate.js';
 import type { ProjectUsageAnalysisMarker } from './backgroundUsageRefreshGate.js';
 import { analyzeDependencyUsage } from './usageAnalyzer.js';
@@ -121,7 +122,7 @@ function prettierMajorFor(root: string, source: DashboardController['upgradeSour
   }
 }
 
-export interface WhereUsedMessage {
+export interface WhereUsedMessage extends Partial<UsageRequestContext> {
   package: string;
 }
 
@@ -208,6 +209,12 @@ export class UsageAnalysisCoordinator {
   /** Retained after completion to retire older controller lookups; busy refusals never advance it. */
   private readonly lastAcceptedUsageRequests = new Map<string, number>();
   private usageRequestSequence = 0;
+  private readonly visibleUsageContexts = new Map<string, UsageCorrelation>();
+  private readonly replacements = new Map<string, UsageCorrelation>();
+  private readonly pendingSourceReloads = new Map<string, number>();
+  private sourceReloadSequence = 0;
+  private schedulingReplacements = false;
+  private replacementWakeRequested = false;
   /** Cleanup findings have no protocol reset, so retain their real analysis time for an expired empty supersession result. */
   private visibleCleanup: { projectId: string; analyzedAt?: string } | undefined;
   /** Correlation identity for the removal-impact result currently visible in the webview. */
@@ -255,7 +262,10 @@ export class UsageAnalysisCoordinator {
    * this project-only generation immediately makes cache entries and async
    * completions stale, while other projects remain isolated.
    */
-  invalidateProjectSource(projectId = this.options.getSelectedProject()?.id): number {
+  invalidateProjectSource(
+    projectId = this.options.getSelectedProject()?.id,
+    options: { replaceUsage?: boolean; waitForReload?: boolean } = {}
+  ): number {
     if (projectId === undefined) return 0;
     const generation = this.analysisState.invalidate(projectId);
     this.lastProjectAnalysis.delete(projectId);
@@ -264,7 +274,9 @@ export class UsageAnalysisCoordinator {
     if (request !== undefined && (request.snapshot?.projectId ?? this.options.getSelectedProject()?.id) === projectId) {
       request.superseded = true;
     }
-    this.supersedeVisibleAnalysis(projectId);
+    if (!options.replaceUsage) this.pendingSourceReloads.delete(projectId);
+    if (options.waitForReload) this.pendingSourceReloads.set(projectId, ++this.sourceReloadSequence);
+    this.supersedeVisibleAnalysis(projectId, options.replaceUsage === true);
     return generation;
   }
 
@@ -272,32 +284,44 @@ export class UsageAnalysisCoordinator {
    * Cache invalidation alone is insufficient when a source-only watcher event
    * does not replace the dashboard snapshot: already-rendered usage/removal
    * evidence would otherwise remain visible until the user requested it
-   * again. Reuse only existing protocol states, and revoke opaque reference
-   * authority before publishing the supersession messages.
+   * again. Revoke opaque reference authority before publishing the
+   * supersession messages and scheduling the replacement.
    */
-  private supersedeVisibleAnalysis(projectId: string): void {
+  private supersedeVisibleAnalysis(projectId: string, replaceUsage: boolean): void {
     const packages = [...this.visibleUsageProjects]
       .filter(([, visibleProjectId]) => visibleProjectId === projectId)
       .map(([packageName]) => packageName);
     const cleanupVisible = this.visibleCleanup?.projectId === projectId;
     const removalVisible = this.visibleRemovalImpact?.projectId === projectId;
-    if (
-      packages.length > 0 ||
-      cleanupVisible ||
-      removalVisible ||
-      this.options.getSelectedProject()?.id === projectId
-    ) this.referenceStore.clear();
+    if (this.options.getSelectedProject()?.id === projectId) this.referenceStore.clear();
     if (packages.length === 0 && !cleanupVisible && !removalVisible) return;
     for (const packageName of packages) {
-      this.visibleUsageProjects.delete(packageName);
-      this.options.sink.postMessage({
-        status: 'usage-error',
-        package: packageName,
-        error: {
-          code: 'STALE_SOURCE',
-          message: 'Project source or configuration changed. Re-analyze usage.',
-        },
-      });
+      const previous = this.visibleUsageContexts.get(packageName);
+      if (previous === undefined) continue;
+      // Retire the foreground publisher before announcing its replacement.
+      this.latestUsageRequests.delete(packageName);
+      if (replaceUsage && this.options.getSelectedProject()?.id === projectId) {
+        const context = {
+          ...previous,
+          generation: this.analysisState.generation(projectId),
+          attemptId: randomUUID(),
+        };
+        this.visibleUsageContexts.set(packageName, context);
+        this.replacements.set(packageName, context);
+        this.options.sink.postMessage({ status: 'usage-superseded', package: packageName,
+          supersededAttemptId: previous.attemptId, ...context });
+        if (this.backgroundStopped) this.finishReplacementError(packageName, context, {
+          code: 'USAGE_UNAVAILABLE', message: 'Usage recheck is unavailable. Analyze usage again.',
+        });
+      } else {
+        this.replacements.delete(packageName);
+        this.visibleUsageProjects.delete(packageName);
+        this.visibleUsageContexts.delete(packageName);
+        this.options.sink.postMessage({
+          status: 'usage-error', package: packageName, ...previous,
+          error: { code: 'STALE_SOURCE', message: 'Project source or configuration changed. Re-analyze usage.' },
+        });
+      }
     }
     if (cleanupVisible) {
       const analyzedAt = this.visibleCleanup?.analyzedAt ?? new Date().toISOString();
@@ -325,6 +349,136 @@ export class UsageAnalysisCoordinator {
           message: 'Project source or configuration changed. Re-analyze removal impact.',
         },
       });
+    }
+  }
+
+  /** A manifest watcher holds replacements until its accepted disk reload finishes. */
+  sourceReloadToken(projectId: string): number | undefined {
+    return this.pendingSourceReloads.get(projectId);
+  }
+
+  finishSourceReload(projectId: string, token: number | undefined, error?: ProtocolError): void {
+    if (token === undefined || this.pendingSourceReloads.get(projectId) !== token) return;
+    this.pendingSourceReloads.delete(projectId);
+    if (error !== undefined) {
+      for (const [packageName, context] of this.replacements) {
+        if (context.projectId === projectId) this.finishReplacementError(packageName, context, error);
+      }
+    }
+    this.triggerPendingBackgroundRefresh();
+  }
+
+  usageCorrelation(message: WhereUsedMessage): UsageCorrelation {
+    const visible = this.visibleUsageContexts.get(message.package);
+    if (visible !== undefined && visible.projectId === message.projectId &&
+      visible.sessionId === message.sessionId && visible.attemptId === message.attemptId) return visible;
+    const projectId = message.projectId ?? this.options.getSelectedProject()?.id ?? 'unavailable';
+    return {
+      projectId,
+      sessionId: message.sessionId ?? 'host',
+      attemptId: message.attemptId ?? randomUUID(),
+      generation: this.analysisState.generation(projectId),
+    };
+  }
+
+  private finishReplacementError(packageName: string, context: UsageCorrelation, error: ProtocolError): void {
+    if (this.replacements.get(packageName) !== context) return;
+    this.replacements.delete(packageName);
+    this.options.sink.postMessage({ status: 'usage-error', package: packageName, ...context, error });
+  }
+
+  /** One owner per package survives saves, controller reloads and foreground contention. */
+  async runPendingUsageReplacements(): Promise<void> {
+    if (this.disposed || this.options.isDisposed()) return;
+    if (this.schedulingReplacements) {
+      this.replacementWakeRequested = true;
+      return;
+    }
+    this.replacementWakeRequested = false;
+    this.schedulingReplacements = true;
+    try {
+      for (const [packageName, context] of this.replacements) {
+        if (this.backgroundStopped) {
+          this.finishReplacementError(packageName, context, {
+            code: 'USAGE_UNAVAILABLE', message: 'Usage recheck is unavailable. Analyze usage again.',
+          });
+          continue;
+        }
+        if (this.options.getSelectedProject()?.id !== context.projectId) {
+          this.finishReplacementError(packageName, context, {
+            code: 'STALE_SOURCE', message: 'The selected project changed. Analyze usage again.',
+          });
+          continue;
+        }
+        if (this.pendingSourceReloads.has(context.projectId) || this.cleanupHasPriority() ||
+          this.foregroundOperations.isClaimed() || this.isBusy() || (this.options.isUpgradeBusy?.() ?? false)) continue;
+        const current = (): boolean => this.replacements.get(packageName) === context &&
+          !this.disposed && !this.options.isDisposed() &&
+          this.options.getSelectedProject()?.id === context.projectId &&
+          this.analysisState.generation(context.projectId) === context.generation;
+        const performance = createPerformanceSession('Packageawy usage recheck', this.options.performanceEnabled?.() ?? false);
+        try {
+          const controller = await this.options.ensureController();
+          if (!current()) {
+            this.finishReplacementError(packageName, context, {
+              code: 'STALE_SOURCE', message: 'Project source or configuration changed. Analyze usage again.',
+            });
+            continue;
+          }
+          if (this.backgroundStopped) {
+            this.finishReplacementError(packageName, context, {
+              code: 'USAGE_UNAVAILABLE', message: 'Usage recheck is unavailable. Analyze usage again.',
+            });
+            continue;
+          }
+          if (this.pendingSourceReloads.has(context.projectId) || this.cleanupHasPriority() ||
+            this.foregroundOperations.isClaimed() || this.isBusy() || (this.options.isUpgradeBusy?.() ?? false)) continue;
+          const selected = this.options.getSelectedProject();
+          if (controller === undefined || selected === undefined || !controller.lastResultRows().some(row => row.name === packageName)) {
+            this.finishReplacementError(packageName, context, {
+              code: 'USAGE_UNAVAILABLE', message: 'This package is not available in the current scan. Refresh and try again.',
+            });
+            continue;
+          }
+          const identity = this.identityFor(controller, selected);
+          const source = controller.upgradeSource;
+          const scan = this.startScan({
+            projectId: selected.id, identity, selected, manifestText: source.manifestText,
+            prettierMajor: prettierMajorFor(controller.root, source), packageNames: [packageName],
+            backgroundOwner: true, performance,
+          });
+          const results = await scan.promise;
+          if (!current()) {
+            this.finishReplacementError(packageName, context, {
+              code: 'STALE_SOURCE', message: 'Project source or configuration changed. Analyze usage again.',
+            });
+            continue;
+          }
+          if (!usageSourceIdentitiesMatch(identity, this.identityFor(controller, selected))) {
+            this.finishReplacementError(packageName, context, {
+              code: 'STALE_SOURCE', message: 'Project dependency files changed. Analyze usage again.',
+            });
+            continue;
+          }
+          if (scan.cts.token.isCancellationRequested) throw new Error('Usage recheck stopped. Analyze usage again.');
+          const result = results.get(packageName);
+          if (result === undefined) throw new Error('Usage recheck did not return a result. Analyze usage again.');
+          const entry = this.analysisState.set(selected.id, packageName, identity, result);
+          const usageId = this.referenceStore.store(packageName, result, selected.folder);
+          this.replacements.delete(packageName);
+          this.options.sink.postMessage({
+            status: 'usage-result', package: packageName, ...context,
+            analysis: { usageId, result, cacheExpiresAt: new Date(entry.cachedAt + USAGE_CACHE_TTL_MS).toISOString(), fromCache: false },
+          });
+        } catch (cause) {
+          this.finishReplacementError(packageName, context, toProtocolError(cause));
+        } finally {
+          performance.finish();
+        }
+      }
+    } finally {
+      this.schedulingReplacements = false;
+      if (this.replacementWakeRequested) this.triggerPendingBackgroundRefresh();
     }
   }
 
@@ -357,6 +511,11 @@ export class UsageAnalysisCoordinator {
   stopBackground(): void {
     this.backgroundStopped = true;
     this.pendingBackgroundRequest = undefined;
+    for (const [packageName, context] of this.replacements) {
+      this.finishReplacementError(packageName, context, {
+        code: 'USAGE_UNAVAILABLE', message: 'Usage recheck is unavailable. Analyze usage again.',
+      });
+    }
   }
 
   dispose(): void {
@@ -368,6 +527,9 @@ export class UsageAnalysisCoordinator {
     this.foregroundOperations.cancelActive((consumer) => {
       if (shouldCancelUnderlyingUsageScan(consumer.ownsScan)) consumer.scan.cts.cancel();
     });
+    this.replacements.clear();
+    this.visibleUsageContexts.clear();
+    this.pendingSourceReloads.clear();
     this.latestUsageRequests.clear();
     this.lastAcceptedUsageRequests.clear();
     this.referenceStore.clear();
@@ -549,6 +711,7 @@ export class UsageAnalysisCoordinator {
 
   private releaseForegroundConsumer(consumer: ForegroundUsageConsumer): void {
     this.foregroundOperations.release(consumer);
+    this.triggerPendingBackgroundRefresh();
   }
 
   private cancelForegroundConsumer(consumer: ForegroundUsageConsumer): void {
@@ -568,10 +731,24 @@ export class UsageAnalysisCoordinator {
 
   /** On-demand, single-package usage scan, never runs a full cleanup pass just to answer one package. */
   async handleWhereUsed(message: WhereUsedMessage, bypassCache = false): Promise<void> {
+    const correlation = this.usageCorrelation(message);
+    const postUsage = (reply: { status: 'usage-analyzing'; package: string } |
+      { status: 'usage-result'; package: string; analysis: import('../webviewProtocol.js').UsageAnalysisResult } |
+      { status: 'usage-error'; package: string; error: ProtocolError }): void => {
+      this.options.sink.postMessage({ ...reply, ...correlation });
+    };
+    if (correlation.projectId !== this.options.getSelectedProject()?.id) {
+      postUsage({ status: 'usage-error', package: message.package,
+        error: { code: 'STALE_SOURCE', message: 'The selected project changed. Analyze usage again.' } });
+      return;
+    }
+    const lookupGeneration = correlation.generation;
     const request = ++this.usageRequestSequence;
     const ownsRequest = (): boolean => this.latestUsageRequests.get(message.package) === request;
     const canAcceptRequest = (): boolean => (this.lastAcceptedUsageRequests.get(message.package) ?? 0) <= request;
     const acceptRequest = (): void => {
+      this.replacements.delete(message.package);
+      this.visibleUsageContexts.set(message.package, correlation);
       this.lastAcceptedUsageRequests.set(message.package, request);
       this.latestUsageRequests.set(message.package, request);
     };
@@ -579,11 +756,17 @@ export class UsageAnalysisCoordinator {
       const controller = await this.options.ensureController();
       // A slower controller lookup must not publish over a newer accepted request.
       if (controller === undefined || this.disposed || this.options.isDisposed() || !canAcceptRequest()) return;
+      if (this.options.getSelectedProject()?.id !== correlation.projectId ||
+        this.analysisState.generation(correlation.projectId) !== lookupGeneration) {
+        postUsage({ status: 'usage-error', package: message.package,
+          error: { code: 'STALE_SOURCE', message: 'Project source or configuration changed. Re-analyze usage.' } });
+        return;
+      }
       const row = controller.lastResultRows().find((candidate) => candidate.name === message.package);
       if (row === undefined) {
         acceptRequest();
         this.visibleUsageProjects.delete(message.package);
-        this.options.sink.postMessage({
+        postUsage({
           status: 'usage-error',
           package: message.package,
           error: { code: 'UNKNOWN_PACKAGE', message: 'This package is not part of the current scan.' },
@@ -597,11 +780,16 @@ export class UsageAnalysisCoordinator {
       const sourceIsCurrent = (): boolean => this.options.getSelectedProject()?.id === selected.id &&
         this.isCurrent(selected.id, identity) &&
         usageSourceIdentitiesMatch(identity, this.identityFor(controller, selected));
+      let cacheValidationHadVisibility = false;
       const postError = (error: { code: string; message: string }, pendingCache = false): void => {
-        // Source invalidation already ends visible requests with STALE_SOURCE.
-        if (!(pendingCache ? canAcceptRequest() : ownsRequest()) || this.disposed || this.options.isDisposed() || this.visibleUsageProjects.get(message.package) !== selected.id) return;
-        this.visibleUsageProjects.delete(message.package);
-        this.options.sink.postMessage({ status: 'usage-error', package: message.package, error });
+        if (!(pendingCache ? canAcceptRequest() : ownsRequest()) || this.disposed || this.options.isDisposed()) return;
+        const ownsVisible = this.visibleUsageProjects.get(message.package) === selected.id &&
+          this.visibleUsageContexts.get(message.package) === correlation;
+        // A retired visible attempt was already settled by supersession. A
+        // validation that never owned visibility still needs its own reply.
+        if (!ownsVisible && (!pendingCache || cacheValidationHadVisibility)) return;
+        if (ownsVisible) this.visibleUsageProjects.delete(message.package);
+        postUsage({ status: 'usage-error', package: message.package, error });
       };
       const interruptedError = (): { code: string; message: string } => !sourceIsCurrent()
         ? { code: 'STALE_SOURCE', message: 'Project source or configuration changed. Re-analyze usage.' }
@@ -617,6 +805,8 @@ export class UsageAnalysisCoordinator {
         // until it can answer or start a scan. A failed proof followed by a busy
         // refusal must not steal an existing scan's publication rights.
         this.visibleUsageProjects.set(message.package, selected.id);
+        if (!this.latestUsageRequests.has(message.package)) this.visibleUsageContexts.set(message.package, correlation);
+        cacheValidationHadVisibility = this.visibleUsageContexts.get(message.package) === correlation;
         const current = (): boolean => canAcceptRequest() && !this.disposed && !this.options.isDisposed() && sourceIsCurrent();
         try {
           const valid = await revalidateOutsideConfigProofs(outsideConfigProofs([cached.result]), current);
@@ -646,7 +836,7 @@ export class UsageAnalysisCoordinator {
         acceptRequest();
         const usageId = this.referenceStore.store(message.package, cached.result, selected.folder);
         this.visibleUsageProjects.set(message.package, selected.id);
-        this.options.sink.postMessage({
+        postUsage({
           status: 'usage-result',
           package: message.package,
           analysis: {
@@ -661,7 +851,7 @@ export class UsageAnalysisCoordinator {
       }
 
       if (this.foregroundOperations.isClaimed()) {
-        this.options.sink.postMessage(foregroundUsageBusyMessage('usage', message.package));
+        postUsage(foregroundUsageBusyMessage('usage', message.package));
         performance.finish({ cached: false, joined: false });
         return;
       }
@@ -670,7 +860,7 @@ export class UsageAnalysisCoordinator {
       const joined = scan !== undefined;
       if (joined) performance.increment('usage joined scans');
       if (scan === undefined && this.isBusy()) {
-        this.options.sink.postMessage(foregroundUsageBusyMessage('usage', message.package));
+        postUsage(foregroundUsageBusyMessage('usage', message.package));
         performance.finish({ cached: false, joined: false });
         return;
       }
@@ -688,13 +878,13 @@ export class UsageAnalysisCoordinator {
       const consumer = this.createForegroundConsumer(scan, !joined);
       if (consumer === undefined) {
         if (!joined) scan.cts.cancel();
-        this.options.sink.postMessage(foregroundUsageBusyMessage('usage', message.package));
+        postUsage(foregroundUsageBusyMessage('usage', message.package));
         performance.finish({ cached: false, joined });
         return;
       }
       acceptRequest();
       this.visibleUsageProjects.set(message.package, selected.id);
-      this.options.sink.postMessage({ status: 'usage-analyzing', package: message.package });
+      postUsage({ status: 'usage-analyzing', package: message.package });
       try {
         const resultsByPackage = await scan.promise;
         if (!ownsRequest()) return;
@@ -713,7 +903,7 @@ export class UsageAnalysisCoordinator {
         const cachedEntry = this.analysisState.set(selected.id, message.package, identity, result);
         const usageId = this.referenceStore.store(message.package, result, selected.folder);
         this.visibleUsageProjects.set(message.package, selected.id);
-        this.options.sink.postMessage({
+        postUsage({
           status: 'usage-result',
           package: message.package,
           analysis: {
@@ -1045,8 +1235,9 @@ export class UsageAnalysisCoordinator {
    * pending slot).
    */
   async runPendingBackgroundRefresh(): Promise<void> {
+    if (this.replacements.size > 0) await this.runPendingUsageReplacements();
     if (this.schedulingBackgroundRefresh || this.backgroundStopped || this.disposed) return;
-    if (this.pendingBackgroundRequest === undefined) return;
+    if (this.pendingBackgroundRequest === undefined || this.replacements.size > 0) return;
     if (this.cleanupHasPriority() || this.isBusy() || (this.options.isUpgradeBusy?.() ?? false)) return;
 
     this.schedulingBackgroundRefresh = true;

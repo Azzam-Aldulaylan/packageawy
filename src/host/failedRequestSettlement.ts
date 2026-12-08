@@ -55,17 +55,22 @@ export function failedRequestSettlement(
     case 'analyze-remediation':
       return { status: 'remediation-error', package: message.package, error: failed };
     case 'confirm-remediation':
+      return changeTarget === undefined
+        ? { status: 'remediation-unavailable', analysisId: message.analysisId, message: changeFailed.message }
+        : { status: 'remediation-error', package: changeTarget, error: changeFailed };
     case 'retry-remediation':
       return changeTarget === undefined
-        ? undefined
-        : { status: 'remediation-error', package: changeTarget, error: changeFailed };
+        ? { status: 'remediation-unavailable', analysisId: message.analysisId, message: failed.message }
+        : { status: 'remediation-error', package: changeTarget, error: failed };
     case 'retry-upgrade-enrichment':
       return changeTarget === undefined
         ? undefined
         : { status: 'upgrade-enrichment-result', refreshId: message.refreshId, package: changeTarget, outcome: 'failed', error: failed };
     case 'where-used':
     case 'reanalyze-usage':
-      return { status: 'usage-error', package: message.package, error: failed };
+      return { status: 'usage-error', package: message.package, error: failed,
+        projectId: message.projectId ?? 'unavailable', sessionId: message.sessionId ?? 'host',
+        attemptId: message.attemptId ?? 'unavailable', generation: 0 };
     case 'analyze-cleanup':
       return { status: 'cleanup-error', ...(message.requestId === undefined ? {} : { requestId: message.requestId }), error: failed };
     case 'analyze-smart-cleanup-metadata':

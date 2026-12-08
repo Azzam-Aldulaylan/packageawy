@@ -747,6 +747,17 @@ export interface UndoBackupEntry { analysisId: string; label: string; operation?
 
 export type DependencyTaskState = 'running' | 'still-running' | 'idle';
 
+/** Usage replies belong to one project and one Manage dialog opening. */
+export interface UsageRequestContext {
+  projectId: string;
+  sessionId: string;
+  attemptId: string;
+}
+
+export interface UsageCorrelation extends UsageRequestContext {
+  generation: number;
+}
+
 export type HostToWebviewMessage =
   | { status: 'dependency-task'; state: DependencyTaskState }
   | { status: 'check-terminal'; commandId: string; available: boolean }
@@ -851,12 +862,15 @@ export type HostToWebviewMessage =
   | { status: 'remediation-apply-result'; package: string; analysisId: string; result: TransitiveRemediationApplyResult }
   /** `package` could not be analyzed: an ineligible/forged request, a stale project snapshot, or a resolver failure that still deserves a user-visible reason rather than silently falling back to "unknown". */
   | { status: 'remediation-error'; package: string; error: ProtocolError }
-  /** "Where is this used?" (or the per-package half of an "Analyze cleanup" run) has started for `package`. */
-  | { status: 'usage-analyzing'; package: string }
+  | { status: 'remediation-unavailable'; analysisId: string; message: string }
+  /** Source changes revoked this usage result. The host owns its replacement check. */
+  | ({ status: 'usage-superseded'; package: string; supersededAttemptId: string } & UsageCorrelation)
+  /** "Where is this used?" has started for `package`. */
+  | ({ status: 'usage-analyzing'; package: string } & UsageCorrelation)
   /** The host-owned usage-analysis result for `package`, ready to render as a reference list. */
-  | { status: 'usage-result'; package: string; analysis: UsageAnalysisResult }
+  | ({ status: 'usage-result'; package: string; analysis: UsageAnalysisResult } & UsageCorrelation)
   /** `package`'s usage analysis failed or was cancelled. */
-  | { status: 'usage-error'; package: string; error: ProtocolError }
+  | ({ status: 'usage-error'; package: string; error: ProtocolError } & UsageCorrelation)
   /** A full "Analyze cleanup" run (every direct dependency) is in progress: the only genuinely-observable progress signal this produces is files scanned so far. */
   | { status: 'cleanup-analyzing'; requestId?: string; scanned: number; total: number }
   /**
@@ -935,6 +949,8 @@ export const HOST_MESSAGE_STATUSES = {
   'usage-analyzing': true,
   'usage-result': true,
   'usage-error': true,
+  'usage-superseded': true,
+  'remediation-unavailable': true,
   'cleanup-analyzing': true,
   'removal-impact-analyzing': true,
   'removal-impact-result': true,
@@ -1041,10 +1057,10 @@ export type WebviewToHostMessage =
   | { type: 'cancel-remediation'; analysisId: string }
   | { type: 'retry-remediation'; analysisId: string }
   | { type: 'cancel-remediation-analysis' }
-  /** On-demand, single-package usage scan. See src/core/usage/ and src/host/usage/usageAnalyzer.ts. Only ever a package name. The host re-derives everything else (which project, which files) from its trusted state. */
-  | { type: 'where-used'; package: string }
+  /** On-demand, single-package usage scan. See src/core/usage/ and src/host/usage/usageAnalyzer.ts. The host checks the project against its selection and derives files from trusted state. */
+  | ({ type: 'where-used'; package: string } & Partial<UsageRequestContext>)
   /** Explicitly bypasses the session usage cache for one package. */
-  | { type: 'reanalyze-usage'; package: string }
+  | ({ type: 'reanalyze-usage'; package: string } & Partial<UsageRequestContext>)
   /** On-demand usage scan across every direct dependency at once. See usageCoordinator.ts's handleAnalyzeCleanup. Optional requestId correlates a Smart Cleanup review; dashboard/background analysis has no review ID. */
   | { type: 'analyze-cleanup'; requestId?: string }
   /** Lazy, exact-version deprecation metadata for the dedicated Smart Cleanup workspace. */
@@ -1332,8 +1348,13 @@ export function isWebviewToHostMessage(value: unknown): value is WebviewToHostMe
     return hasOnlyKeys(value, ['type', 'analysisId']) && isNonEmptyString(value['analysisId']);
   }
   if (type === 'cancel-remediation-analysis') return hasOnlyKeys(value, ['type']);
-  if (type === 'analyze-remediation' || type === 'where-used' || type === 'reanalyze-usage') {
+  if (type === 'analyze-remediation') {
     return hasOnlyKeys(value, ['type', 'package']) && isNonEmptyString(value['package']);
+  }
+  if (type === 'where-used' || type === 'reanalyze-usage') {
+    const context = ['projectId', 'sessionId', 'attemptId'];
+    return hasOnlyKeys(value, ['type', 'package', ...context]) && isNonEmptyString(value['package']) &&
+      (context.every(key => value[key] === undefined) || context.every(key => isNonEmptyString(value[key])));
   }
   if (type === 'analyze-cleanup') {
     return hasOnlyKeys(value, ['type', 'requestId']) &&
@@ -2647,20 +2668,28 @@ export function isHostToWebviewMessage(value: unknown): value is HostToWebviewMe
       isProtocolError(value['error'])
     );
   }
+  if (status === 'remediation-unavailable') {
+    return hasOnlyKeys(value, ['status', 'analysisId', 'message']) &&
+      isNonEmptyString(value['analysisId']) && isNonEmptyString(value['message']);
+  }
+  if (status === 'usage-superseded') {
+    return hasOnlyKeys(value, ['status', 'package', 'projectId', 'sessionId', 'attemptId', 'generation', 'supersededAttemptId']) &&
+      isNonEmptyString(value['package']) && isUsageCorrelation(value) && isNonEmptyString(value['supersededAttemptId']);
+  }
   if (status === 'usage-analyzing') {
-    return hasOnlyKeys(value, ['status', 'package']) && isNonEmptyString(value['package']);
+    return hasOnlyKeys(value, ['status', 'package', 'projectId', 'sessionId', 'attemptId', 'generation']) && isNonEmptyString(value['package']) && isUsageCorrelation(value);
   }
   if (status === 'usage-result') {
     return (
-      hasOnlyKeys(value, ['status', 'package', 'analysis']) &&
-      isNonEmptyString(value['package']) &&
+      hasOnlyKeys(value, ['status', 'package', 'analysis', 'projectId', 'sessionId', 'attemptId', 'generation']) &&
+      isNonEmptyString(value['package']) && isUsageCorrelation(value) &&
       isUsageAnalysisResult(value['analysis'])
     );
   }
   if (status === 'usage-error') {
     return (
-      hasOnlyKeys(value, ['status', 'package', 'error']) &&
-      isNonEmptyString(value['package']) &&
+      hasOnlyKeys(value, ['status', 'package', 'error', 'projectId', 'sessionId', 'attemptId', 'generation']) &&
+      isNonEmptyString(value['package']) && isUsageCorrelation(value) &&
       isProtocolError(value['error'])
     );
   }
@@ -2785,4 +2814,10 @@ function isRecoveryPresentation(value: unknown): value is RecoveryPresentation {
       isRecord(file) && hasOnlyKeys(file, ['id', 'path', 'existed', 'backup', 'current', 'backupPreview', 'currentPreview', 'progress']) && isRecoveryId(file['id']) &&
       isNonEmptyString(file['path']) && typeof file['existed'] === 'boolean' && (file['backup'] === 'absent' || isRecoveryHash(file['backup'])) &&
       (file['current'] === 'absent' || isRecoveryHash(file['current'])) && typeof file['backupPreview'] === 'string' && file['backupPreview'].length <= 5000 && typeof file['currentPreview'] === 'string' && file['currentPreview'].length <= 5000 && typeof file['progress'] === 'string');
+}
+
+function isUsageCorrelation(value: Record<string, unknown>): boolean {
+  return isNonEmptyString(value['projectId']) && isNonEmptyString(value['sessionId']) &&
+    isNonEmptyString(value['attemptId']) && Number.isSafeInteger(value['generation']) &&
+    (value['generation'] as number) >= 0;
 }
