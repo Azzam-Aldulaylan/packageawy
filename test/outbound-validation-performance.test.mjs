@@ -40,15 +40,23 @@ function pairedSnapshotTimings(measureBaseline, measureCurrent) {
 
 function assertOverhead(t, path, count, budget, timings) {
   const ci = Boolean(process.env.CI);
+  // Windows process CPU counters advance in ~15.6 ms ticks, larger than the
+  // small-fixture ceiling. Use paired wall medians there so a zero baseline
+  // CPU reading cannot turn a single timer tick into a false regression.
+  const useWallTime = process.platform === 'win32';
+  const metric = useWallTime ? 'wall' : 'CPU';
+  const addedMs = useWallTime ? timings.addedMs : timings.addedCpuMs;
+  const baselineMs = useWallTime ? timings.baseline.totalMs : timings.baseline.totalCpuMs;
   // Shared runners vary in speed and GC worker CPU. Allow at most one extra
-  // baseline's CPU (2x total), with a 2x local-budget floor for small fixtures.
-  // Local runs retain the existing 6/20 ms added-CPU ceilings; the 3/10 ms
-  // targets describe isolated added wall time, not GC-inclusive process CPU.
-  const cpuLimitMs = ci ? Math.max(budget * 2, timings.baseline.totalCpuMs) : budget * 2;
-  t.diagnostic(JSON.stringify({ path, advisoriesPerRow: count, ci, cpuLimitMs, ...timings }));
-  assert.ok(timings.addedCpuMs < cpuLimitMs,
-    `total added ${path} CPU time was ${timings.addedCpuMs.toFixed(2)} ms ` +
-    `(limit ${cpuLimitMs.toFixed(2)} ms; local wall target ${budget} ms; CI ${ci})`);
+  // baseline's time (2x total), with a 2x local-budget floor for small fixtures.
+  // macOS/Linux retain the existing strict local 6/20 ms added-CPU ceilings.
+  const limitMs = ci ? Math.max(budget * 2, baselineMs) : budget * 2;
+  const rule = `${useWallTime ? 'win32-paired-wall' : 'paired-cpu'}-${ci ? 'ci-baseline-ceiling' : 'local-fixed-ceiling'}`;
+  t.diagnostic(JSON.stringify({ path, advisoriesPerRow: count, platform: process.platform,
+    ci, rule, metric, limitMs, ...timings }));
+  assert.ok(addedMs < limitMs,
+    `total added ${path} ${metric} time was ${addedMs.toFixed(2)} ms ` +
+    `(limit ${limitMs.toFixed(2)} ms; local wall target ${budget} ms; CI ${ci}; rule ${rule})`);
 }
 
 for (const [count, budget] of [[10, 3], [50, 10]]) {

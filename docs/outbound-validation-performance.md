@@ -140,14 +140,21 @@ pipeline-only table and do not claim that unowned legacy input is prevalidated.
 The performance regression covers **both paths and both sizes**, including
 hydration/JSON parsing/cache-schema checks where applicable, construction,
 outbound validation and serialization. It asserts value equality and added
-whole-sample CPU against the equivalent pre-B3 path. Both paths use five paired
+whole-sample time against the equivalent pre-B3 path. Both paths use five paired
 baseline/current runs, alternating execution order. Each run retains 10 warmups
 and 31 measured samples; the assertion uses the median of the five paired
-added-CPU differences. Diagnostics retain stage timings and every pair. Local
-added-CPU ceilings remain 6 / 20 ms. When `process.env.CI` is set, the ceiling is
-the larger of 6 / 20 ms (twice each local budget) and the median baseline total
-CPU, allowing up to one additional baseline's CPU on slower shared runners.
-CPU excludes descheduled time; paired medians reduce GC and transient load noise.
+differences. On macOS/Linux (and other non-Windows platforms), the metric remains
+process CPU: local added-CPU ceilings are unchanged at 6 / 20 ms, and when
+`process.env.CI` is set, the ceiling is the larger of 6 / 20 ms (twice each local
+budget) and the median baseline total CPU. Windows (`process.platform ===
+'win32'`) instead asserts the paired added wall-time median, because its roughly
+15.6 ms process-CPU ticks can exceed the small-fixture limit even with a zero CPU
+baseline. Windows uses local added-wall ceilings of 6 / 20 ms; on CI, its ceiling
+is the larger of 6 / 20 ms and the median baseline total wall time. Both CI rules
+allow up to one additional baseline's time on slower shared runners. Diagnostics
+retain stage wall/CPU timings and every pair, and identify the platform, metric,
+applied rule and limit. CPU excludes descheduled time; paired medians reduce GC
+and transient load noise for both metrics.
 The isolated total wall differences above retain the 3 / 10 ms local targets;
 these differ from GC-inclusive process CPU.
 
