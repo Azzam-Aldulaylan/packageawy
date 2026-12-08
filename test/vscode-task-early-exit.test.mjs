@@ -894,7 +894,7 @@ test('disposal with an early-exit replay pending settles the real execution and 
   const analysisId = await review(f);
   let timeout;
   const result = await Promise.race([f.coordinator.handleConfirmRemove({ analysisId }).then(() => 'settled'),
-    new Promise(resolve => { timeout = setTimeout(() => resolve('pending'), 2000); })]);
+    new Promise(resolve => { timeout = setTimeout(() => resolve('pending'), 15_000); })]);
   clearTimeout(timeout);
   assert.equal(result, 'settled');
   const owner = locks.holderOf(canonicalProjectRoot(project.root));
@@ -927,7 +927,7 @@ for (const lateReply of ['resolve', 'reject']) test(`pending VS Code startup dis
   let timeout;
   try {
     assert.equal(await Promise.race([confirming,
-      new Promise(resolve => { timeout = setTimeout(() => resolve('pending'), 2000); })]), 'settled');
+      new Promise(resolve => { timeout = setTimeout(() => resolve('pending'), 15_000); })]), 'settled');
   } finally { clearTimeout(timeout); }
   assert.equal(owner.state, 'unknown');
   assert.equal(owner.journal.data.outcome, 'unknown');

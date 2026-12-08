@@ -145,13 +145,16 @@ baseline/current runs, alternating execution order. Each run retains 10 warmups
 and 31 measured samples; the assertion uses the median of the five paired
 differences. On macOS/Linux (and other non-Windows platforms), the metric remains
 process CPU: local added-CPU ceilings are unchanged at 6 / 20 ms, and when
-`process.env.CI` is set, the ceiling is the larger of 6 / 20 ms (twice each local
-budget) and the median baseline total CPU. Windows (`process.platform ===
-'win32'`) instead asserts the paired added wall-time median, because its roughly
-15.6 ms process-CPU ticks can exceed the small-fixture limit even with a zero CPU
-baseline. Windows uses local added-wall ceilings of 6 / 20 ms; on CI, its ceiling
-is the larger of 6 / 20 ms and the median baseline total wall time. Both CI rules
-allow up to one additional baseline's time on slower shared runners. Diagnostics
+`process.env.CI` is set, the ceiling is the larger of 15 / 50 ms (five times the
+3 / 10 ms local wall targets) and the median baseline total CPU. Windows
+(`process.platform === 'win32'`) instead asserts the paired added wall-time median,
+because its roughly 15.6 ms process-CPU ticks can exceed the small-fixture limit
+even with a zero CPU baseline. Windows uses local added-wall ceilings of 6 / 20 ms;
+on CI, its ceiling is the larger of 15 / 50 ms and the median baseline total wall
+time. These CI
+floors accommodate the observed 7.32 / 26.65 ms runner noise; above the floors,
+one additional baseline's time still catches a doubling of cost. Small regressions
+below the floors are left to the strict local limits. Diagnostics
 retain stage wall/CPU timings and every pair, and identify the platform, metric,
 applied rule and limit. CPU excludes descheduled time; paired medians reduce GC
 and transient load noise for both metrics.

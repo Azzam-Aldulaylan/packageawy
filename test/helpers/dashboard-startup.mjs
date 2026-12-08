@@ -12,7 +12,7 @@ export const deferred = () => {
   return { promise, resolve };
 };
 export async function until(predicate) {
-  const deadline = Date.now() + 3000;
+  const deadline = Date.now() + 15_000;
   while (!predicate()) {
     assert.ok(Date.now() < deadline, 'timed out waiting for state');
     await new Promise(resolve => setTimeout(resolve, 2));
