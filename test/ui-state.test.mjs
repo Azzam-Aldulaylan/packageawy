@@ -56,7 +56,7 @@ test('unknown host messages preserve the dashboard, show one banner and block ne
   assert.equal(view.find('Dashboard').props.data, before);
   assert.equal(view.elements().filter(e => e.props?.children?.includes?.(text)).length, 1);
   assert.equal(view.elements().find(e => e.props?.value && 'blocked' in e.props.value)?.props.value.blocked, true);
-  assert.deepEqual(JSON.parse(JSON.stringify(view.sent.slice(start))), [{ type: 'unhandled-host-message' }]);
+  assert.deepEqual(JSON.parse(JSON.stringify(view.sent.slice(start), (key, value) => key === 'request' ? undefined : value)), [{ type: 'unhandled-host-message' }]);
   const banner = view.find('StatusBanner');
   assert.equal(banner.props.action.label, 'Show Log'); banner.props.action.onClick();
   const reload = view.elements().find(e => e.type === 'button' && e.props.children === 'Reload');

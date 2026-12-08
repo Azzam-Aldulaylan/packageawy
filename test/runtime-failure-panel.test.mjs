@@ -11,7 +11,7 @@ import { test } from 'node:test';
 import { RUNTIME_ERROR_CODE, RUNTIME_ERROR_TEXT } from '../out/core/diagnostics.js';
 import { FileChangeCoordinator } from '../out/core/cache/fileChangeCoordinator.js';
 import { DashboardPanel } from '../out/host/dashboardPanel.js';
-import { CHANGE_STARTING_MESSAGE_TYPES, isHostToWebviewMessage } from '../out/host/webviewProtocol.js';
+import { CHANGE_STARTING_MESSAGE_TYPES, isHostToWebviewMessage, REQUEST_FAMILIES } from '../out/host/webviewProtocol.js';
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -61,7 +61,7 @@ function makePanel(platformOverrides = {}) {
     settingChanged: () => settingChanged?.(),
     close: () => disposeChannel?.(),
     receive: message => receive(message),
-    banners: () => posted.filter((message) => message.status === 'runtime-error'),
+    banners: () => posted.filter((message) => message.status === 'runtime-error').map(({ delivery, ...payload }) => payload),
   };
 }
 
@@ -172,7 +172,7 @@ test('every webview message type is classified as change-starting or read-only',
   // CHANGE_STARTING_MESSAGE_TYPES (webviewProtocol.ts) and are refused after
   // an internal error.
   const readOnly = new Set([
-    'inspect-recovery', 'start-recovery', 'apply-recovery', 'dismiss-recovery',
+    'query-operation-status', 'inspect-recovery', 'start-recovery', 'apply-recovery', 'dismiss-recovery',
     'ready', 'rendered', 'refresh', 'reveal-check-terminal', 'change-project', 'load-upgrade-targets', 'cancel-upgrade-targets', 'upgrade',
     'bulk-upgrade', 'bulk-remove', 'smart-cleanup-remove', 'open-advisory', 'cancel-upgrade', 'retry-upgrade-enrichment',
     'cancel-remove', 'configure-verification', 'configure-advisory-check', 'analyze-remediation', 'cancel-remediation',
@@ -180,9 +180,7 @@ test('every webview message type is classified as change-starting or read-only',
     'analyze-cleanup', 'analyze-smart-cleanup-metadata', 'cancel-smart-cleanup-metadata', 'analyze-removal-impact',
     'cancel-removal-impact', 'cancel-usage-analysis', 'open-usage-reference', 'show-log', 'unhandled-host-message',
   ]);
-  const source = readFileSync('src/host/webviewProtocol.ts', 'utf8');
-  const union = source.slice(source.indexOf('export type WebviewToHostMessage ='), source.indexOf('export const CHANGE_STARTING_MESSAGE_TYPES'));
-  const declared = new Set([...union.matchAll(/\btype: '([a-z-]+)'/g)].map((match) => match[1]));
+  const declared = new Set(Object.keys(REQUEST_FAMILIES));
   const changing = new Set(CHANGE_STARTING_MESSAGE_TYPES);
   assert.deepEqual([...changing].sort(), ['confirm-remediation', 'confirm-remove', 'confirm-upgrade', 'restore-smart-cleanup', 'use-smart-plan']);
   for (const type of declared) {
@@ -381,7 +379,7 @@ for (const escaped of [false, true]) test(`a change entry failure ${escaped ? 'o
   await handle.beginMutation(f.target);
   if (escaped) {
     fixture.panel.requestTarget = () => { throw new TypeError('dispatch bug'); };
-    fixture.receive({ type: 'confirm-remove', analysisId: 'review' });
+    fixture.receive({ type: 'confirm-remove', analysisId: 'review', request: { id: 'escaping-change', epoch: fixture.panel.requests.epoch } });
     for (let i = 0; i < 100 && !fixture.posted.some(message => message.error?.code === 'OUTCOME_UNKNOWN'); i++) {
       await new Promise(resolve => setTimeout(resolve, 5));
     }

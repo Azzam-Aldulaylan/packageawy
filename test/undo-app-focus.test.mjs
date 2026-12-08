@@ -7,7 +7,7 @@ import { build } from 'esbuild';
 import { JSDOM } from 'jsdom';
 import { createElement as h, act } from 'react';
 import { createRoot } from 'react-dom/client';
-import { isHostToWebviewMessage } from '../out/host/webviewProtocol.js';
+import { isHostToWebviewMessage, REQUEST_FAMILIES } from '../out/host/webviewProtocol.js';
 import { RUNTIME_ERROR_CODE, RUNTIME_ERROR_TEXT } from '../out/core/diagnostics.js';
 import { makeCoordinator, makeProject } from './helpers/removal-project.mjs';
 import { failedRequestSettlement } from '../out/host/failedRequestSettlement.js';
@@ -117,7 +117,8 @@ for (const operation of ['cleanup', 'removal', 'upgrade', 'remediation']) for (c
     const opener = dom.document.querySelector('.cleanup-undo button');
     assert.equal(opener.disabled, false);
     dom.click(opener);
-    assert.deepEqual(dom.sent.at(-1), { type: 'restore-smart-cleanup', analysisId: id });
+    assert.deepEqual(Object.fromEntries(Object.entries(dom.sent.at(-1)).filter(([key]) => key !== 'request')), { type: 'restore-smart-cleanup', analysisId: id });
+    assert.ok(dom.sent.at(-1).request.id);
     dom.event({ status: 'recovery', recovery: { undoReview: true, undoOperation: operation,
       state: 'undo-available', message: 'The change is done.', files: [], claim: null, canApply: false, canDismiss: false } });
     assert.equal(opener.isConnected, false, 'the dashboard and opener really unmounted');
@@ -138,7 +139,8 @@ for (const operation of ['cleanup', 'removal', 'upgrade', 'remediation']) for (c
       assert.equal(dom.document.activeElement, remounted);
       assert.equal(remounted.disabled, false);
       dom.click(remounted);
-      assert.deepEqual(dom.sent.at(-1), { type: 'restore-smart-cleanup', analysisId: id });
+      assert.deepEqual(Object.fromEntries(Object.entries(dom.sent.at(-1)).filter(([key]) => key !== 'request')), { type: 'restore-smart-cleanup', analysisId: id });
+      assert.ok(dom.sent.at(-1).request.id);
     }
     assert.notEqual(dom.document.activeElement, dom.document.body);
   });
@@ -357,3 +359,79 @@ for (const hostKind of ['vscode', 'jetbrains']) for (const operation of ['cleanu
     assert.deepEqual(f.commands, [], 'failed review requests never run a package manager');
   });
 }
+
+test('unavailable change review focuses its heading and Escape dismisses locally with status controls still available', t => {
+  const dom = mount(t);
+  dom.event({ ...snapshot, sessionEpoch: 'display-test-epoch' });
+  dom.event({ status: 'smart-cleanup-backups', entries: [{ analysisId: id, label: 'Project', operation: 'removal' }] });
+  dom.click(dom.document.querySelector('.cleanup-undo button'));
+  dom.event({ status: 'recovery', recovery: { undoReview: true, undoOperation: 'removal', state: 'undo-available',
+    message: 'The change is done.', files: [], claim: null, canApply: false, canDismiss: false } });
+  dom.click(dom.document.querySelector('.recovery__action input[type="checkbox"]'));
+  dom.click([...dom.document.querySelectorAll('button')].find(button => button.textContent === 'Review backup'));
+  const operation = dom.sent.at(-1);
+  assert.equal(operation.type, 'start-recovery');
+  const request = { ...operation.request, action: operation.type, family: 'recovery', projectId: 'project' };
+  dom.event({ status: 'display-unavailable', request, reason: 'The result could not be displayed.',
+    facts: { operationId: request.id, operationKind: 'change', outcome: 'settled', admission: 'allowed' },
+    delivery: { kind: 'reply', context: request } });
+  assert.equal(dom.document.activeElement.id, 'display-unavailable-heading');
+  const dialog = dom.document.querySelector('[role="dialog"]');
+  for (const text of ['Close review', 'Check status', 'Show log']) assert.ok([...dialog.querySelectorAll('button')].some(button => button.textContent === text));
+  const beforeClose = dom.sent.length;
+  act(() => dom.document.dispatchEvent(new dom.document.defaultView.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+  assert.equal(dom.document.querySelector('[role="dialog"]'), null);
+  assert.equal(dom.sent.length, beforeClose, 'Escape never sends a cancellation');
+  const check = [...dom.document.querySelectorAll('button')].find(button => button.textContent === 'Check status');
+  assert.ok(check); dom.click(check);
+  const query = dom.sent.at(-1);
+  assert.equal(query.type, 'query-operation-status'); assert.notEqual(query.request.id, operation.request.id);
+  dom.event({ status: 'operation-status', operationId: request.id, operationKind: 'change', outcome: 'settled', admission: 'allowed',
+    delivery: { kind: 'reply', context: { ...query.request, action: query.type, family: 'operation-status', projectId: 'project' } } });
+  assert.equal(dom.document.querySelector('.cleanup-undo button').disabled, false);
+});
+
+for (const status of ['display-unavailable', 'stale-session', 'request-rejected']) test(`matching discovery ${status} clears the actual RecoveryScreen busy state and preserves its facts and fence`, t => {
+  const dom = mount(t);
+  dom.event({ ...snapshot, sessionEpoch: 'discovery-epoch' });
+  const facts = { state: 'discovery-error', message: 'Existing discovery facts.', undoReview: true,
+    files: [{ id, path: 'package.json', existed: true, backup: 'b'.repeat(64), current: 'a'.repeat(64),
+      backupPreview: 'backup contents', currentPreview: 'current contents', progress: 'Not restored' }],
+    claim: null, canApply: false, canDismiss: false };
+  dom.event({ status: 'recovery', recovery: facts });
+  const retry = () => [...dom.document.querySelectorAll('button')].find(button => button.textContent === 'Retry discovery');
+  const close = () => [...dom.document.querySelectorAll('button')].find(button => button.textContent === 'Keep the backup for later');
+  const screen = () => dom.document.querySelector('.recovery');
+  const unavailable = request => {
+    const context = { ...request.request, action: request.type, family: REQUEST_FAMILIES[request.type], projectId: 'project' };
+    return { status, request: context, reason: 'Discovery display unavailable.',
+      facts: { operationId: request.request.id, operationKind: 'read-only', outcome: 'answered', admission: 'blocked' },
+      delivery: { kind: 'reply', context } };
+  };
+  dom.click(retry());
+  const first = dom.sent.findLast(message => message.type === 'inspect-recovery');
+  assert.equal(screen().getAttribute('aria-busy'), 'true');
+  assert.equal(retry().disabled, true);
+  assert.equal(close().disabled, true);
+  dom.event(unavailable({ ...first, request: { ...first.request, id: 'unrelated-discovery' } }));
+  assert.equal(screen().getAttribute('aria-busy'), 'true');
+  dom.event(unavailable(first));
+  assert.equal(screen().getAttribute('aria-busy'), 'false');
+  assert.equal(retry().disabled, false);
+  assert.equal(close().disabled, false);
+  assert.equal(dom.document.querySelector('[role="alert"]').textContent, 'Discovery display unavailable.');
+  assert.equal(dom.document.querySelector('.recovery [role="status"]').textContent, facts.message);
+  assert.match(screen().textContent, /backup contents/);
+  assert.match(screen().textContent, /current contents/);
+  assert.equal([...screen().querySelectorAll('button')].some(button => button.textContent === 'Apply file choices'), false);
+  dom.click(retry());
+  const second = dom.sent.findLast(message => message.type === 'inspect-recovery');
+  assert.notEqual(second.request.id, first.request.id);
+  dom.event(unavailable(first));
+  assert.equal(screen().getAttribute('aria-busy'), 'true', 'an earlier unavailable answer cannot end the new discovery wait');
+  dom.event(unavailable(second));
+  dom.click(close());
+  assert.equal(screen(), null);
+  assert.ok([...dom.document.querySelectorAll('button')].find(button => button.textContent === 'Retry discovery'), 'the existing recovery fence remains visible');
+  assert.equal(dom.sent.some(message => ['apply-recovery', 'dismiss-recovery', 'start-recovery'].includes(message.type)), false);
+});

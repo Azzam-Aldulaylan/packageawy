@@ -33,6 +33,8 @@
 
 import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { bindRequest, currentRequestContext, withoutRequest } from '../requestContext.js';
+import { dashboardProjectId } from '../projectIdentity.js';
 
 import { buildDependencyGraph } from '../../core/lockfile/build.js';
 import { parseManifest } from '../../core/manifest/parse.js';
@@ -155,6 +157,13 @@ export interface UsageCoordinatorOptions {
 
 export const USAGE_CACHE_TTL_MS = USAGE_ANALYSIS_REUSE_MS;
 
+interface UsagePublication {
+  /** Raw discovery identity for generations, reload holds and ownership. */
+  projectId: string | undefined;
+  /** Webview identity, echoed unchanged on every publication. */
+  correlation: UsageCorrelation;
+}
+
 interface ActiveUsageScan {
   projectId: string;
   identity: UsageSourceIdentity;
@@ -178,9 +187,12 @@ interface CleanupRequest {
   cancelled: boolean;
   superseded: boolean;
   promise: Promise<boolean>;
+  replies: Map<string, (message: CleanupTerminal) => void>;
   consumer?: ForegroundUsageConsumer;
   snapshot?: { projectId: string; identity: UsageSourceIdentity; packageNames: readonly string[]; isCurrent(): boolean };
 }
+
+type CleanupTerminal = Extract<import('../webviewProtocol.js').HostToWebviewMessage, { status: 'cleanup-result' | 'cleanup-error' }>;
 
 interface PendingBackgroundRequest {
   force: boolean;
@@ -209,8 +221,8 @@ export class UsageAnalysisCoordinator {
   /** Retained after completion to retire older controller lookups; busy refusals never advance it. */
   private readonly lastAcceptedUsageRequests = new Map<string, number>();
   private usageRequestSequence = 0;
-  private readonly visibleUsageContexts = new Map<string, UsageCorrelation>();
-  private readonly replacements = new Map<string, UsageCorrelation>();
+  private readonly visibleUsageContexts = new Map<string, UsagePublication>();
+  private readonly replacements = new Map<string, UsagePublication>();
   private readonly pendingSourceReloads = new Map<string, number>();
   private sourceReloadSequence = 0;
   private schedulingReplacements = false;
@@ -303,13 +315,14 @@ export class UsageAnalysisCoordinator {
       if (replaceUsage && this.options.getSelectedProject()?.id === projectId) {
         const context = {
           ...previous,
-          generation: this.analysisState.generation(projectId),
-          attemptId: randomUUID(),
+          correlation: { ...previous.correlation,
+            generation: this.analysisState.generation(projectId),
+            attemptId: randomUUID() },
         };
         this.visibleUsageContexts.set(packageName, context);
         this.replacements.set(packageName, context);
         this.options.sink.postMessage({ status: 'usage-superseded', package: packageName,
-          supersededAttemptId: previous.attemptId, ...context });
+          supersededAttemptId: previous.correlation.attemptId, ...context.correlation });
         if (this.backgroundStopped) this.finishReplacementError(packageName, context, {
           code: 'USAGE_UNAVAILABLE', message: 'Usage recheck is unavailable. Analyze usage again.',
         });
@@ -318,7 +331,7 @@ export class UsageAnalysisCoordinator {
         this.visibleUsageProjects.delete(packageName);
         this.visibleUsageContexts.delete(packageName);
         this.options.sink.postMessage({
-          status: 'usage-error', package: packageName, ...previous,
+          status: 'usage-error', package: packageName, ...previous.correlation,
           error: { code: 'STALE_SOURCE', message: 'Project source or configuration changed. Re-analyze usage.' },
         });
       }
@@ -369,22 +382,29 @@ export class UsageAnalysisCoordinator {
   }
 
   usageCorrelation(message: WhereUsedMessage): UsageCorrelation {
-    const visible = this.visibleUsageContexts.get(message.package);
-    if (visible !== undefined && visible.projectId === message.projectId &&
-      visible.sessionId === message.sessionId && visible.attemptId === message.attemptId) return visible;
-    const projectId = message.projectId ?? this.options.getSelectedProject()?.id ?? 'unavailable';
-    return {
-      projectId,
-      sessionId: message.sessionId ?? 'host',
-      attemptId: message.attemptId ?? randomUUID(),
-      generation: this.analysisState.generation(projectId),
-    };
+    return this.usagePublication(message).correlation;
   }
 
-  private finishReplacementError(packageName: string, context: UsageCorrelation, error: ProtocolError): void {
+  /** Resolve the wire identity once; all source tracking below uses the raw ID. */
+  private usagePublication(message: WhereUsedMessage): UsagePublication {
+    const visible = this.visibleUsageContexts.get(message.package);
+    if (visible !== undefined && visible.correlation.projectId === message.projectId &&
+      visible.correlation.sessionId === message.sessionId && visible.correlation.attemptId === message.attemptId) return visible;
+    const selected = this.options.getSelectedProject();
+    const wireId = selected === undefined ? 'unavailable' : dashboardProjectId(selected.id);
+    const projectId = message.projectId === undefined || message.projectId === wireId ? selected?.id : undefined;
+    return { projectId, correlation: {
+      projectId: message.projectId ?? wireId,
+      sessionId: message.sessionId ?? 'host',
+      attemptId: message.attemptId ?? randomUUID(),
+      generation: projectId === undefined ? 0 : this.analysisState.generation(projectId),
+    } };
+  }
+
+  private finishReplacementError(packageName: string, context: UsagePublication, error: ProtocolError): void {
     if (this.replacements.get(packageName) !== context) return;
     this.replacements.delete(packageName);
-    this.options.sink.postMessage({ status: 'usage-error', package: packageName, ...context, error });
+    this.options.sink.postMessage({ status: 'usage-error', package: packageName, ...context.correlation, error });
   }
 
   /** One owner per package survives saves, controller reloads and foreground contention. */
@@ -398,24 +418,25 @@ export class UsageAnalysisCoordinator {
     this.schedulingReplacements = true;
     try {
       for (const [packageName, context] of this.replacements) {
+        const projectId = context.projectId;
         if (this.backgroundStopped) {
           this.finishReplacementError(packageName, context, {
             code: 'USAGE_UNAVAILABLE', message: 'Usage recheck is unavailable. Analyze usage again.',
           });
           continue;
         }
-        if (this.options.getSelectedProject()?.id !== context.projectId) {
+        if (projectId === undefined || this.options.getSelectedProject()?.id !== projectId) {
           this.finishReplacementError(packageName, context, {
             code: 'STALE_SOURCE', message: 'The selected project changed. Analyze usage again.',
           });
           continue;
         }
-        if (this.pendingSourceReloads.has(context.projectId) || this.cleanupHasPriority() ||
+        if (this.pendingSourceReloads.has(projectId) || this.cleanupHasPriority() ||
           this.foregroundOperations.isClaimed() || this.isBusy() || (this.options.isUpgradeBusy?.() ?? false)) continue;
         const current = (): boolean => this.replacements.get(packageName) === context &&
           !this.disposed && !this.options.isDisposed() &&
-          this.options.getSelectedProject()?.id === context.projectId &&
-          this.analysisState.generation(context.projectId) === context.generation;
+          this.options.getSelectedProject()?.id === projectId &&
+          this.analysisState.generation(projectId) === context.correlation.generation;
         const performance = createPerformanceSession('Packageawy usage recheck', this.options.performanceEnabled?.() ?? false);
         try {
           const controller = await this.options.ensureController();
@@ -431,7 +452,7 @@ export class UsageAnalysisCoordinator {
             });
             continue;
           }
-          if (this.pendingSourceReloads.has(context.projectId) || this.cleanupHasPriority() ||
+          if (this.pendingSourceReloads.has(projectId) || this.cleanupHasPriority() ||
             this.foregroundOperations.isClaimed() || this.isBusy() || (this.options.isUpgradeBusy?.() ?? false)) continue;
           const selected = this.options.getSelectedProject();
           if (controller === undefined || selected === undefined || !controller.lastResultRows().some(row => row.name === packageName)) {
@@ -467,7 +488,7 @@ export class UsageAnalysisCoordinator {
           const usageId = this.referenceStore.store(packageName, result, selected.folder);
           this.replacements.delete(packageName);
           this.options.sink.postMessage({
-            status: 'usage-result', package: packageName, ...context,
+            status: 'usage-result', package: packageName, ...context.correlation,
             analysis: { usageId, result, cacheExpiresAt: new Date(entry.cachedAt + USAGE_CACHE_TTL_MS).toISOString(), fromCache: false },
           });
         } catch (cause) {
@@ -643,7 +664,7 @@ export class UsageAnalysisCoordinator {
   }): ActiveUsageScan {
     const cts = new CancellationTokenSource();
     const progressSubscribers = new Set<(scanned: number, total: number) => void>();
-    if (input.onProgress !== undefined) progressSubscribers.add(input.onProgress);
+    if (input.onProgress !== undefined) progressSubscribers.add(bindRequest(input.onProgress));
     const scan = {
       projectId: input.projectId,
       identity: input.identity,
@@ -731,13 +752,14 @@ export class UsageAnalysisCoordinator {
 
   /** On-demand, single-package usage scan, never runs a full cleanup pass just to answer one package. */
   async handleWhereUsed(message: WhereUsedMessage, bypassCache = false): Promise<void> {
-    const correlation = this.usageCorrelation(message);
+    const publication = this.usagePublication(message);
+    const { correlation, projectId } = publication;
     const postUsage = (reply: { status: 'usage-analyzing'; package: string } |
       { status: 'usage-result'; package: string; analysis: import('../webviewProtocol.js').UsageAnalysisResult } |
       { status: 'usage-error'; package: string; error: ProtocolError }): void => {
       this.options.sink.postMessage({ ...reply, ...correlation });
     };
-    if (correlation.projectId !== this.options.getSelectedProject()?.id) {
+    if (projectId === undefined || projectId !== this.options.getSelectedProject()?.id) {
       postUsage({ status: 'usage-error', package: message.package,
         error: { code: 'STALE_SOURCE', message: 'The selected project changed. Analyze usage again.' } });
       return;
@@ -748,7 +770,7 @@ export class UsageAnalysisCoordinator {
     const canAcceptRequest = (): boolean => (this.lastAcceptedUsageRequests.get(message.package) ?? 0) <= request;
     const acceptRequest = (): void => {
       this.replacements.delete(message.package);
-      this.visibleUsageContexts.set(message.package, correlation);
+      this.visibleUsageContexts.set(message.package, publication);
       this.lastAcceptedUsageRequests.set(message.package, request);
       this.latestUsageRequests.set(message.package, request);
     };
@@ -756,8 +778,8 @@ export class UsageAnalysisCoordinator {
       const controller = await this.options.ensureController();
       // A slower controller lookup must not publish over a newer accepted request.
       if (controller === undefined || this.disposed || this.options.isDisposed() || !canAcceptRequest()) return;
-      if (this.options.getSelectedProject()?.id !== correlation.projectId ||
-        this.analysisState.generation(correlation.projectId) !== lookupGeneration) {
+      if (this.options.getSelectedProject()?.id !== projectId ||
+        this.analysisState.generation(projectId) !== lookupGeneration) {
         postUsage({ status: 'usage-error', package: message.package,
           error: { code: 'STALE_SOURCE', message: 'Project source or configuration changed. Re-analyze usage.' } });
         return;
@@ -784,7 +806,7 @@ export class UsageAnalysisCoordinator {
       const postError = (error: { code: string; message: string }, pendingCache = false): void => {
         if (!(pendingCache ? canAcceptRequest() : ownsRequest()) || this.disposed || this.options.isDisposed()) return;
         const ownsVisible = this.visibleUsageProjects.get(message.package) === selected.id &&
-          this.visibleUsageContexts.get(message.package) === correlation;
+          this.visibleUsageContexts.get(message.package) === publication;
         // A retired visible attempt was already settled by supersession. A
         // validation that never owned visibility still needs its own reply.
         if (!ownsVisible && (!pendingCache || cacheValidationHadVisibility)) return;
@@ -805,8 +827,8 @@ export class UsageAnalysisCoordinator {
         // until it can answer or start a scan. A failed proof followed by a busy
         // refusal must not steal an existing scan's publication rights.
         this.visibleUsageProjects.set(message.package, selected.id);
-        if (!this.latestUsageRequests.has(message.package)) this.visibleUsageContexts.set(message.package, correlation);
-        cacheValidationHadVisibility = this.visibleUsageContexts.get(message.package) === correlation;
+        if (!this.latestUsageRequests.has(message.package)) this.visibleUsageContexts.set(message.package, publication);
+        cacheValidationHadVisibility = this.visibleUsageContexts.get(message.package) === publication;
         const current = (): boolean => canAcceptRequest() && !this.disposed && !this.options.isDisposed() && sourceIsCurrent();
         try {
           const valid = await revalidateOutsideConfigProofs(outsideConfigProofs([cached.result]), current);
@@ -944,14 +966,18 @@ export class UsageAnalysisCoordinator {
   handleAnalyzeCleanup(options: AnalyzeCleanupOptions & { pendingRequest: PendingBackgroundRequest }): Promise<boolean | PendingBackgroundRequest>;
   handleAnalyzeCleanup(options?: AnalyzeCleanupOptions): Promise<boolean>;
   handleAnalyzeCleanup(options: AnalyzeCleanupOptions = {}): Promise<boolean | PendingBackgroundRequest> {
-    if (options.background === true) return this.runCleanup(options);
+    if (options.background === true) return withoutRequest(() => this.runCleanup(options));
     const active = this.activeCleanupRequest;
     if (active !== undefined && !active.cancelled && !active.superseded) {
-      if (active.requestId === options.requestId && (active.snapshot?.isCurrent() ?? true)) return active.promise;
+      if (active.requestId === options.requestId && (active.snapshot?.isCurrent() ?? true)) {
+        this.subscribeCleanup(active);
+        return active.promise;
+      }
       active.superseded = true;
     }
 
-    const request: CleanupRequest = { requestId: options.requestId, cancelled: false, superseded: false, promise: Promise.resolve(false) };
+    const request: CleanupRequest = { requestId: options.requestId, cancelled: false, superseded: false, promise: Promise.resolve(false), replies: new Map() };
+    this.subscribeCleanup(request);
     this.activeCleanupRequest = request;
     request.promise = this.options.platform.withProgress(
       'Analyzing dependency usage',
@@ -975,6 +1001,16 @@ export class UsageAnalysisCoordinator {
     return this.activeCleanupRequest !== undefined && !this.activeCleanupRequest.cancelled && !this.activeCleanupRequest.superseded;
   }
 
+  private subscribeCleanup(request: CleanupRequest): void {
+    const id = currentRequestContext()?.id ?? 'legacy';
+    if (!request.replies.has(id)) request.replies.set(id, bindRequest(message => this.options.sink.postMessage(message)));
+  }
+
+  private publishCleanup(message: CleanupTerminal, request?: CleanupRequest): void {
+    if (request === undefined) this.options.sink.postMessage(message);
+    else for (const reply of request.replies.values()) reply(message);
+  }
+
   private cancelCleanupRequest(request: CleanupRequest, publishError = false): void {
     if (request.cancelled) return;
     request.cancelled = true;
@@ -983,11 +1019,11 @@ export class UsageAnalysisCoordinator {
       this.releaseForegroundConsumer(request.consumer);
     }
     if (publishError && this.activeCleanupRequest === request && !request.superseded && !this.disposed && !this.options.isDisposed()) {
-      this.options.sink.postMessage({
+      this.publishCleanup({
         status: 'cleanup-error',
         ...(request.requestId === undefined ? {} : { requestId: request.requestId }),
         error: { code: 'CANCELLED', message: 'Cleanup analysis was cancelled. Select Analyze again.' },
-      });
+      }, request);
     }
     this.triggerPendingBackgroundRefresh();
   }
@@ -1098,13 +1134,13 @@ export class UsageAnalysisCoordinator {
             }
           }
           let lastScanned = 0;
-          const onProgress = (scanned: number, total: number): void => {
+          const onProgress = bindRequest((scanned: number, total: number): void => {
             if (background || cancelled() || request?.superseded === true || !currentSnapshot?.()) return;
             const increment = total > 0 ? ((scanned - lastScanned) / total) * 100 : 0;
             lastScanned = scanned;
             progress?.report({ message: `${scanned} of ${total} files checked`, increment });
             this.options.sink.postMessage({ status: 'cleanup-analyzing', ...correlation, scanned, total });
-          };
+          });
           try {
             scan.progressSubscribers.add(onProgress);
             resultsByPackage = await scan.promise;
@@ -1126,9 +1162,8 @@ export class UsageAnalysisCoordinator {
         }
         if (cancelled()) return false;
         if (!currentSnapshot()) throw staleSource();
-        // Uncorrelated observers use the background publication. Reviews also
-        // receive a reply with their own ID after that publication succeeds.
-        if (joined && options.requestId === undefined) return true;
+        // Each foreground subscriber needs its own terminal reply after the
+        // background publication, even without a legacy review requestId.
 
         const findings: DependencyFinding[] = [];
         let analyzedAt = new Date().toISOString();
@@ -1168,7 +1203,7 @@ export class UsageAnalysisCoordinator {
             this.pendingBackgroundRequest = undefined;
           }
         }
-        this.options.sink.postMessage({ status: 'cleanup-result', ...correlation, findings, analyzedAt, cacheExpiresAt });
+        this.publishCleanup({ status: 'cleanup-result', ...correlation, findings, analyzedAt, cacheExpiresAt }, request);
         published = true;
         return true;
       }
@@ -1179,11 +1214,11 @@ export class UsageAnalysisCoordinator {
         foregroundWaiters: request !== undefined && !cancelled() ? 1 : 0,
       });
       if (failureAudience !== 'quiet' && !cancelled()) {
-        this.options.sink.postMessage({
+        this.publishCleanup({
           status: 'cleanup-error',
           ...correlation,
           error: toProtocolError(request?.superseded === true || currentSnapshot?.() === false ? staleSource() : cause),
-        });
+        }, request);
       }
       return false;
     } finally {
@@ -1465,7 +1500,7 @@ export class UsageAnalysisCoordinator {
           },
         });
         if (joined) {
-          joinedProgressSubscriber = (scanned, total) => {
+          joinedProgressSubscriber = bindRequest((scanned: number, total: number) => {
             if (consumer?.cancelled === true || operation.cancelled || this.activeRemovalImpactRequest !== operation) return;
             this.options.sink.postMessage({
               status: 'removal-impact-analyzing',
@@ -1474,7 +1509,7 @@ export class UsageAnalysisCoordinator {
               scanned,
               total,
             });
-          };
+          });
           scan.progressSubscribers.add(joinedProgressSubscriber);
         }
         consumer = this.createForegroundConsumer(scan, !joined);

@@ -16,7 +16,7 @@ function assertRendered(view, message) {
   assert.ok(dashboard, 'The bridge message must reach the App and render the dashboard');
   assert.equal(dashboard.props.data.generatedAt, message.data.generatedAt);
   view.paint();
-  assert.deepEqual(JSON.parse(JSON.stringify(view.sent.filter(m => m.type === 'rendered'))),
+  assert.deepEqual(JSON.parse(JSON.stringify(view.sent.filter(m => m.type === 'rendered'), (key, value) => key === 'request' ? undefined : value)),
     [{ type: 'rendered', generatedAt: message.data.generatedAt }]);
   assert.equal(view.sent.some(m => m.type === 'unhandled-host-message'), false);
 }

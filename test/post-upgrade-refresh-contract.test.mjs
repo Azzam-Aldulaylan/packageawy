@@ -31,7 +31,7 @@ test('Manage renders completion and section-level refreshing states without blan
 });
 
 test('post-mutation panel suppresses only the pre-read watcher burst and uses local-mutation enrichment', () => {
-  const fastRead = panel.slice(panel.indexOf('private async readAndApplyMutationLocalState'), panel.indexOf('private refreshMutationEnrichmentInBackground'));
+  const fastRead = panel.slice(panel.indexOf('private async readAndApplyMutationLocalState'), panel.indexOf('private async refreshMutationEnrichmentInBackground'));
   assert.ok(fastRead.indexOf('discardPending()') < fastRead.indexOf('loadProjectMeasured('));
   assert.equal((fastRead.match(/discardPending\(\)/g) ?? []).length, 1);
   assert.match(panel, /flushDeferredChanges: async \(\) => \{\s*await this\.fileChangeCoordinator\.flushAll\(\);/);

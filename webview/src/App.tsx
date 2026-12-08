@@ -1,5 +1,5 @@
 import { ChangeResultContext } from './components/ChangeResult.js';
-import { ChangeResultModal, RemovalChangeResultModal } from './components/ChangeResultModal.js';
+import { ChangeResultModal, RemovalChangeResultModal, DisplayUnavailableReview } from './components/ChangeResultModal.js';
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import type { ReactElement } from 'react';
 import { createSnapshotRenderTracker } from './snapshotRender.js';
@@ -115,7 +115,10 @@ import {
   smartCleanupReducer,
 } from './smartCleanupState.js';
 import type { SmartCleanupResult } from './smartCleanupState.js';
-import { vscode } from './vscodeApi.js';
+import { vscode, requestIdentity } from './vscodeApi.js';
+import { unavailableChange, applyStatusAnswer, type ChangeDisplayState } from './changeDisplayState.js';
+import { isOperationRequest } from '../../src/host/webviewProtocol.js';
+import { failedRequestSettlement } from '../../src/host/failedRequestSettlement.js';
 
 function formatTime(iso: string): string {
   const parsed = new Date(iso);
@@ -173,6 +176,10 @@ interface UpgradeErrorState {
 export function App(): ReactElement {
   const [message, setMessage] = useState<HostToWebviewMessage | undefined>(undefined);
   const [recovery, setRecovery] = useState<RecoveryPresentation | null>(null);
+  const recoveryDiscoveryRequest = useRef<string | null>(null);
+  const [recoveryDiscoveryUnavailable, setRecoveryDiscoveryUnavailable] = useState<{ id: string; message: string } | null>(null);
+  const recoveryVersionRef = useRef(0);
+  const unavailableRecoveryVersionRef = useRef(0);
   const [recoveryEntries, setRecoveryEntries] = useState<Array<{ id: string; label: string }>>([]);
   const [cleanupBackups, setCleanupBackups] = useState<UndoBackupEntry[]>([]);
   const [recoveryOpen, setRecoveryOpen] = useState(false);
@@ -205,7 +212,39 @@ export function App(): ReactElement {
   const [dependencyTask, setDependencyTask] = useState<DependencyTaskState>('idle');
   const [protocolMismatch, setProtocolMismatch] = useState(false);
   const protocolMismatchRef = useRef(false);
-  const recoveryBlocked = dependencyChangesBlocked(recovery) || protocolMismatch;
+  const [displayIssue, setDisplayIssueState] = useState<ChangeDisplayState | null>(null);
+  const displayIssueRef = useRef<ChangeDisplayState | null>(null);
+  const setDisplayIssue = useCallback((state: ChangeDisplayState | null) => {
+    displayIssueRef.current = state;
+    setDisplayIssueState(state);
+  }, []);
+  const closeUnavailableReview = useCallback(() => {
+    const current = displayIssueRef.current;
+    if (current === null) return;
+    requestIdentity.dismiss(current.request.id);
+    setDisplayIssue(current.blocked ? { ...current, open: false } : null);
+  }, [setDisplayIssue]);
+  const checkUnavailableStatus = useCallback(() => {
+    const current = displayIssueRef.current;
+    if (current === null || current.query.phase === 'checking') return;
+    const request = requestIdentity.next();
+    setDisplayIssue({ ...current, query: { phase: 'checking', id: request.id } });
+    vscode.postMessage({ type: 'query-operation-status', operationId: current.request.id, operationKind: 'change', request });
+  }, [setDisplayIssue]);
+  const statusQueryId = displayIssue?.query.phase === 'checking' ? displayIssue.query.id : undefined;
+  useEffect(() => {
+    if (statusQueryId === undefined) return;
+    const timer = setTimeout(() => {
+      const current = displayIssueRef.current;
+      if (current?.query.phase === 'checking' && current.query.id === statusQueryId) {
+        requestIdentity.dismiss(statusQueryId);
+        setDisplayIssue({ ...current, query: { phase: 'unavailable' } });
+      }
+    }, 15_000);
+    return () => clearTimeout(timer);
+  }, [statusQueryId, setDisplayIssue]);
+  const displayBlocked = displayIssue?.blocked === true;
+  const recoveryBlocked = dependencyChangesBlocked(recovery) || protocolMismatch || displayBlocked;
   // Per-analysis choices among host-suggested verification scripts. Keyed by
   // host-issued analysis id, so a new review always starts unchecked.
   const [verificationOptIns, setVerificationOptIns] = useState<ReadonlyMap<string, VerificationOptInSelection>>(
@@ -327,6 +366,12 @@ export function App(): ReactElement {
   const [removeOrigin, setRemoveOrigin] = useState<'dashboard' | 'manage-dependency' | 'smart-cleanup' | null>(null);
   const removeOriginRef = useRef<'dashboard' | 'manage-dependency' | 'smart-cleanup' | null>(null);
   const activeRemoveRef = useRef<string | null>(null);
+  const activeRemovalRequestRef = useRef<string | null>(null);
+  const setRemovalRequest = useCallback((id: string | null) => {
+    const previous = activeRemovalRequestRef.current;
+    if (previous !== null && previous !== id) requestIdentity.dismiss(previous);
+    activeRemovalRequestRef.current = id;
+  }, []);
   useEffect(() => {
     activeRemoveRef.current = activeRemove;
   }, [activeRemove]);
@@ -531,12 +576,96 @@ export function App(): ReactElement {
       const incoming = readHostMessage(event);
       if (incoming === null) return;
       if (incoming === 'unhandled') { reportUnhandled(); return; }
+      if (!requestIdentity.receive(incoming)) return;
       // Project recovery applies even when the request's dialog was dismissed or replaced.
       if (isUnknownChangeMessage(incoming)) {
+        recoveryVersionRef.current++;
         setDependencyTask('idle');
         setRecovery({ state: 'blocked', message: RECOVERY_MESSAGES.blocked, files: [], claim: null, canApply: false, canDismiss: false });
       }
       switch (incoming.status) {
+        case 'operation-status': {
+          if (incoming.delivery?.kind !== 'reply') return;
+          const current = displayIssueRef.current;
+          const next = applyStatusAnswer(current, incoming.delivery.context.id, incoming);
+          if (next !== current) {
+            requestIdentity.dismiss(incoming.delivery.context.id);
+            if (next?.blocked === false && recoveryVersionRef.current === unavailableRecoveryVersionRef.current) {
+              setRecovery(null);
+            }
+          }
+          setDisplayIssue(next);
+          return;
+        }
+        case 'display-unavailable':
+        case 'stale-session':
+        case 'request-rejected': {
+          const sent = requestIdentity.lookup(incoming.request.id);
+          if (sent === undefined || sent.dismissed) return;
+          requestIdentity.dismiss(incoming.request.id);
+          if (sent.message.type === 'query-operation-status') {
+            const current = displayIssueRef.current;
+            if (current?.query.phase === 'checking' && current.query.id === incoming.request.id) {
+              setDisplayIssue({ ...current, query: { phase: 'unavailable' } });
+            }
+            return;
+          }
+          if (!isOperationRequest(sent.message)) {
+            if (sent.message.type === 'bulk-remove' || sent.message.type === 'smart-cleanup-remove') {
+              if (activeRemovalRequestRef.current !== incoming.request.id) return;
+              activeRemovalRequestRef.current = null;
+            }
+            // Reuse each read-only screen's existing terminal error transition.
+            const target = sent.message.type === 'retry-upgrade-enrichment' && upgradeEnrichmentRef.current?.refreshId === sent.message.refreshId
+              ? upgradeEnrichmentRef.current.package : undefined;
+            const answer = failedRequestSettlement(sent.message, target, { code: 'DISPLAY_UNAVAILABLE', message: incoming.reason });
+            if (answer?.status === 'usage-error') {
+              const owner = usageAttempts.current.get(answer.package);
+              // B1 may have replaced this request with a newer host-owned attempt.
+              if (owner?.attemptId !== answer.attemptId) return;
+              onMessage({ data: { ...answer, generation: owner.generation ?? Math.max(0, owner.generationFloor) } } as MessageEvent);
+            } else if (answer !== undefined) onMessage({ data: answer } as MessageEvent);
+            else if (sent.message.type === 'ready' || sent.message.type === 'refresh' || sent.message.type === 'change-project') {
+              setRefreshStopped(true);
+              if (dashboardDataRef.current === null) setMessage({ status: 'fatal-error', error: { code: 'DISPLAY_UNAVAILABLE', message: incoming.reason } });
+            } else if (sent.message.type === 'inspect-recovery') {
+              if (recoveryDiscoveryRequest.current === incoming.request.id) {
+                recoveryDiscoveryRequest.current = null;
+                setRecoveryDiscoveryUnavailable({ id: incoming.request.id, message: incoming.reason });
+              }
+              openingUndoRef.current = null;
+              setOpeningUndo(null);
+              setUndoError({ id: sent.message.id ?? 'recovery', message: incoming.reason });
+            }
+            return;
+          }
+          unavailableRecoveryVersionRef.current = recoveryVersionRef.current;
+          setDisplayIssue(unavailableChange(incoming.request, incoming.reason, incoming.facts));
+          // Leave host ownership alone. These are local presentation resets.
+          setConfirmBusy(false);
+          setRemoveBusy(false);
+          setAnalysis(null);
+          setRemoveAnalysis(null);
+          setActiveUpgrade(null);
+          activeUpgradeRef.current = null;
+          setActiveRemove(null);
+          activeRemoveRef.current = null;
+          setManageRow(null);
+          manageRowRef.current = null;
+          setManageRemoval(null);
+          setSmartCleanupOpen(false);
+          dispatchSmartCleanup({ type: 'reset' });
+          smartCleanupExecutionRef.current = null;
+          pendingStandaloneRemoval.current = null;
+          removeOriginRef.current = null;
+          setRemoveOrigin(null);
+          setUpgradeOrigin(null);
+          setRecoveryOpen(false);
+          openingUndoRef.current = null;
+          setOpeningUndo(null);
+          setRemediationByPackage(previous => new Map([...previous].filter(([, state]) => state.phase !== 'applying')));
+          return;
+        }
         case 'dependency-task': { setDependencyTask(incoming.state); return; }
         case 'recovery-entries': { setRecoveryEntries(incoming.entries); return; }
         case 'smart-cleanup-backups': { setCleanupBackups(incoming.entries); return; }
@@ -565,6 +694,9 @@ export function App(): ReactElement {
           return;
         }
         case 'recovery': {
+          recoveryDiscoveryRequest.current = null;
+          setRecoveryDiscoveryUnavailable(null);
+          recoveryVersionRef.current++;
           if (incoming.recovery.undoReview === true) {
             openingUndoRef.current = null;
             setOpeningUndo(null);
@@ -1808,6 +1940,8 @@ export function App(): ReactElement {
     ) => {
       const first = packageNames[0];
       if (first === undefined) return;
+      const request = requestIdentity.next();
+      setRemovalRequest(request.id);
       activeRemoveRef.current = first;
       setActiveRemove(first);
       setActiveRemoveChanges(packageNames);
@@ -1818,9 +1952,9 @@ export function App(): ReactElement {
       setRemoveOrigin(origin);
       removeOriginRef.current = origin;
       setStandaloneRemoval(null);
-      vscode.postMessage({ type: 'bulk-remove', changes: packageNames.map((name) => ({ package: name })) });
+      vscode.postMessage({ type: 'bulk-remove', changes: packageNames.map((name) => ({ package: name })), request });
     },
-    []
+    [setRemovalRequest]
   );
 
   const requestConfirmRemove = useCallback(() => {
@@ -1853,6 +1987,7 @@ export function App(): ReactElement {
   // place that also releases `manageRow`, for the X/Escape/Close "close the
   // entire workspace" path.
   const requestCancelRemove = useCallback(() => {
+    setRemovalRequest(null);
     vscode.postMessage({ type: 'cancel-remove', analysisId: removeAnalysis?.analysisId ?? null });
     setPendingManageRemoval(null);
     setActiveRemove(null);
@@ -1862,7 +1997,7 @@ export function App(): ReactElement {
     setRemoveAnalysis(null);
     setRemoveBusy(false);
     setRemoveOrigin(null);
-  }, [removeAnalysis]);
+  }, [removeAnalysis, setRemovalRequest]);
 
   // Completed read-only reviews can coexist in the Manage workspace. The
   // host releases their analysis reservation after each result and reacquires
@@ -2321,6 +2456,7 @@ export function App(): ReactElement {
     }
     const execution = smartCleanupExecutionRef.current;
     if (smartCleanupState.phase === 'confirming' && execution !== null) {
+      setRemovalRequest(null);
       vscode.postMessage({ type: 'cancel-remove', analysisId: execution.analysisId, requestId: execution.requestId });
       smartCleanupExecutionRef.current = null;
       activeRemoveRef.current = null;
@@ -2334,7 +2470,7 @@ export function App(): ReactElement {
     }
     activeSmartCleanupRequestIdRef.current = null;
     setSmartCleanupOpen(false);
-  }, [requestCancelRemovalImpact, smartCleanupState.phase]);
+  }, [requestCancelRemovalImpact, setRemovalRequest, smartCleanupState.phase]);
 
   const openDependencyReviewFromSmartCleanup = useCallback((packageName: string, tab: ManageTabId) => {
     const currentData = dashboardDataRef.current;
@@ -2500,13 +2636,16 @@ export function App(): ReactElement {
     setRemoveAnalysis(null);
     setRemoveBusy(true);
     setRemoveOrigin('smart-cleanup');
+    const request = requestIdentity.next();
+    setRemovalRequest(request.id);
     vscode.postMessage({
       type: 'smart-cleanup-remove',
+      request,
       requestId: smartCleanupState.requestId,
       packages,
       removalRequestId,
     });
-  }, [data, removalImpact, smartCleanupState]);
+  }, [data, removalImpact, setRemovalRequest, smartCleanupState]);
 
   const confirmSmartCleanup = useCallback((analysisId: string) => {
     const snapshot = smartCleanupExecutionRef.current;
@@ -2533,6 +2672,7 @@ export function App(): ReactElement {
   }, []);
 
   const keepDependencyFromSmartCleanupConfirmation = useCallback((actionId: string) => {
+    setRemovalRequest(null);
     const snapshot = smartCleanupExecutionRef.current;
     if (snapshot !== null) {
       vscode.postMessage({ type: 'cancel-remove', analysisId: snapshot.analysisId, requestId: snapshot.requestId });
@@ -2548,9 +2688,10 @@ export function App(): ReactElement {
     setRemoveError(null);
     setRemoveOrigin(null);
     dispatchSmartCleanup({ type: 'keep-dependency', actionId });
-  }, []);
+  }, [setRemovalRequest]);
 
   const backFromSmartCleanupConfirmation = useCallback(() => {
+    setRemovalRequest(null);
     const snapshot = smartCleanupExecutionRef.current;
     if (snapshot !== null) {
       vscode.postMessage({ type: 'cancel-remove', analysisId: snapshot.analysisId, requestId: snapshot.requestId });
@@ -2564,7 +2705,7 @@ export function App(): ReactElement {
     setRemoveBusy(false);
     setRemoveOrigin(null);
     dispatchSmartCleanup({ type: 'back-to-review' });
-  }, []);
+  }, [setRemovalRequest]);
   // Disabled while an upgrade or removal is active: a manual refresh or
   // project switch mid-operation would race the scan (and, for a project
   // switch, a controller replacement) against a package.json/lockfile the
@@ -2593,17 +2734,25 @@ export function App(): ReactElement {
     </StatusBanner>
   ) : null;
 
+  const unavailableReview = displayIssue === null ? null : <DisplayUnavailableReview state={displayIssue} close={closeUnavailableReview} check={checkUnavailableStatus} showLog={requestShowLog} />;
+
   if (recoveryVisible) {
-    return <>{protocolBanner}<RecoveryScreen recovery={recovery} changesBlocked={protocolMismatch} send={message => vscode.postMessage(message)} close={() => setRecoveryOpen(false)} /></>;
+    return <>{protocolBanner}{unavailableReview}<RecoveryScreen recovery={recovery} discoveryUnavailable={recoveryDiscoveryUnavailable} changesBlocked={protocolMismatch || displayBlocked} send={message => {
+      const request = requestIdentity.next();
+      recoveryDiscoveryRequest.current = message.type === 'inspect-recovery' ? request.id : null;
+      setRecoveryDiscoveryUnavailable(null);
+      vscode.postMessage({ ...message, request });
+    }} close={() => setRecoveryOpen(false)} /></>;
   }
 
   return (
-    <DependencyChangeContext.Provider value={{ task: dependencyTask, blocked: recoveryBlocked, protocolMismatch, message: recovery?.message ?? RECOVERY_MESSAGES.blocked, retryDiscovery: recovery?.state === 'discovery-error', openRecovery: () => { if (recovery?.state !== 'discovery-error') setRecoveryOpen(true); vscode.postMessage({ type: 'inspect-recovery' }); } }}>
+    <DependencyChangeContext.Provider value={{ task: dependencyTask, blocked: recoveryBlocked, protocolMismatch, displayUnavailable: displayBlocked, message: recovery?.message ?? RECOVERY_MESSAGES.blocked, retryDiscovery: recovery?.state === 'discovery-error', openRecovery: () => { if (recovery?.state !== 'discovery-error') setRecoveryOpen(true); vscode.postMessage({ type: 'inspect-recovery' }); } }}>
     <ChangeResultContext.Provider value={{ analyze: refresh, analyzeDisabled: actionsDisabled, reveal: commandId => vscode.postMessage({ type: 'reveal-check-terminal', commandId }), terminals: checkTerminals }}>
     <UndoBackupContext.Provider value={{ entries: cleanupBackups, disabled: actionsDisabled, openingId: openingUndo, error: undoError, review: restoreSmartCleanup }}>
     <UpdateAdvisoryContext.Provider value={data?.availability.advisories === 'off' ? [] : data?.updateAdvisories ?? []}>
     <VerificationOptInContext.Provider value={verificationOptInStore}>
     <main className="dashboard">
+      {unavailableReview}
       <header className="dashboard__header">
         <div className="dashboard__identity">
           <span className="dashboard__mark" aria-hidden="true"><IconBrand /></span>

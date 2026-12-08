@@ -1,3 +1,4 @@
+import { currentOperation, settleOperation } from '../requestContext.js';
 import { RestoreFileError } from '../upgradeTransaction.js';
 import path from 'node:path';
 import { hash } from './model.js';
@@ -21,6 +22,9 @@ export class RecoveryCoordinator {
   private undo: { target: RecoveryTarget; transactionId: string; operation: Operation } | undefined;
   private entriesShown = false;
   private discoveryFailed = false;
+  private admissionState = 'none';
+  get mutationRoot(): string | undefined { return this.undo?.target.root ?? (this.selected === undefined ? undefined : this.targets.get(this.selected)?.root); }
+  get admissionBlocked(): boolean { return this.discoveryFailed || !['none', 'undo-available'].includes(this.admissionState); }
   constructor(private readonly options: {
     platform: HostPlatform;
     locks: ProjectMutationLocks;
@@ -218,6 +222,7 @@ export class RecoveryCoordinator {
     });
   }
   private post(recovery: RecoveryPresentation): void {
+    this.admissionState = recovery.state;
     if (recovery.state === 'none' && !this.shown) return;
     this.shown = recovery.state !== 'none';
     this.options.post({ status: 'recovery', recovery: this.undo === undefined || recovery.state === 'none' ? recovery
@@ -240,6 +245,7 @@ export class RecoveryCoordinator {
           return;
         }
         await run(target);
+        settleOperation('settled');
       });
     }).finally(done);
   }
@@ -270,6 +276,9 @@ export class RecoveryCoordinator {
       const target = await this.target();
       if (target !== undefined) await run(target);
     } catch (error) {
+      const started = currentOperation()?.started === true;
+      const known = error instanceof RecoveryError || error instanceof RestoreFileError;
+      settleOperation(error instanceof RecoveryOutcomeUnknownError || started && !known ? 'unknown' : started ? 'settled' : 'rejected-before-writing');
       if (error instanceof RecoveryUndoUnavailableError && this.undo !== undefined) {
         const undo = this.undo;
         this.undo = undefined;

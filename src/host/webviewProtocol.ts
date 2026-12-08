@@ -758,7 +758,7 @@ export interface UsageCorrelation extends UsageRequestContext {
   generation: number;
 }
 
-export type HostToWebviewMessage =
+type HostMessagePayload =
   | { status: 'dependency-task'; state: DependencyTaskState }
   | { status: 'check-terminal'; commandId: string; available: boolean }
   | { status: 'recovery-entries'; entries: Array<{ id: string; label: string }> }
@@ -906,8 +906,92 @@ export type HostToWebviewMessage =
   | { status: 'smart-cleanup-metadata-error'; requestId: string; error: ProtocolError }
 ;
 
+/** Identity is independent of analysis ids and of the payload's older correlation fields. */
+export interface RequestIdentity { id: string; epoch: string }
+export type ReplyFamily = 'dashboard' | 'upgrade-targets' | 'upgrade-analysis' | 'upgrade-change' |
+  'remove-analysis' | 'remove-change' | 'remediation-analysis' | 'remediation-change' |
+  'usage' | 'cleanup' | 'cleanup-metadata' | 'removal-impact' | 'enrichment' | 'undo' | 'recovery' | 'operation-status' | 'utility';
+export type OperationOutcome = 'pending' | 'settled' | 'rejected-before-writing' | 'unknown';
+export type AttemptOutcome = 'running' | 'answered' | 'unknown';
+export type ChangeAdmission = 'allowed' | 'blocked';
+export interface RequestContext extends RequestIdentity {
+  action: WebviewToHostMessage['type'];
+  family: ReplyFamily;
+  projectId: string;
+}
+export type MessageDelivery = { kind: 'reply'; context: RequestContext } |
+  { kind: 'broadcast'; projectId: string; epoch: string };
+export interface OperationStatusFacts {
+  operationId: string;
+  operationKind: 'change' | 'read-only';
+  outcome: OperationOutcome | AttemptOutcome;
+  admission: ChangeAdmission;
+}
+export type HostToWebviewMessage = (HostMessagePayload |
+  { status: 'display-unavailable'; request: RequestContext; reason: string; facts?: OperationStatusFacts } |
+  { status: 'stale-session'; request: RequestContext; reason: string; facts: OperationStatusFacts } |
+  { status: 'request-rejected'; request: RequestContext; reason: string; facts: OperationStatusFacts } |
+  ({ status: 'operation-status' } & OperationStatusFacts)
+) & { delivery?: MessageDelivery; sessionEpoch?: string };
+export type WebviewToHostMessage = (WebviewMessagePayload |
+  { type: 'query-operation-status'; operationId: string; operationKind: 'change' | 'read-only' }
+) & { request?: RequestIdentity };
+
+/** Wire adapters supply these fields. Internal coordinators build payloads before delivery. */
+export type WebviewRequestMessage = WebviewToHostMessage & { request: RequestIdentity };
+export type HostDeliveryMessage = HostToWebviewMessage & { delivery: MessageDelivery };
+
+/** Every action has an explicit reply family. Utility actions have no waiting screen. */
+export const REQUEST_FAMILIES = {
+  'ready': 'dashboard', 'refresh': 'dashboard', 'change-project': 'dashboard',
+  'load-upgrade-targets': 'upgrade-targets', 'upgrade': 'upgrade-analysis', 'bulk-upgrade': 'upgrade-analysis',
+  'confirm-upgrade': 'upgrade-change', 'use-smart-plan': 'upgrade-change',
+  'bulk-remove': 'remove-analysis', 'smart-cleanup-remove': 'remove-analysis', 'confirm-remove': 'remove-change',
+  'analyze-remediation': 'remediation-analysis', 'retry-remediation': 'remediation-analysis', 'confirm-remediation': 'remediation-change',
+  'where-used': 'usage', 'reanalyze-usage': 'usage', 'analyze-cleanup': 'cleanup',
+  'analyze-smart-cleanup-metadata': 'cleanup-metadata', 'analyze-removal-impact': 'removal-impact',
+  'retry-upgrade-enrichment': 'enrichment', 'restore-smart-cleanup': 'undo', 'inspect-recovery': 'undo',
+  'start-recovery': 'recovery', 'apply-recovery': 'recovery', 'dismiss-recovery': 'recovery',
+  'query-operation-status': 'operation-status',
+  'rendered': 'utility', 'reveal-check-terminal': 'utility', 'cancel-upgrade-targets': 'utility',
+  'open-advisory': 'utility', 'cancel-upgrade': 'utility', 'cancel-remove': 'utility',
+  'configure-verification': 'utility', 'configure-advisory-check': 'utility', 'cancel-remediation': 'utility',
+  'cancel-remediation-analysis': 'utility', 'cancel-smart-cleanup-metadata': 'utility', 'cancel-removal-impact': 'utility',
+  'cancel-usage-analysis': 'utility', 'open-usage-reference': 'utility', 'show-log': 'utility', 'unhandled-host-message': 'utility',
+} as const satisfies Record<WebviewToHostMessage['type'], ReplyFamily>;
+
+interface ReplyFlow { progress: readonly HostToWebviewMessage['status'][]; terminal: readonly HostToWebviewMessage['status'][] }
+export const REPLY_FLOWS = {
+  dashboard: { progress: ['loading', 'scan-progress', 'stale'], terminal: ['ready', 'empty', 'partial-error', 'fatal-error', 'refresh-failed'] },
+  'upgrade-targets': { progress: ['upgrade-targets-loading'], terminal: ['upgrade-targets', 'upgrade-targets-error'] },
+  'upgrade-analysis': { progress: ['upgrade-analyzing', 'upgrade-analysis-partial', 'upgrade-targets-loading'], terminal: ['upgrade-analysis', 'upgrade-error', 'upgrade-targets', 'upgrade-targets-error'] },
+  'upgrade-change': { progress: ['dependency-task'], terminal: ['upgrade-result', 'upgrade-error', 'upgrade-analysis-stale'] },
+  'remove-analysis': { progress: ['remove-analyzing'], terminal: ['remove-analysis', 'remove-error'] },
+  'remove-change': { progress: ['remove-progress', 'dependency-task'], terminal: ['remove-result', 'remove-error'] },
+  'remediation-analysis': { progress: ['remediation-analyzing'], terminal: ['remediation-result', 'remediation-plan', 'remediation-error', 'remediation-unavailable'] },
+  'remediation-change': { progress: ['remediation-applying', 'dependency-task'], terminal: ['remediation-apply-result', 'remediation-stale', 'remediation-error', 'remediation-unavailable'] },
+  usage: { progress: ['usage-analyzing'], terminal: ['usage-result', 'usage-error'] },
+  cleanup: { progress: ['cleanup-analyzing'], terminal: ['cleanup-result', 'cleanup-error'] },
+  'cleanup-metadata': { progress: ['smart-cleanup-metadata-analyzing'], terminal: ['smart-cleanup-metadata-result', 'smart-cleanup-metadata-error'] },
+  'removal-impact': { progress: ['removal-impact-analyzing'], terminal: ['removal-impact-result', 'removal-impact-error'] },
+  enrichment: { progress: [], terminal: ['upgrade-enrichment-result'] },
+  undo: { progress: [], terminal: ['recovery', 'smart-cleanup-backup', 'remove-error'] },
+  recovery: { progress: ['dependency-task'], terminal: ['recovery'] },
+  'operation-status': { progress: [], terminal: ['operation-status'] },
+  utility: { progress: [], terminal: ['check-terminal'] },
+} as const satisfies Record<ReplyFamily, ReplyFlow>;
+
+export function isOperationRequest(message: Pick<WebviewToHostMessage, 'type'>): boolean {
+  return (CHANGE_STARTING_TYPES.has(message.type) && message.type !== 'restore-smart-cleanup') || message.type === 'start-recovery' ||
+    message.type === 'apply-recovery' || message.type === 'dismiss-recovery';
+}
+
 /** Kept complete by the compiler, used only to distinguish malformed known events. */
 export const HOST_MESSAGE_STATUSES = {
+  'display-unavailable': true,
+  'stale-session': true,
+  'request-rejected': true,
+  'operation-status': true,
   'dependency-task': true,
   'check-terminal': true,
   'recovery-entries': true,
@@ -992,7 +1076,7 @@ export const HOST_MESSAGE_STATUSES = {
  * upgradeAssistantCoordinator.ts's handleConfirmUpgrade/handleUseSmartPlan.
  */
 
-export type WebviewToHostMessage =
+type WebviewMessagePayload =
   | { type: 'inspect-recovery'; id?: string }
   | { type: 'start-recovery'; stopped: true; claim: string | null }
   | { type: 'apply-recovery'; choices: RecoveryChoice[] }
@@ -1219,8 +1303,20 @@ function isConfirmMessage(value: Record<string, unknown>): boolean {
 
 export function isWebviewToHostMessage(value: unknown): value is WebviewToHostMessage {
   if (!isRecord(value)) return false;
+  if (value['request'] !== undefined) {
+    if (!isRequestIdentity(value['request'])) return false;
+    const { request: _request, ...payload } = value;
+    return isWebviewPayload(payload);
+  }
+  return isWebviewPayload(value);
+}
+
+function isWebviewPayload(value: unknown): boolean {
+  if (!isRecord(value)) return false;
 
   const type = value['type'];
+  if (type === 'query-operation-status') return hasOnlyKeys(value, ['type', 'operationId', 'operationKind']) &&
+    isNonEmptyString(value['operationId']) && (value['operationKind'] === 'change' || value['operationKind'] === 'read-only');
   if (type === 'inspect-recovery') return hasOnlyKeys(value, ['type', 'id']) && (value['id'] === undefined || isRecoveryHash(value['id']));
   if (type === 'start-recovery') return hasOnlyKeys(value, ['type', 'stopped', 'claim']) && value['stopped'] === true &&
     (value['claim'] === null || isRecoveryHash(value['claim']));
@@ -2409,11 +2505,57 @@ function isProjectChecks(value: unknown): boolean {
   });
 }
 
+function isRequestIdentity(value: unknown): value is RequestIdentity {
+  return isRecord(value) && hasOnlyKeys(value, ['id', 'epoch']) &&
+    isNonEmptyString(value['id']) && value['id'].length <= 256 && isNonEmptyString(value['epoch']) && value['epoch'].length <= 256;
+}
+function isRequestContext(value: unknown): value is RequestContext {
+  if (!isRecord(value) || !hasOnlyKeys(value, ['id', 'epoch', 'action', 'family', 'projectId'])) return false;
+  return isRequestIdentity({ id: value['id'], epoch: value['epoch'] }) && isNonEmptyString(value['projectId']) &&
+    typeof value['action'] === 'string' && Object.hasOwn(REQUEST_FAMILIES, value['action']) &&
+    REQUEST_FAMILIES[value['action'] as WebviewToHostMessage['type']] === value['family'];
+}
+function isOperationFacts(value: unknown): value is OperationStatusFacts {
+  return isRecord(value) && hasOnlyKeys(value, ['operationId', 'operationKind', 'outcome', 'admission']) &&
+    isNonEmptyString(value['operationId']) && (value['admission'] === 'blocked' || value['admission'] === 'allowed') &&
+    (value['operationKind'] === 'change' ? ['pending', 'settled', 'rejected-before-writing', 'unknown'].includes(String(value['outcome'])) :
+      value['operationKind'] === 'read-only' && ['running', 'answered', 'unknown'].includes(String(value['outcome'])));
+}
 export function isHostToWebviewMessage(value: unknown): value is HostToWebviewMessage {
+  if (!isRecord(value)) return false;
+  const { delivery, sessionEpoch, ...payload } = value;
+  if (sessionEpoch !== undefined && (!isNonEmptyString(sessionEpoch) || sessionEpoch.length > 256)) return false;
+  if (delivery !== undefined) {
+    if (!isRecord(delivery)) return false;
+    if (delivery['kind'] === 'reply') {
+      if (!hasOnlyKeys(delivery, ['kind', 'context']) || !isRequestContext(delivery['context'])) return false;
+      const flow: ReplyFlow = REPLY_FLOWS[delivery['context'].family];
+      if (!['display-unavailable', 'stale-session', 'request-rejected'].includes(String(payload['status'])) &&
+          !flow.progress.includes(payload['status'] as HostToWebviewMessage['status']) &&
+          !flow.terminal.includes(payload['status'] as HostToWebviewMessage['status'])) return false;
+      if ('request' in payload && (!isRequestContext(payload['request']) ||
+          Object.keys(delivery['context']).some(key => (payload['request'] as unknown as Record<string, unknown>)[key] !==
+            (delivery['context'] as unknown as Record<string, unknown>)[key]))) return false;
+    } else if (delivery['kind'] !== 'broadcast' || !hasOnlyKeys(delivery, ['kind', 'projectId', 'epoch']) ||
+        !isNonEmptyString(delivery['projectId']) || !isNonEmptyString(delivery['epoch'])) return false;
+  }
+  return isHostPayload(payload);
+}
+
+function isHostPayload(value: unknown): boolean {
   if (!isRecord(value)) return false;
 
   const status = value['status'];
   if (typeof status !== 'string') return false;
+  if (status === 'operation-status') {
+    const { status: _status, ...facts } = value;
+    return isOperationFacts(facts);
+  }
+  if (status === 'display-unavailable' || status === 'stale-session' || status === 'request-rejected') {
+    return hasOnlyKeys(value, ['status', 'request', 'reason', 'facts']) && isRequestContext(value['request']) &&
+      isNonEmptyString(value['reason']) && value['reason'].length <= 240 &&
+      (status === 'display-unavailable' && value['facts'] === undefined || isOperationFacts(value['facts']));
+  }
 
   if (status === 'check-terminal') return hasOnlyKeys(value, ['status', 'commandId', 'available']) && isNonEmptyString(value['commandId']) && typeof value['available'] === 'boolean';
   if (status === 'dependency-task') return hasOnlyKeys(value, ['status', 'state']) &&

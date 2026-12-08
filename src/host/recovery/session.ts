@@ -1,3 +1,4 @@
+import { beginOperation } from '../requestContext.js';
 import { isExpectedFsError } from '../expectedFsError.js';
 import { RestoreFileError } from '../upgradeTransaction.js';
 import { precheckRestore } from '../restorePrecheck.js';
@@ -41,6 +42,7 @@ export class RecoverySession {
         throw new RecoveryError(RECOVERY_MESSAGES.blocked);
       }
     };
+    beginOperation();
     if (confirmedClaim !== null) {
       try { await storage.mkdir('takeover'); }
       catch (error) { if (isExpectedFsError(error, 'exclusiveCreate')) throw new RecoveryError(RECOVERY_MESSAGES.takingOver); throw error; }
@@ -146,6 +148,7 @@ export class RecoverySession {
     } catch (cause) { return uncertain(cause); }
     try {
       if (issues.length > 0) throw new RestoreConflictError(`${RECOVERY_MESSAGES.incomplete} ${issues.map(issue => issue.message).join(' ')} ${manualNote}`);
+      beginOperation();
       for (const entry of selected) {
         if (!await check(entry)) throw new RestoreConflictError(`${RECOVERY_MESSAGES.incomplete} Dependency file changed: ${entry.file.backup.path}. ${manualNote}`);
         if (entry.choice.action === 'keep') { entry.file.progress = 'keep'; await journal.save(); }
@@ -173,7 +176,7 @@ export class RecoverySession {
     if (this.outcomeUnknown || this.inspection.storage.publicationFailed) throw new RecoveryOutcomeUnknownError(RECOVERY_MESSAGES.blocked);
     if (!stopped) throw new RecoveryError(RECOVERY_MESSAGES.stop);
     const { storage, owner, journal, view } = this.inspection;
-    if (view.state === 'uninitialized') { await removeUninitialized(storage, stopped); return; }
+    if (view.state === 'uninitialized') { beginOperation(); await removeUninitialized(storage, stopped); return; }
     if (owner === undefined) throw new RecoveryError(RECOVERY_MESSAGES.invalid);
     if (view.state !== 'removing' && journal?.data.outcome !== 'completed' && journal?.data.outcome !== 'rolled-back' && !discardIncomplete) throw new RecoveryError(RECOVERY_MESSAGES.incomplete);
     try {
@@ -193,6 +196,7 @@ export class RecoverySession {
       if (cause instanceof RecoveryError) throw cause;
       return this.invalidate(cause);
     }
+    beginOperation();
     try { await removeSavedFiles(storage, owner, journal?.data, this.token); }
     catch (cause) { return this.invalidate(cause); }
   }

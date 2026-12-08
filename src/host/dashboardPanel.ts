@@ -21,7 +21,8 @@ import { isExpectedFsError, isFsError } from './expectedFsError.js';
  * sends can select a candidate outside what this panel itself discovered.
  */
 
-import { createHash, randomBytes } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
+import { dashboardProjectId } from './projectIdentity.js';
 import * as path from 'node:path';
 
 import { ResolvedNpmAuditRunner } from './npmAuditRunner.js';
@@ -65,6 +66,9 @@ import { INTERNAL_REQUEST_FAILURE_TEXT, RUNTIME_ERROR_CODE, RUNTIME_ERROR_TEXT, 
 import type { RuntimeFailureContext } from '../core/diagnostics.js';
 import { fireAndForget } from '../core/fireAndForget.js';
 import { failedRequestSettlement } from './failedRequestSettlement.js';
+import { RequestDelivery, requestHistory, settleOperation, withoutRequest } from './requestContext.js';
+import { isOperationRequest, REQUEST_FAMILIES } from './webviewProtocol.js';
+import { canonicalProjectRoot } from './projectMutationLock.js';
 
 /** Spec's fixed background-refresh cadence: independent of the configurable `cacheTtlMinutes`, which only decides whether a given tick actually needs to do anything (see DashboardController.needsBackgroundRefresh). */
 const BACKGROUND_REFRESH_INTERVAL_MS = 30 * 60_000;
@@ -113,7 +117,7 @@ export interface DashboardPanelIntegrationTestSnapshot {
 
 function toProjectInfo(candidate: DiscoveredProject): SelectedProjectInfo {
   // candidate.id includes the workspace folder URI, so the webview only gets a hash of it.
-  const id = createHash('sha256').update(candidate.id).digest('hex');
+  const id = dashboardProjectId(candidate.id);
   return { id, label: projectCandidateLabel(candidate), manifestPath: candidate.manifestPath };
 }
 
@@ -123,6 +127,10 @@ export class DashboardPanel {
   private readonly platform: HostPlatform;
   private readonly channel: WebviewChannel;
   private readonly sink: MessageSink;
+  private readonly requests: RequestDelivery = new RequestDelivery(
+    () => this.selectedProject === undefined ? 'unselected' : toProjectInfo(this.selectedProject).id,
+    () => this.currentAdmission()
+  );
   private readonly integrationTestMode: boolean;
   private readonly createdAt: number;
   private readonly integrationTestPanelId = randomBytes(8).toString('hex');
@@ -262,7 +270,8 @@ export class DashboardPanel {
       builtAt: __BUILD_TIME__,
     };
     this.sink = {
-      postMessage: (message) => {
+      postMessage: (payload) => {
+        const message = this.requests.prepare(payload);
         if (this.disposed || !this.deliveryReady) return;
         const cancelsRecoveryPaint = this.recoverySnapshotDelivered &&
           DASHBOARD_VIEW_STATUSES.has(message.status) && !('data' in message);
@@ -317,7 +326,7 @@ export class DashboardPanel {
       reloadSmartCleanupFinalState: () => this.reloadAndCaptureFinalState(),
       readAndApplyMutationLocalState: () => this.readAndApplyMutationLocalState(),
       refreshMutationEnrichmentInBackground: (refreshId, packageName, structurallyCurrent) =>
-        this.refreshMutationEnrichmentInBackground(refreshId, packageName, structurallyCurrent),
+        fireAndForget(this.refreshMutationEnrichmentInBackground(refreshId, packageName, structurallyCurrent), this.onBackgroundError('background-refresh', false)),
       flushDeferredChanges: async () => {
         await this.fileChangeCoordinator.flushAll();
       },
@@ -376,7 +385,7 @@ export class DashboardPanel {
     this.channel.onDidReceiveMessage((raw: unknown) => {
       if (!isWebviewToHostMessage(raw)) return;
       // handle() catches and reports its own failures. This only sees what escapes that.
-      fireAndForget(this.handle(raw), (error) => {
+      fireAndForget(this.handleRequest(raw), (error) => {
         if (isChangeStartingMessage(raw)) {
           fireAndForget(this.upgradeCoordinator.settleChangeFailure(), this.onBackgroundError('reservation-release', false));
         }
@@ -512,6 +521,77 @@ export class DashboardPanel {
         this.upgradeCoordinator.isBusy() || this.upgradeCoordinator.isRemediationBusy()) return;
     this.advisorySettingRefreshPending = false;
     await this.handle({ type: 'refresh' });
+  }
+
+  private requestRoot(message?: WebviewToHostMessage): string {
+    const root = this.upgradeCoordinator.requestMutationRoot(message) ??
+      (this.selectedProject === undefined ? undefined : path.join(this.selectedProject.folder.path, this.selectedProject.dir));
+    return root === undefined ? 'unselected' : canonicalProjectRoot(root);
+  }
+
+  private currentAdmission(): import('./webviewProtocol.js').ChangeAdmission {
+    const root = this.upgradeCoordinator.requestMutationRoot();
+    return this.runtimeFailed || this.protocolMismatch || this.requests.epochRetired || root === undefined
+      ? 'blocked' : this.upgradeCoordinator.changeAdmission(root);
+  }
+
+  private readonly readyRequests = new Map<string, Promise<void>>();
+
+  /** A replay of ready shares its original dispatch and never rotates the live epoch. */
+  private handleRequest(message: WebviewToHostMessage): Promise<void> {
+    if (message.type !== 'ready' || message.request === undefined) return this.handleRequestOnce(message);
+    const previous = this.readyRequests.get(message.request.id);
+    if (previous !== undefined) return previous;
+    const pending = this.handleRequestOnce(message);
+    this.readyRequests.set(message.request.id, pending);
+    return pending;
+  }
+
+  /** Register synchronously. A second delivery can only inspect the first request. */
+  private async handleRequestOnce(message: WebviewToHostMessage): Promise<void> {
+    if (message.type === 'ready') this.requests.epoch = randomBytes(24).toString('hex');
+    const context = this.requests.context(message);
+    const change = isOperationRequest(message);
+    if (message.type !== 'ready' && (change && (message.request === undefined || this.requests.epochRetired) ||
+        message.request !== undefined && message.request.epoch !== this.requests.epoch)) {
+      await this.requests.run(context, async () => {
+        this.sink.postMessage({ status: 'stale-session', request: context,
+          reason: 'This request belongs to an earlier session. Reload the dashboard.', facts: this.requests.facts(context) });
+      }, message, false);
+      return;
+    }
+    const registered = requestHistory.register(context, this.requestRoot(message), change, change ? this.requests.retirement() : undefined);
+    if (registered !== 'new') {
+      await this.requests.run(context, async () => {
+        const cached = registered === 'known' ? requestHistory.reply(context.id) : undefined;
+        if (cached !== undefined) this.sink.postMessage(cached);
+        else this.sink.postMessage({ status: registered === 'conflict' ? 'request-rejected' : 'display-unavailable',
+          request: context, reason: registered === 'conflict' ? 'This request ID is already bound to another action or project.' :
+            'This request was already received. Check its status before continuing.', facts: this.requests.facts(context) });
+      }, message, false);
+      return;
+    }
+    await this.requests.run(context, async () => {
+      if (REQUEST_FAMILIES[message.type] === 'utility') {
+        await this.handle(message);
+        requestHistory.answered(context.id);
+        return;
+      }
+      if (message.type === 'query-operation-status') {
+        this.sink.postMessage({ status: 'operation-status', ...requestHistory.facts(message.operationId, message.operationKind, this.currentAdmission()) });
+        return;
+      }
+      try {
+        await this.handle(message);
+      } catch (error) {
+        if (change) await this.upgradeCoordinator.settleChangeFailure();
+        this.reportRuntimeFailure('webview-message', error);
+      }
+      const operation = requestHistory.operation(context.id);
+      if (operation?.outcome === 'pending') settleOperation(operation.started ? 'unknown' : 'rejected-before-writing', operation);
+      if (!this.requests.answered()) this.sink.postMessage({ status: 'display-unavailable', request: context,
+        reason: 'The response is not available for display.', facts: this.requests.facts(context) });
+    }, message);
   }
 
   /**
@@ -738,7 +818,7 @@ export class DashboardPanel {
     this.recoveryInspectionScheduled = true;
     this.recoveryInspectionImmediate = setImmediate(() => {
       this.recoveryInspectionImmediate = undefined;
-      fireAndForget(this.inspectRecoveryInBackground(), this.onBackgroundError('webview-message', false));
+      fireAndForget(withoutRequest(() => this.inspectRecoveryInBackground()), this.onBackgroundError('webview-message', false));
     });
   }
 
@@ -858,7 +938,7 @@ export class DashboardPanel {
       return;
     }
     if (message.type === 'retry-upgrade-enrichment') {
-      this.retryMutationEnrichment(message.refreshId);
+      await this.retryMutationEnrichment(message.refreshId);
       return;
     }
     if (message.type === 'cancel-upgrade') {
@@ -1505,11 +1585,11 @@ export class DashboardPanel {
     | undefined;
 
   /** Starts only the derived/network phase after local facts are already visible. */
-  private refreshMutationEnrichmentInBackground(
+  private async refreshMutationEnrichmentInBackground(
     refreshId: string,
     packageName: string,
     structurallyCurrent = true
-  ): void {
+  ): Promise<void> {
     const controller = this.controller;
     const lifecycle = { refreshId, packageName, state: 'running' as const };
     this.mutationEnrichment = lifecycle;
@@ -1538,7 +1618,7 @@ export class DashboardPanel {
       });
       return;
     }
-    fireAndForget(controller.refreshInBackground(this.sink, 'local-mutation').then((outcome) => {
+    await controller.refreshInBackground(this.sink, 'local-mutation').then((outcome) => {
       if (this.disposed) return;
       const current = this.mutationEnrichment;
       const terminalOutcome = current === lifecycle ? outcome : { status: 'superseded' as const };
@@ -1554,7 +1634,7 @@ export class DashboardPanel {
       });
       if (terminalOutcome.status !== 'succeeded' || this.controller !== controller) return;
       this.requestAutomaticUsageRefresh({ force: true });
-    }), (error) => {
+    }).catch((error: unknown) => {
       // Logged only, but the webview is showing this refresh as running: end it
       // as failed so Retry comes back.
       this.reportRuntimeFailure('background-refresh', error, false);
@@ -1566,10 +1646,10 @@ export class DashboardPanel {
   }
 
   /** Replays only the exact failed/cancelled lifecycle named by the webview. */
-  private retryMutationEnrichment(refreshId: string): void {
+  private async retryMutationEnrichment(refreshId: string): Promise<void> {
     const lifecycle = this.mutationEnrichment;
     if (!canRetryMutationEnrichment(lifecycle, refreshId) || lifecycle === undefined) return;
-    this.refreshMutationEnrichmentInBackground(lifecycle.refreshId, lifecycle.packageName);
+    await this.refreshMutationEnrichmentInBackground(lifecycle.refreshId, lifecycle.packageName);
   }
 
   private requestAutomaticUsageRefresh(options: { force?: boolean } = {}): void {
