@@ -49,6 +49,7 @@ import type {
   HostToWebviewMessage,
   RemoveAnalysisPresentation,
   RemoveProgressPhase,
+  RecoveryEntry,
   RecoveryPresentation,
   ScanProgressStage,
   SmartCleanupExecutionCapability,
@@ -184,7 +185,7 @@ export function App(): ReactElement {
   const [recoveryDiscoveryUnavailable, setRecoveryDiscoveryUnavailable] = useState<{ id: string; message: string } | null>(null);
   const recoveryVersionRef = useRef(0);
   const unavailableRecoveryVersionRef = useRef(0);
-  const [recoveryEntries, setRecoveryEntries] = useState<Array<{ id: string; label: string }>>([]);
+  const [recoveryEntries, setRecoveryEntries] = useState<RecoveryEntry[]>([]);
   const [cleanupBackups, setCleanupBackups] = useState<UndoBackupEntry[]>([]);
   const [recoveryOpen, setRecoveryOpen] = useState(false);
   const [recoveryNotice, setRecoveryNotice] = useState('');
@@ -2848,7 +2849,7 @@ export function App(): ReactElement {
   }
 
   return (
-    <DependencyChangeContext.Provider value={{ task: dependencyTask, blocked: recoveryBlocked, protocolMismatch, displayUnavailable: displayBlocked, message: recovery?.message ?? RECOVERY_MESSAGES.blocked, retryDiscovery: recovery?.state === 'discovery-error', openRecovery: () => { if (recovery?.state !== 'discovery-error') setRecoveryOpen(true); vscode.postMessage({ type: 'inspect-recovery' }); } }}>
+    <DependencyChangeContext.Provider value={{ task: dependencyTask, blocked: recoveryBlocked, protocolMismatch, displayUnavailable: displayBlocked, message: recovery?.message ?? RECOVERY_MESSAGES.blocked, retryDiscovery: recovery?.state === 'discovery-error', foreignBackup: recovery?.state === 'foreign', openRecovery: () => { if (recovery?.state !== 'discovery-error') setRecoveryOpen(true); vscode.postMessage({ type: 'inspect-recovery' }); } }}>
     <ChangeResultContext.Provider value={{ analyze: refresh, analyzeDisabled: actionsDisabled, reveal: commandId => vscode.postMessage({ type: 'reveal-check-terminal', commandId }), terminals: checkTerminals }}>
     <UndoBackupContext.Provider value={{ entries: cleanupBackups, disabled: actionsDisabled, openingId: openingUndo, error: undoError, review: restoreSmartCleanup }}>
     <UpdateAdvisoryContext.Provider value={data?.availability.advisories === 'off' ? [] : data?.updateAdvisories ?? []}>
@@ -2878,7 +2879,11 @@ export function App(): ReactElement {
       {recovery?.state === 'running' && dependencyTask !== 'still-running' && manageRow === null && !smartCleanupOpen && activeUpgrade === null && activeRemove === null ? (
         <StatusBanner tone="info">{recovery.message}</StatusBanner>
       ) : null}
-      {recoveryEntries.length > 1 ? recoveryEntries.map(entry => (
+      {recoveryEntries.length > 1 ? recoveryEntries.map(entry => entry.classification === 'foreign' ? (
+        <StatusBanner key={entry.id} tone="warning">
+          {entry.label}: {RECOVERY_MESSAGES.foreign}
+        </StatusBanner>
+      ) : (
         <StatusBanner key={entry.id} tone="warning" action={{ label: 'Start recovery', onClick: () => { setRecovery(null); setRecoveryOpen(true); vscode.postMessage({ type: 'inspect-recovery', id: entry.id }); } }}>
           Saved recovery files: {entry.label}
         </StatusBanner>

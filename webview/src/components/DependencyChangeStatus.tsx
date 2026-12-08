@@ -9,6 +9,7 @@ export const DependencyChangeContext = createContext<{
   blocked: boolean;
   message?: string;
   retryDiscovery?: boolean;
+  foreignBackup?: boolean;
   protocolMismatch?: boolean;
   displayUnavailable?: boolean;
   openRecovery(): void;
@@ -20,6 +21,7 @@ export function DependencyChangeStatus(): ReactElement | null {
   // The dashboard owns the single protocol banner and its reload action.
   if (change.protocolMismatch || change.displayUnavailable) return null;
   if (change.blocked) {
+    if (change.foreignBackup) return <StatusBanner tone="warning">{change.message ?? RECOVERY_MESSAGES.foreign}</StatusBanner>;
     return <StatusBanner tone={change.retryDiscovery ? 'error' : 'warning'} action={{ label: change.retryDiscovery ? 'Retry discovery' : 'Start recovery', onClick: change.openRecovery }}>{change.message ?? RECOVERY_MESSAGES.blocked}</StatusBanner>;
   }
   if (change.task !== 'still-running') return null;

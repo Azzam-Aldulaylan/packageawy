@@ -18,6 +18,8 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { encodeMessage, MessageDecoder } from '../out/host/platform/rpc/jsonRpc.js';
+import { recoveryFixture } from './helpers/recovery.mjs';
+import { RECOVERY_MESSAGES } from '../out/host/recovery/model.js';
 
 const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SIDECAR = path.join(repositoryRoot, 'dist', 'sidecar.js');
@@ -196,6 +198,48 @@ test('dist/sidecar.js serves the dashboard to a JSON-RPC client', async (t) => {
   client.notify('webview/didDispose', {});
   client.close();
   assert.equal(await exited, 0);
+});
+
+test('the bundled sidecar reports a copied backup without discovery errors or changes to the backup', async t => {
+  const original = await recoveryFixture(t);
+  await cp(FIXTURE, original.root, { recursive: true });
+  const journal = await original.prepare(); await journal.finish('kept');
+  const copy = await recoveryFixture(t);
+  await cp(original.root, copy.root, { recursive: true });
+  const names = (await walk(copy.folder)).sort();
+  const before = await Promise.all(names.map(name => readFile(name)));
+  const home = await mkdtemp(path.join(tmpdir(), 'packageawy-sidecar-foreign-'));
+  await writeFile(path.join(home, '.npmrc'), `registry=${OFFLINE_REGISTRY}\n`);
+  const client = startClient(home);
+  const exited = new Promise(resolve => client.child.once('exit', resolve));
+  t.after(async () => {
+    client.close();
+    if (client.child.exitCode === null) client.child.kill();
+    await exited;
+    await rm(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
+  await client.request('initialize', {
+    workspaceFolders: [{ id: pathToFileURL(copy.root).href, name: 'copy', path: copy.root }],
+    isWorkspaceTrusted: true, settings: {}, workspaceState: {}, globalState: {},
+  });
+  const isRecovery = n => n.method === 'webview/postMessage' && n.params.message.status === 'recovery';
+  client.notify('webview/didReceiveMessage', { message: { type: 'ready' } });
+  const data = await client.waitFor(n => n.method === 'webview/postMessage' && DATA_STATUSES.has(n.params.message.status), 30_000);
+  client.notify('webview/didReceiveMessage', { message: { type: 'rendered', generatedAt: data.params.message.data.generatedAt } });
+  const recovery = (await client.waitFor(isRecovery, 30_000)).params.message.recovery;
+  assert.equal(recovery.state, 'foreign');
+  assert.equal(recovery.message, RECOVERY_MESSAGES.foreign);
+  assert.deepEqual(recovery.files, []);
+  assert.equal(recovery.canApply, false);
+  assert.equal(recovery.canDismiss, false);
+  // Even a direct request cannot claim, restore or delete this backup.
+  client.notify('webview/didReceiveMessage', { message: { type: 'start-recovery', stopped: true, claim: null,
+    request: { id: 'foreign-start', epoch: data.params.message.sessionEpoch } } });
+  await client.waitFor(n => n.method === 'window/showMessage' && n.params.message === RECOVERY_MESSAGES.foreign, 30_000);
+  assert.equal(client.notifications.some(n => isRecovery(n) && n.params.message.recovery.state === 'discovery-error'), false);
+  assert.doesNotMatch(client.stderr, /webview-message failed/);
+  assert.deepEqual((await walk(copy.folder)).sort(), names);
+  assert.deepEqual(await Promise.all(names.map(name => readFile(name))), before);
 });
 
 test('the sidecar dashboard shows the selected npm workspace member installed version', async (t) => {

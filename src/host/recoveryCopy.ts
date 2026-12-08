@@ -8,6 +8,7 @@ export const RECOVERY_MESSAGES = {
   running: 'A dependency change is running.',
   blocked: 'An earlier change may still be running. Dependency changes are paused until it is resolved.',
   invalid: 'The backup information is incomplete. Nothing was restored.',
+  foreign: 'This folder holds a Packageawy backup made for another location. Nothing was restored. To make dependency changes here, move the .packageawy-recovery folder out of this project by hand and then refresh Packageawy. Keep it if you may need the backup.',
   open: 'Review each file. Packageawy stops restoring if it sees that a file changed.',
   incomplete: 'Restoring files is not complete. The backup and files moved aside during restore are kept.',
   completed: 'File choices are complete. Review the result before deleting the backup.',

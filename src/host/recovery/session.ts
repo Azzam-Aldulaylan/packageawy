@@ -25,6 +25,7 @@ export class RecoverySession {
     const { storage, owner, journal, view } = inspection;
     if (transactionId !== undefined && owner?.transactionId !== transactionId) throw new RecoveryUndoUnavailableError(RECOVERY_MESSAGES.undoUnavailable);
     if (view.state === 'none') throw new RecoveryError(RECOVERY_MESSAGES.blocked);
+    if (view.state === 'foreign') throw new RecoveryError(RECOVERY_MESSAGES.foreign);
     if (view.state === 'takeover') throw new RecoveryError(RECOVERY_MESSAGES.interruptedTakeover);
     if (view.state === 'uninitialized') return new RecoverySession(inspection, null);
     if (owner === undefined) throw new RecoveryError(RECOVERY_MESSAGES.invalid);

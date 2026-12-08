@@ -728,7 +728,7 @@ export class UpgradeAssistantCoordinator {
     this.mutationLocks = options.mutationLocks ?? projectMutationLocks;
     this.recovery = new RecoveryCoordinator({
       platform: options.platform, locks: this.mutationLocks,
-      target: () => this.recoveryTarget(), post: (message) => {
+      target: () => this.recoveryTarget(), mutationRoot: () => this.options.mutationRoot?.(), post: (message) => {
         if (message.status === 'dependency-task' && message.state !== 'idle') this.observeSharedTask();
         options.sink.postMessage(message);
       },

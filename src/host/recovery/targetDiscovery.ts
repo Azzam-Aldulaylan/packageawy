@@ -7,6 +7,7 @@ import { resolveMutationTarget } from '../mutationTarget.js';
 import { canonicalPath, isMissingPathError, relatePaths } from '../pathIdentity.js';
 import { isOwner, RECOVERY_FOLDER, type RecoveryTarget } from './model.js';
 import { Storage, type StorageHooks } from './storage.js';
+import { isForeignBackup } from './foreignBackup.js';
 
 /** A journal is discoverable even when an interrupted restore moved package.json aside. */
 export async function targetFromRecoveryFolder(folder: WorkspaceFolder, root: string, platform: Pick<HostPlatform, 'hostKind'>, hooks: StorageHooks = {}): Promise<RecoveryTarget | undefined> {
@@ -34,8 +35,13 @@ export async function targetFromRecoveryFolder(folder: WorkspaceFolder, root: st
     if (!(packageManager === 'pnpm' ? ['pnpm-lock.yaml'] : ['package-lock.json', 'npm-shrinkwrap.json']).includes(name)) return undefined;
     recordedLockfile = path.join(root, name);
     const canonicalRoot = await canonicalPath(root);
-    if (owner.targetIdentity !== JSON.stringify(['target', packageManager, canonicalRoot, await canonicalPath(recordedLockfile), importer])) return undefined;
     if (importer !== '.' && (path.isAbsolute(importer) || importer.includes('\\') || importer.split('/').some(segment => segment === '..' || segment === '.' || segment === ''))) return undefined;
+    const localIdentity = JSON.stringify(['target', packageManager, canonicalRoot, await canonicalPath(recordedLockfile), importer]);
+    if (owner.targetIdentity !== localIdentity) {
+      const localTarget = { ...provisional, identity: localIdentity, allowlistedPaths: [path.join(root, importer, 'package.json'), recordedLockfile] };
+      if (!await isForeignBackup(storage, owner, localTarget)) return undefined;
+      return localTarget;
+    }
   }
   const projectDir = path.join(root, importer);
   if (recordedLockfile !== undefined) {

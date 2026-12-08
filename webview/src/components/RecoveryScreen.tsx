@@ -67,6 +67,15 @@ export function RecoveryScreen({ recovery, send, close, changesBlocked = false, 
     failed: 'Reinstall failed. Run your package manager install command before using the project.',
     unknown: 'The reinstall result is unknown. Stop any running install and check the project before continuing.',
   })[recovery.reinstall ?? 'not-run'];
+  if (recovery.state === 'foreign') return (
+    <section className="recovery" aria-labelledby="recovery-title">
+      <header className="recovery__heading">
+        <h1 id="recovery-title" tabIndex={-1} ref={headingRef}>Backup from another location</h1>
+      </header>
+      <p role="status" aria-live="polite">{recovery.message}</p>
+      <button type="button" className="button button--secondary" onClick={close}>Close</button>
+    </section>
+  );
   return (
     <section className="recovery" aria-labelledby="recovery-title" aria-busy={busy}>
       <header className="recovery__heading">
