@@ -928,6 +928,7 @@ export interface OperationStatusFacts {
   admission: ChangeAdmission;
 }
 export type HostToWebviewMessage = (HostMessagePayload |
+  { status: 'request-liveness'; sequence: number } |
   { status: 'display-unavailable'; request: RequestContext; reason: string; facts?: OperationStatusFacts } |
   { status: 'stale-session'; request: RequestContext; reason: string; facts: OperationStatusFacts } |
   { status: 'request-rejected'; request: RequestContext; reason: string; facts: OperationStatusFacts } |
@@ -960,11 +961,18 @@ export const REQUEST_FAMILIES = {
   'cancel-usage-analysis': 'utility', 'open-usage-reference': 'utility', 'show-log': 'utility', 'unhandled-host-message': 'utility',
 } as const satisfies Record<WebviewToHostMessage['type'], ReplyFamily>;
 
+/** Fixed read display budgets; neither stage progress nor reconciliation renews them. */
+export const READ_LIFETIMES_MS: Partial<Record<ReplyFamily, number>> = {
+  dashboard: 600_000, usage: 600_000, cleanup: 600_000, 'removal-impact': 600_000,
+  'upgrade-analysis': 300_000, 'remove-analysis': 300_000, 'remediation-analysis': 300_000,
+  'upgrade-targets': 180_000, 'cleanup-metadata': 180_000, enrichment: 180_000, undo: 180_000,
+};
+
 interface ReplyFlow { progress: readonly HostToWebviewMessage['status'][]; terminal: readonly HostToWebviewMessage['status'][] }
 export const REPLY_FLOWS = {
   dashboard: { progress: ['loading', 'scan-progress', 'stale'], terminal: ['ready', 'empty', 'partial-error', 'fatal-error', 'refresh-failed'] },
   'upgrade-targets': { progress: ['upgrade-targets-loading'], terminal: ['upgrade-targets', 'upgrade-targets-error'] },
-  'upgrade-analysis': { progress: ['upgrade-analyzing', 'upgrade-analysis-partial', 'upgrade-targets-loading'], terminal: ['upgrade-analysis', 'upgrade-error', 'upgrade-targets', 'upgrade-targets-error'] },
+  'upgrade-analysis': { progress: ['upgrade-analyzing', 'upgrade-analysis-partial', 'upgrade-targets-loading', 'upgrade-targets', 'upgrade-targets-error'], terminal: ['upgrade-analysis', 'upgrade-error'] },
   'upgrade-change': { progress: ['dependency-task'], terminal: ['upgrade-result', 'upgrade-error', 'upgrade-analysis-stale'] },
   'remove-analysis': { progress: ['remove-analyzing'], terminal: ['remove-analysis', 'remove-error'] },
   'remove-change': { progress: ['remove-progress', 'dependency-task'], terminal: ['remove-result', 'remove-error'] },
@@ -988,6 +996,7 @@ export function isOperationRequest(message: Pick<WebviewToHostMessage, 'type'>):
 
 /** Kept complete by the compiler, used only to distinguish malformed known events. */
 export const HOST_MESSAGE_STATUSES = {
+  'request-liveness': true,
   'display-unavailable': true,
   'stale-session': true,
   'request-rejected': true,
@@ -2529,7 +2538,7 @@ export function isHostToWebviewMessage(value: unknown): value is HostToWebviewMe
     if (delivery['kind'] === 'reply') {
       if (!hasOnlyKeys(delivery, ['kind', 'context']) || !isRequestContext(delivery['context'])) return false;
       const flow: ReplyFlow = REPLY_FLOWS[delivery['context'].family];
-      if (!['display-unavailable', 'stale-session', 'request-rejected'].includes(String(payload['status'])) &&
+      if (!['request-liveness', 'display-unavailable', 'stale-session', 'request-rejected'].includes(String(payload['status'])) &&
           !flow.progress.includes(payload['status'] as HostToWebviewMessage['status']) &&
           !flow.terminal.includes(payload['status'] as HostToWebviewMessage['status'])) return false;
       if ('request' in payload && (!isRequestContext(payload['request']) ||
@@ -2538,6 +2547,8 @@ export function isHostToWebviewMessage(value: unknown): value is HostToWebviewMe
     } else if (delivery['kind'] !== 'broadcast' || !hasOnlyKeys(delivery, ['kind', 'projectId', 'epoch']) ||
         !isNonEmptyString(delivery['projectId']) || !isNonEmptyString(delivery['epoch'])) return false;
   }
+  if (payload['status'] === 'request-liveness' && (delivery?.kind !== 'reply' ||
+      (!isRequestContext(delivery.context) || READ_LIFETIMES_MS[delivery.context.family] === undefined))) return false;
   return isHostPayload(payload);
 }
 
@@ -2546,6 +2557,8 @@ function isHostPayload(value: unknown): boolean {
 
   const status = value['status'];
   if (typeof status !== 'string') return false;
+  if (status === 'request-liveness') return hasOnlyKeys(value, ['status', 'sequence']) &&
+    Number.isSafeInteger(value['sequence']) && (value['sequence'] as number) > 0;
   if (status === 'operation-status') {
     const { status: _status, ...facts } = value;
     return isOperationFacts(facts);

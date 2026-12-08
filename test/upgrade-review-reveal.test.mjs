@@ -404,7 +404,7 @@ for (const windows of [false, true]) for (const bulk of [false, true]) test(`${b
     { ...(bulk ? common : panelProps), ...reviewProps(view, bulk) }), />Retry</);
   assert.equal(locks.holderOf(key), owner);
   reviewProps(view, bulk).onRefresh(); view.render();
-  await local.coordinator.handleCancelUpgrade(view.sent.filter(message => message.type === 'cancel-upgrade').at(-1));
+  assert.equal(view.sent.filter(message => message.type === 'cancel-upgrade').length, 0, 'Retry of a refused attempt does not cancel host work');
   const retry = view.sent.filter(message => message.type === (bulk ? 'bulk-upgrade' : 'upgrade')).at(-1).requestId;
   assert.notEqual(retry, requestId);
   await reject(retry);

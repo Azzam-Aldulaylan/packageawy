@@ -21,7 +21,7 @@ const hooks = { slots: [], cursor: 0, writes: [], effects: [],
 globalThis.__updateWarningHooks = hooks;
 globalThis.acquireVsCodeApi = () => ({ postMessage() {}, getState() {}, setState() {} });
 let receive;
-globalThis.window = { addEventListener: (event, listener) => { if (event === 'message') receive = listener; }, removeEventListener() {} };
+globalThis.window = { setTimeout: () => 1, clearTimeout() {}, addEventListener: (event, listener) => { if (event === 'message') receive = listener; }, removeEventListener() {} };
 globalThis.document = { body: { dataset: {} }, visibilityState: 'visible', addEventListener() {}, removeEventListener() {} };
 const require = createRequire(import.meta.url);
 const reactUrl = pathToFileURL(require.resolve('react')).href;

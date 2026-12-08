@@ -1,3 +1,4 @@
+import { bindRequest } from './requestContext.js';
 import { dashboardError, isMissingManifest } from './dashboardError.js';
 import { isExpectedFsError, isFsError } from './expectedFsError.js';
 import { UnsupportedLockfileError } from '../core/lockfile/parse.js';
@@ -198,6 +199,7 @@ export type ProjectSnapshot = Pick<
 
 /** Only the speculative first ready may join this task. Other runs still restart. */
 interface StartupTask {
+  reply?: MessageSink;
   promise: Promise<BackgroundRefreshOutcome | undefined>;
   running: boolean;
   scanId: number;
@@ -762,7 +764,7 @@ export class DashboardController {
         // Record fatal state at the point it is produced. Ready can arrive
         // before the task promise's completion continuation has run.
         if (message.status === 'fatal-error') task.outcome = { status: 'failed', error: message.error };
-        sink.postMessage(message);
+        (task.reply ?? sink).postMessage(message);
       },
     };
     task.promise = this.presentReady(startupSink).then(outcome => {
@@ -777,6 +779,8 @@ export class DashboardController {
   async handleStartupReady(sink: MessageSink): Promise<void> {
     const task = this.startupTask;
     this.startupTask = undefined;
+    // Startup began before ready. Its remaining replies belong to this waiting request.
+    if (task?.running && task.scanId === this.scanId) task.reply = { postMessage: bindRequest(message => sink.postMessage(message)) };
     // A watcher or another refresh may have replaced startup's run. Only
     // the specifically identified startup task gets the join exception.
     await this.presentReady(sink, task?.scanId === this.scanId ? task : undefined);

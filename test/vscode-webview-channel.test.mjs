@@ -17,7 +17,7 @@ function channel(postMessage) {
     require: id => id === 'vscode' ? {} : require(id),
   });
   vm.runInContext(bundle.outputFiles[0].text, context);
-  return module.exports.createChannel({ webview: { postMessage } }, { subscriptions: [] });
+  return module.exports.createChannel({ webview: { postMessage }, onDidChangeViewState() {} }, { subscriptions: [] });
 }
 
 for (const result of [true, false]) {

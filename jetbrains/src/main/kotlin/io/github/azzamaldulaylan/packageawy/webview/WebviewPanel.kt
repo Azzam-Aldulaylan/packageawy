@@ -1,5 +1,7 @@
 package io.github.azzamaldulaylan.packageawy.webview
 
+import java.awt.event.HierarchyEvent
+import com.google.gson.JsonObject
 import com.google.gson.JsonElement
 import com.google.gson.JsonParser
 import com.intellij.openapi.Disposable
@@ -46,6 +48,10 @@ class WebviewPanel(
     val component: JComponent get() = browser.component
 
     init {
+        // JCEF document visibility does not follow the tool window content.
+        component.addHierarchyListener { event ->
+            if (event.changeFlags and HierarchyEvent.SHOWING_CHANGED.toLong() != 0L) postVisibility()
+        }
         Disposer.register(parent, this)
         Disposer.register(this, browser)
         Disposer.register(this, query)
@@ -70,6 +76,11 @@ class WebviewPanel(
         pageHtml = WebviewHtml.build(query.inject("request"), state, themeCss, dark, performanceDebug)
         browser.loadURL(WebviewHtml.INDEX_URL)
     }
+
+    private fun postVisibility() = postMessage(JsonObject().apply {
+        addProperty("type", "packageawy-visibility")
+        addProperty("visible", component.isShowing)
+    })
 
     fun postMessage(message: JsonElement) = execute(WebviewHtml.receiveScript(message))
 
@@ -97,6 +108,7 @@ class WebviewPanel(
             ArrayList(queue).also { queue.clear() }
         }
         for (script in pending) browser.cefBrowser.executeJavaScript(script, WebviewHtml.INDEX_URL, 0)
+        postVisibility()
         onLoaded()
     }
 
@@ -104,7 +116,11 @@ class WebviewPanel(
         val parsed = runCatching { JsonParser.parseString(request).asJsonObject }.getOrNull() ?: return
         val payload = parsed.get("payload")
         when (parsed.get("kind")?.asString) {
-            "postMessage" -> if (payload != null && !payload.isJsonNull) onMessage(payload)
+            "postMessage" -> if (payload != null && !payload.isJsonNull) {
+                val action = payload.takeIf { it.isJsonObject }?.asJsonObject?.get("type")
+                if (action?.isJsonPrimitive == true && action.asJsonPrimitive.isString && action.asString == "ready") postVisibility()
+                onMessage(payload)
+            }
             "setState" -> state = payload?.takeIf { !it.isJsonNull }
         }
     }

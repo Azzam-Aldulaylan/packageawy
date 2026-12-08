@@ -107,17 +107,23 @@ for (const reject of [false, true]) test(`where-used cancellation ends analyzing
   assert.equal(f.coordinator.foregroundOperations.isClaimed(), false);
 });
 
-for (const notify of [false, true]) test(`where-used stale completion ends analyzing with watcher notification ${notify}`, async t => {
+for (const notify of [false, true]) test(`where-used stale completion transfers to a replacement with watcher notification ${notify}`, async t => {
   const f = fixture(t);
   const usage = f.coordinator.handleWhereUsed({ package: 'react' });
   await until(() => f.scans.length === 1);
-  if (notify) f.coordinator.invalidateProjectSource('project');
+  if (notify) f.coordinator.invalidateProjectSource('project', { replaceUsage: true });
   else f.coordinator.analysisState.invalidate('project');
   await f.finish(0);
   await usage;
-  assert.deepEqual(f.messages.map(message => message.status), ['usage-analyzing', 'usage-error']);
-  assert.equal(f.messages.at(-1).error.code, 'STALE_SOURCE', 'watcher notifications are not duplicated');
+  assert.deepEqual(f.messages.map(message => message.status), ['usage-analyzing', 'usage-superseded']);
+  const replacement = f.messages.at(-1);
+  assert.equal(replacement.supersededAttemptId, f.messages[0].attemptId, 'watcher notifications are not duplicated');
   assert.equal(f.count('usage-result'), 0);
+  await f.finish(1);
+  await until(() => f.count('usage-result') === 1);
+  assert.equal(f.messages.at(-1).attemptId, replacement.attemptId);
+  assert.equal(f.messages.at(-1).generation, replacement.generation);
+  assert.equal(f.count('usage-error'), 0);
 });
 
 for (const busyPath of ['foreground claim', 'unjoinable scan', 'failed consumer claim']) test(`a where-used refusal at ${busyPath} preserves the in-flight package result`, async t => {
@@ -333,7 +339,7 @@ for (const valid of [true, false]) test(`cached proof validation cannot overwrit
 
 for (const change of ['watcher', 'identity', 'fingerprint', 'project', 'dispose']) test(`cached proof validation settles after ${change} changes`, async t => {
   const f = await pendingCachedProof(t);
-  if (change === 'watcher') f.coordinator.invalidateProjectSource('project');
+  if (change === 'watcher') f.coordinator.invalidateProjectSource('project', { replaceUsage: true });
   if (change === 'identity') f.coordinator.analysisState.invalidate('project');
   if (change === 'fingerprint') f.controller.upgradeSource.manifestText += ' ';
   if (change === 'project') f.state.selected = { ...f.state.selected, id: 'other' };
@@ -341,8 +347,22 @@ for (const change of ['watcher', 'identity', 'fingerprint', 'project', 'dispose'
   f.validation.resolve(true);
   await f.pending;
   assert.equal(f.count('usage-result'), 0);
-  assert.equal(f.count('usage-error'), change === 'dispose' ? 0 : 1, 'watcher errors are not duplicated');
-  if (change !== 'dispose') assert.equal(f.messages.at(-1).error.code, 'STALE_SOURCE');
+  if (change === 'project') {
+    assert.equal(f.count('usage-error'), 1);
+    assert.equal(f.messages.at(-1).error.code, 'STALE_SOURCE');
+  } else {
+    assert.equal(f.count('usage-error'), 0);
+    assert.equal(f.count('usage-superseded'), change === 'dispose' ? 0 : 1, 'watcher notifications are not duplicated');
+    if (change !== 'dispose') {
+      const replacement = f.messages.at(-1);
+      const running = f.coordinator.runPendingUsageReplacements();
+      await f.finish(1);
+      await running;
+      await until(() => f.count('usage-result') === 1);
+      assert.equal(f.messages.at(-1).attemptId, replacement.attemptId);
+      assert.equal(f.messages.at(-1).generation, replacement.generation);
+    }
+  }
   assert.equal(f.coordinator.latestUsageRequests.size, 0);
 });
 
@@ -390,8 +410,14 @@ test('a busy refusal after cached proof failure preserves the existing request o
   assert.equal(f.coordinator.visibleUsageProjects.get('react'), 'project');
   await f.finish(1);
   await first;
-  assert.equal(f.messages.at(-1).error.code, 'STALE_SOURCE', 'revoked evidence still terminates its original owner');
+  const replacement = f.messages.at(-1);
+  assert.equal(replacement.status, 'usage-superseded', 'revoked evidence transfers its original owner to a replacement');
+  assert.equal(replacement.supersededAttemptId, f.messages.findLast(m => m.status === 'usage-analyzing').attemptId);
   assert.equal(f.coordinator.latestUsageRequests.size, 0);
+  await f.finish(2);
+  await until(() => f.count('usage-result') === 2);
+  assert.equal(f.messages.at(-1).attemptId, replacement.attemptId);
+  assert.equal(f.count('usage-error'), 1, 'only the busy refusal is an error');
 });
 
 test('cleanup observes a held background scan and repeated clicks coalesce into one foreground publication', async t => {

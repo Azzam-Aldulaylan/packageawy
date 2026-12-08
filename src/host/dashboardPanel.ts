@@ -129,7 +129,7 @@ export class DashboardPanel {
   private readonly sink: MessageSink;
   private readonly requests: RequestDelivery = new RequestDelivery(
     () => this.selectedProject === undefined ? 'unselected' : toProjectInfo(this.selectedProject).id,
-    () => this.currentAdmission()
+    () => this.currentAdmission(), requestHistory, message => this.sink.postMessage(message)
   );
   private readonly integrationTestMode: boolean;
   private readonly createdAt: number;
@@ -355,6 +355,7 @@ export class DashboardPanel {
         this.usageCoordinator.smartCleanupRemovalEvidence(requestId, packages),
     });
     this.usageCoordinator = new UsageAnalysisCoordinator({
+      trackReplacement: (id, projectId, predecessorAttemptId) => this.requests.replacement(id, projectId, this.requestRoot(), predecessorAttemptId),
       platform,
       sink: this.sink,
       ensureController: () => this.ensureController(),
@@ -400,6 +401,7 @@ export class DashboardPanel {
       // An in-flight pipeline run must not outlive the panel, nor try to
       // post into a webview that no longer exists.
       this.disposed = true;
+      this.requests.dispose();
       this.clearRecoveryInspectionTimer();
       if (this.recoveryInspectionImmediate !== undefined) clearImmediate(this.recoveryInspectionImmediate);
       this.recoveryInspectionImmediate = undefined;
@@ -538,6 +540,7 @@ export class DashboardPanel {
       ? 'blocked' : this.upgradeCoordinator.changeAdmission(root);
   }
 
+  private bootstrapReadyId: string | undefined;
   private readonly readyRequests = new Map<string, Promise<void>>();
 
   /** A replay of ready shares its original dispatch and never rotates the live epoch. */
@@ -552,10 +555,17 @@ export class DashboardPanel {
 
   /** Register synchronously. A second delivery can only inspect the first request. */
   private async handleRequestOnce(message: WebviewToHostMessage): Promise<void> {
-    if (message.type === 'ready') this.requests.epoch = randomBytes(24).toString('hex');
-    const context = this.requests.context(message);
+    if (message.type === 'ready') {
+      this.requests.epoch = randomBytes(24).toString('hex');
+      this.bootstrapReadyId = message.request?.id;
+    }
+    // Before the first snapshot there is no established wire epoch/project. Only
+    // the current ready attempt may be inspected through this bootstrap path.
+    const bootstrap = message.type === 'query-operation-status' && message.operationKind === 'read-only' &&
+      message.request?.epoch === 'awaiting-ready' && message.operationId === this.bootstrapReadyId;
+    const context = bootstrap ? { ...this.requests.context(message), projectId: 'unselected' } : this.requests.context(message);
     const change = isOperationRequest(message);
-    if (message.type !== 'ready' && (change && (message.request === undefined || this.requests.epochRetired) ||
+    if (!bootstrap && message.type !== 'ready' && (change && (message.request === undefined || this.requests.epochRetired) ||
         message.request !== undefined && message.request.epoch !== this.requests.epoch)) {
       await this.requests.run(context, async () => {
         this.sink.postMessage({ status: 'stale-session', request: context,

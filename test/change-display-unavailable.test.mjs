@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import vm from 'node:vm';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { requestClock } from './helpers/request-clock.mjs';
 import { appHarness } from './helpers/app-harness.mjs';
 import { REQUEST_FAMILIES, isHostToWebviewMessage, isWebviewToHostMessage } from '../out/host/webviewProtocol.js';
 
@@ -83,13 +84,12 @@ test('a matching allowed status replaces the old recovery admission while preser
 });
 
 test('status silence ends after 15 seconds and a late answer cannot clear a newer blocker', t => {
-  const timers = new Map(); let timer = 0;
-  const { view, send } = fixture(t, { setTimeout(callback, delay) { const id = ++timer; timers.set(id, { callback, delay }); return id; }, clearTimeout(id) { timers.delete(id); } });
+  const clock = requestClock();
+  const { view, send } = fixture(t, clock.options);
   const operation = send({ type: 'confirm-remove', analysisId: 'analysis' });
   view.event(unavailable(operation)); issue(view).check(); view.render(); const query = view.sent.at(-1);
-  const timeout = [...timers.values()].find(entry => entry.delay === 15_000); assert.ok(timeout);
   view.event({ status: 'dependency-task', state: 'running' });
-  timeout.callback(); view.render();
+  clock.advance(15_000); view.render();
   assert.equal(issue(view).state.query.phase, 'unavailable');
   view.event(status(query)); assert.equal(issue(view).state.blocked, true);
   issue(view).close(); view.render(); assert.equal(issue(view).state.open, false);
