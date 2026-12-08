@@ -213,6 +213,7 @@ export async function prepareJournal(target: RecoveryTarget, hooks: StorageHooks
     const savedTarget = await targetFromRecoveryFolder({ id: '', name: '', path: target.workspaceRoot }, target.root, { hostKind: target.hostKind }, hooks);
     if (savedTarget === undefined) throw new RecoveryError(RECOVERY_MESSAGES.blocked);
     const previous = await inspectRecovery(savedTarget, hooks);
+    if (previous.view.state === 'foreign') throw new RecoveryError(RECOVERY_MESSAGES.foreign);
     if (previous.view.state !== 'undo-available' || previous.journal === undefined || previous.owner === undefined) {
       throw new RecoveryError(RECOVERY_MESSAGES.blocked);
     }

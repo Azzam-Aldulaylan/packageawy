@@ -47,6 +47,23 @@ function all(tree, predicate) {
 const button = (tree, text) => all(tree, node => node.type === 'button' && node.props.children === text)[0];
 const input = (tree, type) => all(tree, node => node.type === 'input' && node.props.type === type);
 
+test('a foreign backup shows plain manual instructions with no recovery or deletion actions', () => {
+  const f = fixture('foreign');
+  f.props.recovery.files = [];
+  f.props.recovery.message = 'This folder holds a Packageawy backup made for another location. Nothing was restored. Move the .packageawy-recovery folder out of this project by hand.';
+  assert.equal(isHostToWebviewMessage({ status: 'recovery', recovery: f.props.recovery }), true);
+  const tree = f.render(), html = renderToStaticMarkup(tree);
+  assert.match(html, /Backup from another location/);
+  assert.match(html, /Nothing was restored/);
+  assert.match(html, /by hand/);
+  assert.doesNotMatch(html, /Choose what to keep|Restoring puts|Start recovery|Restore backup|Delete backup|Retry discovery|View backup/);
+  assert.equal(input(tree, 'checkbox').length, 0);
+  assert.deepEqual(all(tree, node => node.type === 'button').map(node => node.props.children), ['Close']);
+  button(tree, 'Close').props.onClick();
+  assert.equal(f.closed(), 1);
+  assert.deepEqual(f.sent, []);
+});
+
 test('recovery requires stopped confirmation, including Keep current, and warns of the running-install race', () => {
   const f = fixture(); let tree = f.render();
   const html = renderToStaticMarkup(tree);

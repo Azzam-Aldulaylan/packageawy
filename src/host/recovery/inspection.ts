@@ -9,6 +9,7 @@ import {
 import { RecoveryJournal, folderExists } from './journal.js';
 import { Storage, type StorageHooks } from './storage.js';
 import { uninitializedEntries, validateRemovalInventory } from './removal.js';
+import { isForeignBackup } from './foreignBackup.js';
 
 function preview(bytes: Uint8Array): string {
   return Buffer.from(bytes).subarray(0, 4096).toString('utf8') + (bytes.length > 4096 ? '\n[Preview truncated]' : '');
@@ -47,7 +48,11 @@ export async function inspectRecovery(target: RecoveryTarget, hooks: StorageHook
     catch (cause) { if (!(cause instanceof RecoveryError)) throw cause; view.state = 'invalid'; view.message = RECOVERY_MESSAGES.invalid; }
     return result;
   }
-  if (owner.targetIdentity !== target.identity) throw new RecoveryError(RECOVERY_MESSAGES.unsafe);
+  if (owner.targetIdentity !== target.identity) {
+    if (!await isForeignBackup(storage, owner, target, raw)) throw new RecoveryError(RECOVERY_MESSAGES.unsafe);
+    view.state = 'foreign'; view.message = RECOVERY_MESSAGES.foreign; view.claim = null;
+    return result;
+  }
   result.owner = owner;
   const contents = await storage.list();
   const metadataTail = contents.every((name) => name === 'owner.json' || name === '.gitignore');

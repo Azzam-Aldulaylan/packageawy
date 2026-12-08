@@ -15,7 +15,7 @@ const bundled = await build({ stdin: { contents: `
   export { buildSmartCleanupPlan } from './webview/src/smartCleanupPlanAdapter.ts';
   export { RecoveryScreen } from './webview/src/components/RecoveryScreen.tsx';
   export { SmartCleanupWorkspace } from './webview/src/components/SmartCleanupWorkspace.tsx';
-  export { DependencyChangeContext } from './webview/src/components/DependencyChangeStatus.tsx';
+  export { DependencyChangeContext, DependencyChangeStatus } from './webview/src/components/DependencyChangeStatus.tsx';
   export { UndoBackupContext } from './webview/src/components/UndoChangeButton.tsx';
   export { createSmartCleanupState, smartCleanupReducer } from './webview/src/smartCleanupState.ts';
 `, resolveDir: process.cwd(), loader: 'tsx' }, bundle: true, write: false, format: 'esm', platform: 'node',
@@ -23,7 +23,7 @@ const bundled = await build({ stdin: { contents: `
     plugin.onResolve({ filter: /^react(?:-dom)?(?:\/.*)?$/ }, args => ({ path: pathToFileURL(require.resolve(args.path)).href, external: true }));
   } }],
 });
-const { buildSmartCleanupPlan, RecoveryScreen, SmartCleanupWorkspace, DependencyChangeContext, UndoBackupContext, createSmartCleanupState, smartCleanupReducer: reduce } = await import(`data:text/javascript;base64,${Buffer.from(bundled.outputFiles[0].text).toString('base64')}`);
+const { buildSmartCleanupPlan, RecoveryScreen, SmartCleanupWorkspace, DependencyChangeContext, DependencyChangeStatus, UndoBackupContext, createSmartCleanupState, smartCleanupReducer: reduce } = await import(`data:text/javascript;base64,${Buffer.from(bundled.outputFiles[0].text).toString('base64')}`);
 const noop = () => {};
 const result = { analysisId: 'cleanup-a', metrics: [], completedActionIds: [], skippedActionIds: [],
   failedActionIds: ['remove-direct:a', 'remove-direct:b', 'remove-direct:c'], resolvedAdvisories: [], introducedAdvisories: [],
@@ -61,6 +61,17 @@ function workspace(state, context = {}, overrides = {}) {
       onOpenDependencyReview: noop, onRestoreFiles: noop, ...overrides }));
 }
 const texts = nodes => [...nodes].map(node => node.textContent);
+
+test('a foreign backup banner shows manual instructions without offering recovery', t => {
+  const dom = mount(t, h(DependencyChangeContext.Provider, { value: {
+    task: 'idle', blocked: true, foreignBackup: true, openRecovery: noop,
+    message: 'This folder holds a Packageawy backup made for another location. Nothing was restored. Move .packageawy-recovery out by hand.',
+  } }, h(DependencyChangeStatus)));
+  assert.match(dom.document.querySelector('main').textContent, /made for another location/);
+  assert.match(dom.document.querySelector('main').textContent, /Nothing was restored/);
+  assert.match(dom.document.querySelector('main').textContent, /by hand/);
+  assert.equal(dom.document.querySelector('main button'), null);
+});
 
 test('cleanup result disables Undo and announces opening inside the dialog until the host responds', t => {
   const state = reduce(reduce(createSmartCleanupState('fixture'), { type: 'execution-complete', result: {

@@ -725,11 +725,17 @@ export type ScanProgressStage =
   | 'npm-audit'
   | 'rows';
 
+export interface RecoveryEntry {
+  id: string;
+  label: string;
+  classification: 'recoverable' | 'foreign';
+}
+
 export interface RecoveryPresentation {
   reinstall?: RecoveryReinstall;
   undoReview?: true;
   undoOperation?: UndoOperation;
-  state: 'none' | 'undo-available' | 'discovery-error' | 'running' | 'blocked' | 'uninitialized' | 'invalid' | 'takeover' | 'open' | 'incomplete' | 'completed' | 'removing';
+  state: 'none' | 'undo-available' | 'discovery-error' | 'foreign' | 'running' | 'blocked' | 'uninitialized' | 'invalid' | 'takeover' | 'open' | 'incomplete' | 'completed' | 'removing';
   message: string;
   claim: string | null;
   canDismiss: boolean;
@@ -761,7 +767,7 @@ export interface UsageCorrelation extends UsageRequestContext {
 type HostMessagePayload =
   | { status: 'dependency-task'; state: DependencyTaskState }
   | { status: 'check-terminal'; commandId: string; available: boolean }
-  | { status: 'recovery-entries'; entries: Array<{ id: string; label: string }> }
+  | { status: 'recovery-entries'; entries: RecoveryEntry[] }
   | { status: 'recovery'; recovery: RecoveryPresentation }
   | { status: 'smart-cleanup-backup'; analysisId: string; outcome: 'changed' | 'restored' | 'resolved' | 'unavailable' }
   | { status: 'smart-cleanup-backups'; entries: UndoBackupEntry[] }
@@ -2574,7 +2580,8 @@ function isHostPayload(value: unknown): boolean {
     ['running', 'still-running', 'idle'].includes(value['state'] as string);
   if (status === 'recovery-entries') return hasOnlyKeys(value, ['status', 'entries']) &&
     Array.isArray(value['entries']) && value['entries'].length <= 1000 && value['entries'].every((entry: unknown) =>
-      isRecord(entry) && hasOnlyKeys(entry, ['id', 'label']) && isRecoveryHash(entry['id']) && typeof entry['label'] === 'string');
+      isRecord(entry) && hasOnlyKeys(entry, ['id', 'label', 'classification']) && isRecoveryHash(entry['id']) && typeof entry['label'] === 'string' &&
+      (entry['classification'] === 'recoverable' || entry['classification'] === 'foreign'));
   if (status === 'recovery') return hasOnlyKeys(value, ['status', 'recovery']) && isRecoveryPresentation(value['recovery']);
   if (status === 'smart-cleanup-backup') return hasOnlyKeys(value, ['status', 'analysisId', 'outcome']) && isNonEmptyString(value['analysisId']) &&
     (value['outcome'] === 'changed' || value['outcome'] === 'restored' || value['outcome'] === 'resolved' || value['outcome'] === 'unavailable');
@@ -2962,7 +2969,7 @@ function isRecoveryPresentation(value: unknown): value is RecoveryPresentation {
     (value['reinstall'] === undefined || isRecoveryReinstall(value['reinstall'])) &&
     (value['undoReview'] === undefined || value['undoReview'] === true) &&
     (value['undoOperation'] === undefined || isUndoOperation(value['undoOperation'])) &&
-    ['none', 'undo-available', 'discovery-error', 'running', 'blocked', 'uninitialized', 'invalid', 'takeover', 'open', 'incomplete', 'completed', 'removing'].includes(value['state'] as string) &&
+    ['none', 'undo-available', 'discovery-error', 'foreign', 'running', 'blocked', 'uninitialized', 'invalid', 'takeover', 'open', 'incomplete', 'completed', 'removing'].includes(value['state'] as string) &&
     typeof value['message'] === 'string' && (value['claim'] === null || isRecoveryHash(value['claim'])) && typeof value['canDismiss'] === 'boolean' && typeof value['canApply'] === 'boolean' &&
     Array.isArray(value['files']) && value['files'].length <= 1000 && value['files'].every((file: unknown) =>
       isRecord(file) && hasOnlyKeys(file, ['id', 'path', 'existed', 'backup', 'current', 'backupPreview', 'currentPreview', 'progress']) && isRecoveryId(file['id']) &&

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { mkdir, rename, writeFile, realpath } from 'node:fs/promises';
+import { cp, mkdir, rename, writeFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { deferred, panel, until } from './helpers/dashboard-startup.mjs';
 
@@ -265,4 +265,21 @@ test('successful discovery clears its error even when there are no recovery targ
   await s.ready();
   s.current.upgradeCoordinator.recovery.reportDiscoveryFailure();
   await until(() => s.posted.findLast(m => m.status === 'recovery')?.recovery.state === 'none');
+});
+
+test('background discovery of a copied backup reports the foreign state once without a discovery failure', async t => {
+  const s = await panel(t);
+  const { recoveryFixture } = await import('./helpers/recovery.mjs');
+  const original = await recoveryFixture(t);
+  const journal = await original.prepare(); await journal.finish('kept');
+  await cp(original.folder, path.join(s.root, 'a', '.packageawy-recovery'), { recursive: true });
+  let inspections = 0;
+  const inspect = s.current.upgradeCoordinator.recovery.inspect.bind(s.current.upgradeCoordinator.recovery);
+  s.current.upgradeCoordinator.recovery.inspect = async () => { inspections++; await inspect(); };
+  s.gate.resolve(); await s.finished(); await s.ready();
+  await s.current.handle({ type: 'rendered', generatedAt: s.snapshots()[0].data.generatedAt });
+  await until(() => s.posted.some(message => message.status === 'recovery'));
+  await until(() => !s.current.recoveryInspectionScheduled);
+  assert.equal(inspections, 1, 'no failed background retries');
+  assert.deepEqual(s.posted.filter(message => message.status === 'recovery').map(message => message.recovery.state), ['foreign']);
 });

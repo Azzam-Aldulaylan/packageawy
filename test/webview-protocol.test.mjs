@@ -2250,13 +2250,18 @@ test('recovery messages carry choices and confirmation, never filesystem authori
 
 test('recovery entries and selection use validated opaque IDs', () => {
   const id = 'a'.repeat(64);
-  assert.equal(isHostToWebviewMessage({ status: 'recovery-entries', entries: [{ id, label: 'nested/project' }] }), true);
+  for (const classification of ['recoverable', 'foreign']) {
+    assert.equal(isHostToWebviewMessage({ status: 'recovery-entries', entries: [{ id, label: 'nested/project', classification }] }), true);
+  }
+  for (const classification of [undefined, null, 'unknown', true]) {
+    assert.equal(isHostToWebviewMessage({ status: 'recovery-entries', entries: [{ id, label: 'project', classification }] }), false);
+  }
   assert.equal(isWebviewToHostMessage({ type: 'inspect-recovery', id }), true);
   for (const bad of ['../outside', '', 42]) {
     assert.equal(isWebviewToHostMessage({ type: 'inspect-recovery', id: bad }), false);
-    assert.equal(isHostToWebviewMessage({ status: 'recovery-entries', entries: [{ id: bad, label: 'project' }] }), false);
+    assert.equal(isHostToWebviewMessage({ status: 'recovery-entries', entries: [{ id: bad, label: 'project', classification: 'recoverable' }] }), false);
   }
-  assert.equal(isHostToWebviewMessage({ status: 'recovery-entries', entries: [{ id, label: 'project', root: '/tmp' }] }), false);
+  assert.equal(isHostToWebviewMessage({ status: 'recovery-entries', entries: [{ id, label: 'project', classification: 'recoverable', root: '/tmp' }] }), false);
 });
 
 test('dependency task states are exact and never carry a task deadline', () => {

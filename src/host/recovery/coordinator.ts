@@ -6,8 +6,8 @@ import { RecoveryLock } from '../recoveryLock.js';
 import type { HostPlatform } from '../platform/hostPlatform.js';
 import type { OwnerHandle } from '../operationReservation.js';
 import type { ProjectMutationLocks } from '../projectMutationLock.js';
-import { lockKey } from '../pathIdentity.js';
-import type { DependencyTaskState, HostToWebviewMessage, RecoveryChoice, RecoveryPresentation } from '../webviewProtocol.js';
+import { canonicalPath, lockKey } from '../pathIdentity.js';
+import type { DependencyTaskState, HostToWebviewMessage, RecoveryChoice, RecoveryEntry, RecoveryPresentation } from '../webviewProtocol.js';
 import { RECOVERY_MESSAGES, RecoveryError, RecoveryOutcomeUnknownError, RecoveryUndoUnavailableError, type Operation, type RecoveryTarget } from './model.js';
 import type { RecoveryJournal } from './journal.js';
 import type { RecoverySession } from './session.js';
@@ -17,18 +17,19 @@ export class RecoveryCoordinator {
   private lock: { handle: RecoveryLock; token: string } | undefined;
   private pending = Promise.resolve();
   private shown = false;
-  private readonly targets = new Map<string, RecoveryTarget>();
+  private readonly targets = new Map<string, { target: RecoveryTarget; classification: RecoveryEntry['classification'] }>();
   private selected: string | undefined;
   private undo: { target: RecoveryTarget; transactionId: string; operation: Operation } | undefined;
   private entriesShown = false;
   private discoveryFailed = false;
   private admissionState = 'none';
-  get mutationRoot(): string | undefined { return this.undo?.target.root ?? (this.selected === undefined ? undefined : this.targets.get(this.selected)?.root); }
+  get mutationRoot(): string | undefined { return this.undo?.target.root ?? (this.selected === undefined ? undefined : this.targets.get(this.selected)?.target.root); }
   get admissionBlocked(): boolean { return this.discoveryFailed || !['none', 'undo-available'].includes(this.admissionState); }
   constructor(private readonly options: {
     platform: HostPlatform;
     locks: ProjectMutationLocks;
     target(): Promise<RecoveryTarget | undefined>;
+    mutationRoot?(): string | undefined;
     post(message: HostToWebviewMessage): void;
     removed(): Promise<void>;
     restored?(journal: RecoveryJournal): Promise<'skipped' | 'succeeded' | 'failed' | 'unknown'>;
@@ -47,6 +48,12 @@ export class RecoveryCoordinator {
       // Loading filesystem recovery code waits with discovery until after startup.
       const { findRecoveryTargets } = await import('./targetDiscovery.js');
       const { inspectRecovery } = await import('./inspection.js');
+      const belongsToSelectedProject = async (target: RecoveryTarget): Promise<boolean> => {
+        const root = this.options.mutationRoot?.();
+        // Project selection compares exact canonical spellings. Case folding
+        // is conservative only for mutation locks, not project identity.
+        return root === undefined || await canonicalPath(root) === await canonicalPath(target.root);
+      };
       const discovered = await findRecoveryTargets(this.options.platform);
       if (this.discoveryFailed) {
         this.discoveryFailed = false;
@@ -54,6 +61,7 @@ export class RecoveryCoordinator {
       }
       this.targets.clear();
       const backups = new Map<string, { target: RecoveryTarget; transactionId: string; analysisId: string; operation: Operation }>();
+      const foreignTargets: RecoveryTarget[] = [];
       const rememberBackup = (target: RecoveryTarget, inspection: Awaited<ReturnType<typeof inspectRecovery>>): void => {
         const journal = inspection.journal;
         if (inspection.view.state === 'undo-available' && journal !== undefined) {
@@ -64,8 +72,17 @@ export class RecoveryCoordinator {
       for (const target of discovered) {
         const inspection = await inspectRecovery(target);
         rememberBackup(target, inspection);
+        // A copied backup has no recovery actions. Show its notice only for
+        // the selected project, so it cannot pause an unrelated project.
+        if (inspection.view.state === 'foreign') { foreignTargets.push(target); continue; }
         // Successful backups are undo points, never automatic recovery targets.
-        if (inspection.view.state !== 'undo-available') this.targets.set(hash(Buffer.from(target.root)), target);
+        if (inspection.view.state !== 'undo-available') this.targets.set(hash(Buffer.from(target.root)), { target, classification: 'recoverable' });
+      }
+      if (foreignTargets.length > 0) {
+        const selected = await this.options.target();
+        for (const target of foreignTargets) {
+          if (selected !== undefined && await belongsToSelectedProject(target) && await canonicalPath(selected.root) === await canonicalPath(target.root)) this.targets.set(hash(Buffer.from(target.root)), { target, classification: 'foreign' });
+        }
       }
       if (this.targets.size === 0) {
         // The selected project can still need recovery when directory discovery
@@ -76,8 +93,11 @@ export class RecoveryCoordinator {
           rememberBackup(target, inspection);
           const key = lockKey(target.root, true);
           const holder = this.options.locks.holderOf(key) as OwnerHandle | RecoveryLock | undefined;
-          if ((inspection.view.state !== 'none' && inspection.view.state !== 'undo-available') ||
-              holder?.state === 'mutating' || this.options.locks.taskState(key) !== 'idle') this.targets.set(hash(Buffer.from(target.root)), target);
+          if ((inspection.view.state !== 'foreign' || await belongsToSelectedProject(target)) &&
+              ((inspection.view.state !== 'none' && inspection.view.state !== 'undo-available') ||
+              holder?.state === 'mutating' || this.options.locks.taskState(key) !== 'idle')) this.targets.set(hash(Buffer.from(target.root)), {
+            target, classification: inspection.view.state === 'foreign' ? 'foreign' : 'recoverable',
+          });
         }
       }
       this.options.backupsDiscovered?.([...backups.values()]);
@@ -95,7 +115,7 @@ export class RecoveryCoordinator {
       if (id !== undefined) this.selected = id;
       if (this.selected !== undefined && !this.targets.has(this.selected)) this.selected = undefined;
       if (this.selected === undefined) this.selected = this.targets.keys().next().value;
-      const selectedTarget = this.selected === undefined ? undefined : this.targets.get(this.selected);
+      const selectedTarget = this.selected === undefined ? undefined : this.targets.get(this.selected)?.target;
       if (this.session?.inspection.storage.target.identity !== selectedTarget?.identity) this.session = undefined;
       // An idle-task notification can transition a claimed undo into ordinary
       // recovery. Preserve its actual lock, including an unknown session whose
@@ -144,8 +164,8 @@ export class RecoveryCoordinator {
   private postEntries(): void {
     if (this.targets.size === 0 && !this.entriesShown) return;
     this.entriesShown = this.targets.size > 0;
-    this.options.post({ status: 'recovery-entries', entries: [...this.targets].map(([id, target]) => ({
-      id, label: path.relative(target.workspaceRoot, target.root) || path.basename(target.root),
+    this.options.post({ status: 'recovery-entries', entries: [...this.targets].map(([id, { target, classification }]) => ({
+      id, label: path.relative(target.workspaceRoot, target.root) || path.basename(target.root), classification,
     })) });
   }
   async start(stopped: boolean, claim: string | null): Promise<void> {
@@ -262,7 +282,7 @@ export class RecoveryCoordinator {
     return next;
   }
   private async target(): Promise<RecoveryTarget | undefined> {
-    return this.undo?.target ?? (this.selected === undefined ? undefined : this.targets.get(this.selected)) ?? this.options.target();
+    return this.undo?.target ?? (this.selected === undefined ? undefined : this.targets.get(this.selected)?.target) ?? this.options.target();
   }
   private async invalidateActive(cause: unknown): Promise<void> {
     const session = this.session;
