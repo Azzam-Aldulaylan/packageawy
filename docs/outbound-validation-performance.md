@@ -140,10 +140,16 @@ pipeline-only table and do not claim that unowned legacy input is prevalidated.
 The performance regression covers **both paths and both sizes**, including
 hydration/JSON parsing/cache-schema checks where applicable, construction,
 outbound validation and serialization. It asserts value equality and added
-whole-sample CPU against the equivalent pre-B3 path. Its CI ceilings remain
-6 / 20 ms added CPU (twice each local budget) to accommodate slower machines and
-exclude time descheduled by other test files. The local acceptance metric is
-the measured total wall difference above, not the CI allowance.
+whole-sample CPU against the equivalent pre-B3 path. Both paths use five paired
+baseline/current runs, alternating execution order. Each run retains 10 warmups
+and 31 measured samples; the assertion uses the median of the five paired
+added-CPU differences. Diagnostics retain stage timings and every pair. Local
+added-CPU ceilings remain 6 / 20 ms. When `process.env.CI` is set, the ceiling is
+the larger of 6 / 20 ms (twice each local budget) and the median baseline total
+CPU, allowing up to one additional baseline's CPU on slower shared runners.
+CPU excludes descheduled time; paired medians reduce GC and transient load noise.
+The isolated total wall differences above retain the 3 / 10 ms local targets;
+these differ from GC-inclusive process CPU.
 
 ## Reproduction
 
