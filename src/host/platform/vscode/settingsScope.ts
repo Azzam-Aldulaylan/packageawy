@@ -27,7 +27,7 @@ export interface SettingsEditor {
   multiRoot: boolean;
   /** The path of the workspace folder that contains `resourcePath`. */
   workspaceFolderFor(resourcePath: string): string | undefined;
-  readFile(filePath: string): string | undefined;
+  readFile(filePath: string): Promise<string | undefined>;
   executeCommand(command: string, argument: unknown): void;
   openFile(filePath: string, position?: FilePosition): void;
 }
@@ -46,13 +46,13 @@ export function settingPosition(text: string, fullKey: string): FilePosition | u
  * A single-folder window has no separate folder scope: there the folder
  * value is the workspace value.
  */
-export function openScopedSettings(editor: SettingsEditor, fullKey: string, resourcePath: string): void {
+export async function openScopedSettings(editor: SettingsEditor, fullKey: string, resourcePath: string): Promise<void> {
   const inspection = editor.inspect(resourcePath);
   if (editor.multiRoot && inspection?.workspaceFolderValue !== undefined) {
     const folder = editor.workspaceFolderFor(resourcePath);
     if (folder !== undefined) {
       const file = path.join(folder, '.vscode', 'settings.json');
-      const text = editor.readFile(file);
+      const text = await editor.readFile(file);
       const position = text === undefined ? undefined : settingPosition(text, fullKey);
       editor.openFile(file, position);
       return;

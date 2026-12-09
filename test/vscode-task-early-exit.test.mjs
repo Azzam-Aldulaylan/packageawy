@@ -122,9 +122,9 @@ function memoryStore() {
   return { get: (key) => values.get(key), update: async (key, value) => { values.set(key, value); } };
 }
 
-function setup() {
+async function setup() {
   current = fakeTasks();
-  const platform = new VsCodePlatform({ workspaceState: memoryStore(), globalState: memoryStore(), globalStorageUri: {} });
+  const platform = await VsCodePlatform.create({ workspaceState: memoryStore(), globalState: memoryStore(), globalStorageUri: {} });
   return { tasks: current, platform };
 }
 
@@ -145,7 +145,7 @@ async function launch(tasks, platform, pid) {
 }
 
 test('successful settlement closes only the pid-matched terminal and keeps native task presentation', async t => {
-  const { tasks, platform } = setup();
+  const { tasks, platform } = await setup();
   t.after(() => platform.dispose());
   const { execution, running } = await launch(tasks, platform, 101);
   const own = terminal(tasks, 101);
@@ -168,7 +168,7 @@ test('successful settlement closes only the pid-matched terminal and keeps nativ
 });
 
 for (const code of [1, -1, undefined]) test(`failure or cancellation with exit ${code} keeps the terminal open`, async t => {
-  const { tasks, platform } = setup();
+  const { tasks, platform } = await setup();
   t.after(() => platform.dispose());
   const { execution, running } = await launch(tasks, platform, 101);
   const own = terminal(tasks, 101);
@@ -179,7 +179,7 @@ for (const code of [1, -1, undefined]) test(`failure or cancellation with exit $
 });
 
 test('two concurrent runs close their own successful terminal independently', async t => {
-  const { tasks, platform } = setup();
+  const { tasks, platform } = await setup();
   t.after(() => platform.dispose());
   const first = await launch(tasks, platform, 101);
   const own = terminal(tasks, 101);
@@ -195,7 +195,7 @@ test('two concurrent runs close their own successful terminal independently', as
 });
 
 test('two successful concurrent runs each close their own terminal', async t => {
-  const { tasks, platform } = setup();
+  const { tasks, platform } = await setup();
   t.after(() => platform.dispose());
   const first = await launch(tasks, platform, 101);
   const second = await launch(tasks, platform, 102);
@@ -211,7 +211,7 @@ test('two successful concurrent runs each close their own terminal', async t => 
 });
 
 for (const resolveOrder of [[0, 1], [1, 0]]) test(`interleaved task launches resolve ${resolveOrder} and keep independent console ownership`, async t => {
-  const { tasks, platform } = setup();
+  const { tasks, platform } = await setup();
   t.after(() => platform.dispose());
   const starting = [platform.runProcess(REQUEST), platform.runProcess(REQUEST)];
   const executions = [{}, {}];
@@ -232,7 +232,7 @@ for (const resolveOrder of [[0, 1], [1, 0]]) test(`interleaved task launches res
 });
 
 for (const duringLookup of [false, true]) test(`unrelated task starts during ${duringLookup ? 'pid lookup' : 'journal settlement'} and leaves successful cleanup enabled`, async t => {
-  const { tasks, platform } = setup();
+  const { tasks, platform } = await setup();
   t.after(() => platform.dispose());
   const { execution, running } = await launch(tasks, platform, 101);
   let resolvePid;
@@ -251,7 +251,7 @@ for (const duringLookup of [false, true]) test(`unrelated task starts during ${d
 
 for (const NativeExecution of [vscode.ProcessExecution, vscode.ShellExecution]) {
   for (const duringLookup of [false, true]) test(`separated ${NativeExecution.name} start during ${duringLookup ? 'pid lookup' : 'settlement'} defers cleanup until its unrelated pid arrives`, async t => {
-    const { tasks, platform } = setup();
+    const { tasks, platform } = await setup();
     t.after(() => platform.dispose());
     const { execution, running } = await launch(tasks, platform, 101);
     let resolvePid;
@@ -276,7 +276,7 @@ for (const NativeExecution of [vscode.ProcessExecution, vscode.ShellExecution]) 
 }
 
 for (const duringLookup of [false, true]) test(`unrelated CustomExecution during ${duringLookup ? 'pid lookup' : 'settlement'} never blocks successful cleanup`, async t => {
-  const { tasks, platform } = setup();
+  const { tasks, platform } = await setup();
   t.after(() => platform.dispose());
   const { execution, running } = await launch(tasks, platform, 101);
   let resolvePid;
@@ -296,7 +296,7 @@ for (const duringLookup of [false, true]) test(`unrelated CustomExecution during
 
 for (const outcome of ['unrelated task ends', 'terminal reused', 'platform disposed', 'ownership released']) {
   test(`deferred successful cleanup handles ${outcome}`, async t => {
-    const { tasks, platform } = setup();
+    const { tasks, platform } = await setup();
     t.after(() => platform.dispose());
     const { execution, running } = await launch(tasks, platform, 101);
     const own = terminal(tasks, 101);
@@ -321,7 +321,7 @@ for (const outcome of ['unrelated task ends', 'terminal reused', 'platform dispo
 }
 
 test('cleanup waits for every pending native start and ignores unrelated task-end events', async t => {
-  const { tasks, platform } = setup();
+  const { tasks, platform } = await setup();
   t.after(() => platform.dispose());
   const { execution, running } = await launch(tasks, platform, 101);
   const own = terminal(tasks, 101);
@@ -341,7 +341,7 @@ test('cleanup waits for every pending native start and ignores unrelated task-en
 });
 
 test('a shared pid during interleaved startup is still ambiguous', async t => {
-  const { tasks, platform } = setup();
+  const { tasks, platform } = await setup();
   t.after(() => platform.dispose());
   const starting = platform.runProcess(REQUEST);
   const execution = {};
@@ -358,7 +358,7 @@ test('a shared pid during interleaved startup is still ambiguous', async t => {
 
 for (const scenario of ['missing start pid', 'missing terminal pid', 'ambiguous pid', 'reused before launch', 'reused after exit', 'reuse before next pid', 'closed', 'pid changed']) {
   test(`${scenario} leaves the terminal open`, async t => {
-    const { tasks, platform } = setup();
+    const { tasks, platform } = await setup();
     t.after(() => platform.dispose());
     const reused = scenario === 'reused before launch' ? terminal(tasks, 101) : undefined;
     const { execution, running } = await launch(tasks, platform, scenario === 'missing start pid' ? undefined : 101);
@@ -378,7 +378,7 @@ for (const scenario of ['missing start pid', 'missing terminal pid', 'ambiguous 
 }
 
 test('start and exit before executeTask resolves still establish identity by pid', async t => {
-  const { tasks, platform } = setup();
+  const { tasks, platform } = await setup();
   t.after(() => platform.dispose());
   const starting = platform.runProcess(REQUEST);
   const execution = {};
@@ -393,14 +393,14 @@ test('start and exit before executeTask resolves still establish identity by pid
 });
 
 test('restart without fresh identity leaves the old terminal open', async t => {
-  const { tasks, platform } = setup();
+  const { tasks, platform } = await setup();
   const { execution, running } = await launch(tasks, platform, 101);
   let resolvePid;
   const own = terminal(tasks, new Promise(resolve => { resolvePid = resolve; }));
   tasks.end(execution, 0);
   running.closeAfterSuccess();
   platform.dispose();
-  const restarted = new VsCodePlatform({ workspaceState: memoryStore(), globalState: memoryStore(), globalStorageUri: {} });
+  const restarted = await VsCodePlatform.create({ workspaceState: memoryStore(), globalState: memoryStore(), globalStorageUri: {} });
   t.after(() => restarted.dispose());
   tasks.end(execution, 0);
   resolvePid(101);
@@ -411,7 +411,7 @@ test('restart without fresh identity leaves the old terminal open', async t => {
 });
 
 test('Windows executable and cwd paths pass through unchanged while matching by pid', async t => {
-  const { tasks, platform } = setup();
+  const { tasks, platform } = await setup();
   t.after(() => platform.dispose());
   const request = { ...REQUEST, executable: path.win32.join('C:\\', 'Program Files', 'nodejs', 'node.exe'), cwd: path.win32.join('C:\\', 'work', 'my project') };
   const starting = platform.runProcess(request);
@@ -436,7 +436,7 @@ test('Windows executable and cwd paths pass through unchanged while matching by 
 test('cancellation keeps the matched terminal even when the process exits zero', async t => {
   const cwd = await mkdtemp(path.join(tmpdir(), 'packageawy-cancelled-terminal-'));
   t.after(() => rm(cwd, { recursive: true, force: true }));
-  const { tasks, platform } = setup();
+  const { tasks, platform } = await setup();
   t.after(() => platform.dispose());
   const abort = new AbortController();
   let own;
@@ -457,7 +457,7 @@ test('cancellation keeps the matched terminal even when the process exits zero',
 });
 
 test('reuse while pid lookup is pending prevents a delayed close', async t => {
-  const { tasks, platform } = setup();
+  const { tasks, platform } = await setup();
   t.after(() => platform.dispose());
   const { execution, running } = await launch(tasks, platform, 101);
   let resolvePid;
@@ -505,7 +505,7 @@ function trackTimers(t) {
 }
 
 test('an exit before executeTask resolves is reported to a later subscriber, never synchronously', async () => {
-  const { tasks, platform } = setup();
+  const { tasks, platform } = await setup();
   const starting = platform.runProcess(REQUEST);
   const execution = {};
   tasks.end(execution, 0);
@@ -519,7 +519,7 @@ test('an exit before executeTask resolves is reported to a later subscriber, nev
 });
 
 test('an exit between startup and subscription is reported', async () => {
-  const { tasks, platform } = setup();
+  const { tasks, platform } = await setup();
   const starting = platform.runProcess(REQUEST);
   const execution = {};
   tasks.starts[0].resolve(execution);
@@ -533,7 +533,7 @@ test('an exit between startup and subscription is reported', async () => {
 });
 
 test('an exit after subscription is reported once', async () => {
-  const { tasks, platform } = setup();
+  const { tasks, platform } = await setup();
   const starting = platform.runProcess(REQUEST);
   const execution = {};
   tasks.starts[0].resolve(execution);
@@ -544,7 +544,7 @@ test('an exit after subscription is reported once', async () => {
 });
 
 test('another task ending while startup is pending is ignored', async () => {
-  const { tasks, platform } = setup();
+  const { tasks, platform } = await setup();
   const starting = platform.runProcess(REQUEST);
   const execution = {};
   tasks.end({}, 1);
@@ -558,7 +558,7 @@ test('another task ending while startup is pending is ignored', async () => {
 });
 
 test('two runs with identical definitions each get only their own exit', async () => {
-  const { tasks, platform } = setup();
+  const { tasks, platform } = await setup();
   const firstStarting = platform.runProcess(REQUEST);
   const secondStarting = platform.runProcess(REQUEST);
   const firstExecution = {};
@@ -576,7 +576,7 @@ test('two runs with identical definitions each get only their own exit', async (
 });
 
 test('duplicate end events notify once, and the first one wins', async () => {
-  const { tasks, platform } = setup();
+  const { tasks, platform } = await setup();
   const starting = platform.runProcess(REQUEST);
   const execution = {};
   tasks.end(execution, 1);
@@ -598,7 +598,7 @@ test('duplicate end events notify once, and the first one wins', async () => {
 });
 
 test('an exit without a code and a non-zero code are both reported as they are', async () => {
-  const { tasks, platform } = setup();
+  const { tasks, platform } = await setup();
   const firstStarting = platform.runProcess(REQUEST);
   const withoutCode = {};
   tasks.end(withoutCode, undefined);
@@ -616,7 +616,7 @@ test('an exit without a code and a non-zero code are both reported as they are',
 });
 
 test('several subscribers, before and after the exit, are each told once', async () => {
-  const { tasks, platform } = setup();
+  const { tasks, platform } = await setup();
   const starting = platform.runProcess(REQUEST);
   const execution = {};
   tasks.starts[0].resolve(execution);
@@ -634,7 +634,7 @@ test('several subscribers, before and after the exit, are each told once', async
 
 test('a subscriber disposed before its exit or replay is not called', async (t) => {
   const timers = trackTimers(t);
-  const { tasks, platform } = setup();
+  const { tasks, platform } = await setup();
   const starting = platform.runProcess(REQUEST);
   const execution = {};
   tasks.starts[0].resolve(execution);
@@ -653,7 +653,7 @@ test('a subscriber disposed before its exit or replay is not called', async (t) 
 });
 
 test('a startup that throws or rejects removes the listener and passes the error on', async () => {
-  const { tasks, platform } = setup();
+  const { tasks, platform } = await setup();
   const listening = [];
   tasks.executeTask = () => {
     listening.push(tasks.native.size);
@@ -673,7 +673,7 @@ test('a startup that throws or rejects removes the listener and passes the error
 
 test('disposing the platform during startup reports an unknown result after startup resolves', async (t) => {
   const timers = trackTimers(t);
-  const { tasks, platform } = setup();
+  const { tasks, platform } = await setup();
   const starting = platform.runProcess(REQUEST);
   const execution = {};
   tasks.end(execution, 0);
@@ -690,7 +690,7 @@ test('disposing the platform during startup reports an unknown result after star
 
 test('disposing the platform after startup reports a lost result to attached listeners', async (t) => {
   const timers = trackTimers(t);
-  const { tasks, platform } = setup();
+  const { tasks, platform } = await setup();
   const starting = platform.runProcess(REQUEST);
   const execution = {};
   tasks.starts[0].resolve(execution);
@@ -708,7 +708,7 @@ test('disposing the platform after startup reports a lost result to attached lis
 
 test('disposing the platform settles a queued replay as unknown', async (t) => {
   const timers = trackTimers(t);
-  const { tasks, platform } = setup();
+  const { tasks, platform } = await setup();
   const starting = platform.runProcess(REQUEST);
   const execution = {};
   tasks.starts[0].resolve(execution);
@@ -724,7 +724,7 @@ test('disposing the platform settles a queued replay as unknown', async (t) => {
 });
 
 test('a subscriber that disposes the platform settles the remaining ones as unknown', async () => {
-  const { tasks, platform } = setup();
+  const { tasks, platform } = await setup();
   const starting = platform.runProcess(REQUEST);
   const execution = {};
   tasks.starts[0].resolve(execution);
@@ -742,7 +742,7 @@ test('a subscriber that disposes the platform settles the remaining ones as unkn
 
 test('a fresh subscription after disposal reports loss of observation', async (t) => {
   const timers = trackTimers(t);
-  const { tasks, platform } = setup();
+  const { tasks, platform } = await setup();
   const starting = platform.runProcess(REQUEST);
   const execution = {};
   tasks.starts[0].resolve(execution);
@@ -785,7 +785,7 @@ test('an install that exits before VS Code says it started still settles the cha
   await writeFile(manifestPath, MANIFEST);
   await writeFile(lockfilePath, lockfile(true));
 
-  const { tasks, platform } = setup();
+  const { tasks, platform } = await setup();
   // The package manager does its work and exits before executeTask resolves.
   let own;
   tasks.executeTask = async () => {
@@ -859,14 +859,14 @@ test('an install that exits before VS Code says it started still settles the cha
   platform.dispose();
 });
 
-test('VS Code drops recovery watcher events before invoking invalidation callbacks', () => {
+test('VS Code drops recovery watcher events before invoking invalidation callbacks', async () => {
   const callbacks = [];
   vscode.RelativePattern = class {};
   vscode.Uri.file = fsPath => ({ fsPath });
   vscode.workspace.createFileSystemWatcher = () => ({
     onDidChange: listener => callbacks.push(listener), onDidCreate: listener => callbacks.push(listener), onDidDelete: listener => callbacks.push(listener), dispose() {},
   });
-  const { platform } = setup();
+  const { platform } = await setup();
   const changed = [];
   platform.watchFiles('/work', '**/*', file => changed.push(file));
   for (const listener of callbacks) {
@@ -880,7 +880,7 @@ test('VS Code drops recovery watcher events before invoking invalidation callbac
 
 test('disposal with an early-exit replay pending settles the real execution and owner as unknown', async t => {
   const project = await makeProject(t);
-  const { tasks, platform } = setup();
+  const { tasks, platform } = await setup();
   const locks = new ProjectMutationLocks();
   tasks.executeTask = async () => { const execution = {}; tasks.end(execution, 0); return execution; };
   const f = makeCoordinator(project, { mutationLocks: locks, mutationRoot: () => project.root,
@@ -906,7 +906,7 @@ test('disposal with an early-exit replay pending settles the real execution and 
 
 for (const lateReply of ['resolve', 'reject']) test(`pending VS Code startup disposal settles the owner before a late ${lateReply}`, async t => {
   const project = await makeProject(t);
-  const { tasks, platform } = setup();
+  const { tasks, platform } = await setup();
   t.after(() => platform.dispose());
   const locks = new ProjectMutationLocks();
   let reached;
@@ -948,7 +948,7 @@ for (const lateReply of ['resolve', 'reject']) test(`pending VS Code startup dis
 });
 
 for (const paths of [path.posix, path.win32]) test(`failed task reveal uses its exact terminal with ${paths.sep === '/' ? 'POSIX' : 'Windows'} paths`, async t => {
-  const { tasks, platform } = setup(); t.after(() => platform.dispose());
+  const { tasks, platform } = await setup(); t.after(() => platform.dispose());
   const cwd = paths.join(paths.sep === '/' ? paths.resolve('fixture') : 'C:\\work tree', 'app');
   const starting = platform.runProcess({ ...REQUEST, cwd, executable: paths.join(cwd, 'node') });
   const execution = {}; tasks.start(execution, 880); tasks.starts.at(-1).resolve(execution);
@@ -961,7 +961,7 @@ for (const paths of [path.posix, path.win32]) test(`failed task reveal uses its 
   tasks.close(own); assert.equal(await running.reveal(), false); assert.equal(shown, 1);
 });
 test('terminal reveal refuses a reused console and pending ownership changes', async t => {
-  const { tasks, platform } = setup(); t.after(() => platform.dispose());
+  const { tasks, platform } = await setup(); t.after(() => platform.dispose());
   const { execution, running } = await launch(tasks, platform, 801);
   const own = terminal(tasks, 801); own.show = () => assert.fail('ownership changed');
   tasks.end(execution, 1); await settle();
@@ -978,7 +978,7 @@ function assertNoTaskSubscriptions(tasks) {
 }
 
 test('completed released runs retire without accumulating task runs or subscriptions', async t => {
-  const { tasks, platform } = setup();
+  const { tasks, platform } = await setup();
   t.after(() => platform.dispose());
   for (let index = 0; index < 100; index += 1) {
     const { execution, running } = await launch(tasks, platform);
@@ -994,7 +994,7 @@ test('completed released runs retire without accumulating task runs or subscript
 });
 
 for (const lateSubscription of [false, true]) test(`release before exit keeps observation with a ${lateSubscription ? 'late' : 'live'} subscription`, async t => {
-  const { tasks, platform } = setup();
+  const { tasks, platform } = await setup();
   t.after(() => platform.dispose());
   const { execution, running } = await launch(tasks, platform);
   running.release();
@@ -1011,7 +1011,7 @@ for (const lateSubscription of [false, true]) test(`release before exit keeps ob
 });
 
 test('release inside exit delivery retains the run until every listener returns', async t => {
-  const { tasks, platform } = setup();
+  const { tasks, platform } = await setup();
   t.after(() => platform.dispose());
   const { execution, running } = await launch(tasks, platform);
   const calls = [];
@@ -1031,7 +1031,7 @@ test('release inside exit delivery retains the run until every listener returns'
 });
 
 test('release during exit delivery still lets teardown settle the remaining listener as unknown', async () => {
-  const { tasks, platform } = setup();
+  const { tasks, platform } = await setup();
   const { execution, running } = await launch(tasks, platform);
   running.onDidExit(() => { running.release(); platform.dispose(); });
   const { calls } = record(running);
@@ -1042,7 +1042,7 @@ test('release during exit delivery still lets teardown settle the remaining list
 });
 
 for (const teardown of [false, true]) test(`a retired run with a queued replay is tracked until ${teardown ? 'teardown' : 'delivery'}`, async t => {
-  const { tasks, platform } = setup();
+  const { tasks, platform } = await setup();
   t.after(() => platform.dispose());
   const { execution, running } = await launch(tasks, platform);
   tasks.end(execution, 0);
@@ -1060,7 +1060,7 @@ for (const teardown of [false, true]) test(`a retired run with a queued replay i
 
 test('cancelling the final replay retires a released run and a later subscription observes teardown', async t => {
   const timers = trackTimers(t);
-  const { tasks, platform } = setup();
+  const { tasks, platform } = await setup();
   const { execution, running } = await launch(tasks, platform);
   tasks.end(execution, 0);
   running.release();
@@ -1078,7 +1078,7 @@ test('cancelling the final replay retires a released run and a later subscriptio
 });
 
 test('an async success close keeps a released run tracked until the close finishes', async t => {
-  const { tasks, platform } = setup();
+  const { tasks, platform } = await setup();
   t.after(() => platform.dispose());
   const { execution, running } = await launch(tasks, platform, 101);
   let resolvePid;
@@ -1097,7 +1097,7 @@ test('an async success close keeps a released run tracked until the close finish
 });
 
 for (const release of ['closed console', 'unknown exit']) test(`${release} releases tracking without an explicit release call`, async t => {
-  const { tasks, platform } = setup();
+  const { tasks, platform } = await setup();
   t.after(() => platform.dispose());
   const { execution, running } = await launch(tasks, platform, 101);
   const own = terminal(tasks, 101);
@@ -1111,7 +1111,7 @@ for (const release of ['closed console', 'unknown exit']) test(`${release} relea
 });
 
 test('rejected launches leave no retained run or subscriptions', async t => {
-  const { tasks, platform } = setup();
+  const { tasks, platform } = await setup();
   t.after(() => platform.dispose());
   for (const synchronous of [false, true]) {
     tasks.executeTask = () => {
@@ -1125,7 +1125,7 @@ test('rejected launches leave no retained run or subscriptions', async t => {
 });
 
 test('successful verification records completion before closing and retiring its run', async t => {
-  const { tasks, platform } = setup();
+  const { tasks, platform } = await setup();
   t.after(() => platform.dispose());
   let own;
   tasks.executeTask = async () => {
@@ -1162,7 +1162,7 @@ test('successful verification records completion before closing and retiring its
 });
 
 test('failed verification retains at most 64 task runs and releases them with the session', async t => {
-  const { tasks, platform } = setup();
+  const { tasks, platform } = await setup();
   t.after(() => platform.dispose());
   let pid = 100;
   tasks.executeTask = async () => {

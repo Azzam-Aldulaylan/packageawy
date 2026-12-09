@@ -2,7 +2,7 @@ import { fileWatchMatcher, type FileWatchFilter, type FileWatcher } from '../fil
 /** HostPlatform on the VS Code extension API. */
 
 import { isRecoveryPath } from '../../../core/workspace/scan.js';
-import { readFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { readFileChunks } from '../fileChunks.js';
 
 import * as vscode from 'vscode';
@@ -208,17 +208,22 @@ export class VsCodePlatform implements HostPlatform {
   readonly globalState: KeyValueStore;
   readonly cacheStore: KeyValueStore;
 
-  constructor(context: Pick<vscode.ExtensionContext, 'workspaceState' | 'globalState' | 'globalStorageUri'>) {
+  private constructor(context: Pick<vscode.ExtensionContext, 'workspaceState' | 'globalState'>, cacheStore: KeyValueStore) {
     this.workspaceState = context.workspaceState;
     this.globalState = context.globalState;
+    this.cacheStore = cacheStore;
+  }
+
+  static async create(context: Pick<vscode.ExtensionContext, 'workspaceState' | 'globalState' | 'globalStorageUri'>): Promise<VsCodePlatform> {
     // Registry responses live in files under the extension's global storage
     // folder, not in global state, which VS Code loads as one value.
     // When that folder cannot be written, the cache stays in global state.
-    const cache = createCacheStore(vscode.Uri.joinPath(context.globalStorageUri, 'cache').fsPath, context.globalState);
-    this.cacheStore = cache.store;
+    const cache = await createCacheStore(vscode.Uri.joinPath(context.globalStorageUri, 'cache').fsPath,
+      context.globalState, [REGISTRY_CACHE_STORAGE_KEY]);
     if (cache.fileBacked) {
-      migrateStoreKeys(context.globalState, this.cacheStore, [REGISTRY_CACHE_STORAGE_KEY]).catch(() => undefined);
+      await migrateStoreKeys(context.globalState, cache.store, [REGISTRY_CACHE_STORAGE_KEY]).catch(() => undefined);
     }
+    return new VsCodePlatform(context, cache.store);
   }
 
   log(line: string): void {
@@ -456,15 +461,15 @@ export class VsCodePlatform implements HostPlatform {
       );
       return;
     }
-    openScopedSettings(
+    fireAndForget(openScopedSettings(
       {
         inspect: (resource) => vscode.workspace.getConfiguration(SETTINGS_SECTION, vscode.Uri.file(resource)).inspect(key),
         // A .code-workspace file means separate workspace and folder settings.
         multiRoot: vscode.workspace.workspaceFile !== undefined,
         workspaceFolderFor: (resource) => vscode.workspace.getWorkspaceFolder(vscode.Uri.file(resource))?.uri.fsPath,
-        readFile: (filePath) => {
+        readFile: async (filePath) => {
           try {
-            return readFileSync(filePath, 'utf8');
+            return await readFile(filePath, 'utf8');
           } catch {
             return undefined;
           }
@@ -476,6 +481,6 @@ export class VsCodePlatform implements HostPlatform {
       },
       fullKey,
       resourcePath
-    );
+    ), this.reportEditorActionFailure('open-settings'));
   }
 }
