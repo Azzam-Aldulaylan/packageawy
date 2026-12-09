@@ -23,7 +23,7 @@ interface ReaderOptions {
   metrics: WorkspaceFileReadMetrics;
   containedPath(absolutePath: string): Promise<string | null>;
   consumeScript(absolutePath: string, filePath: string, text: string, canonical: string): void;
-  recordFile(absolutePath: string): void;
+  recordFile(absolutePath: string): void | Promise<void>;
 }
 
 const validPackage = (name: string): boolean => /^(?:@[\w.-]+\/)?[\w.-]+$/.test(name) && !name.startsWith('.');
@@ -155,8 +155,8 @@ export class StylesheetReader {
   private async localContent(job: StyleJob, contained: string, candidate: string): Promise<{ text: string | null; unread: boolean }> {
     // Absence affects resolution too: a new preferred candidate can replace a
     // fallback. Record every spelling before stat or a cached miss is returned.
-    this.options.recordFile(candidate);
-    this.options.recordFile(contained);
+    await this.options.recordFile(candidate);
+    await this.options.recordFile(contained);
     const cached = this.read.get(contained);
     if (cached !== undefined) return cached;
     let content: { text: string | null; unread: boolean };
@@ -170,7 +170,7 @@ export class StylesheetReader {
       if (stat.size > 2 * 1024 * 1024) content = { text: null, unread: true };
       else {
         const bytes = await this.options.platform.readFile(contained);
-        this.options.recordFile(contained);
+        await this.options.recordFile(contained);
         this.options.metrics.onRead?.(bytes.byteLength);
         content = { text: Buffer.from(bytes).toString('utf8'), unread: false };
       }
@@ -230,14 +230,14 @@ export class StylesheetReader {
 
   private async localPrefixExists(job: StyleJob, packageName: string): Promise<boolean> {
     const absolutePath = path.resolve(path.dirname(job.absolutePath), packageName);
-    this.options.recordFile(absolutePath);
+    await this.options.recordFile(absolutePath);
     const cached = this.localPrefixes.get(absolutePath);
     if (cached !== undefined) return cached;
     let exists = true;
     try {
       const target = await this.options.containedPath(absolutePath);
       if (target !== null) {
-        this.options.recordFile(target);
+        await this.options.recordFile(target);
         this.options.metrics.onStat?.();
         await this.options.platform.statFile(target);
       }
@@ -256,7 +256,7 @@ export class StylesheetReader {
     const owners = new Set<string>();
     for (const file of files) {
       try {
-        this.options.recordFile(file);
+        await this.options.recordFile(file);
         this.options.metrics.onStat?.();
         await this.options.platform.statFile(file);
         const canonical = await canonicalPath(file);

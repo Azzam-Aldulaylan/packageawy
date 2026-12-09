@@ -105,7 +105,7 @@ export async function collectProjectCompatibilityEvidence(input: {
       items: files,
       read: async ({ absolutePath }) => {
         const target = await canonicalPath(absolutePath);
-        evidenceFiles.record(absolutePath);
+        await evidenceFiles.record(absolutePath);
         if (target !== path.resolve(canonicalProject, path.relative(projectRoot, absolutePath))) {
           scanLimitations.add('project-source-import-scan-incomplete');
         }

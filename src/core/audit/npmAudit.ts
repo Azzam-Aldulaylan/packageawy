@@ -29,7 +29,7 @@
  */
 
 import { spawn } from 'node:child_process';
-import { statSync } from 'node:fs';
+import { stat } from 'node:fs/promises';
 
 import semver from 'semver';
 import { terminateProcessTree } from '../async/processTree.js';
@@ -108,7 +108,8 @@ export class NodeAuditRunner implements AuditRunner {
   constructor(private readonly options: NodeAuditRunnerOptions = {}) {}
 
   run(cwd: string, signal?: AbortSignal): Promise<{ stdout: string; exitCode: number | null }> {
-    return new Promise((resolve, reject) => {
+    let spawnFailure: Error | undefined;
+    return new Promise<{ stdout: string; exitCode: number | null }>((resolve, reject) => {
       const abortError = (): Error =>
         Object.assign(new Error('npm audit was cancelled.'), { name: 'AbortError' });
       if (signal?.aborted) {
@@ -196,9 +197,9 @@ export class NodeAuditRunner implements AuditRunner {
       // rejection. A non-zero exit is the expected outcome. See trap 1 above.
       child.on('error', (error) => {
         if (child.pid === undefined) {
-          const spawnFailure = classifySpawnFailure(error, cwd);
-          failure ??= spawnFailure;
-          settleWithFailure(spawnFailure);
+          spawnFailure = error;
+          failure ??= error;
+          settleWithFailure(error);
           return;
         }
         failure ??= error;
@@ -215,6 +216,11 @@ export class NodeAuditRunner implements AuditRunner {
         cleanup();
         resolve({ stdout: Buffer.concat(stdoutChunks).toString('utf8'), exitCode });
       });
+    }).catch(async (error: unknown) => {
+      // Settle the child and remove timers/listeners before awaiting the disk:
+      // a close or abort while classifying must not replace a spawn failure.
+      throw error === spawnFailure && spawnFailure !== undefined
+        ? await classifySpawnFailure(spawnFailure, cwd) : error;
     });
   }
 }
@@ -242,18 +248,18 @@ export class AuditUnavailableError extends Error {
  * tells them apart, and telling a user npm is missing when it is the project
  * folder that vanished would send them to reinstall the wrong thing.
  */
-function classifySpawnFailure(error: Error, cwd: string): AuditUnavailableError {
+async function classifySpawnFailure(error: Error, cwd: string): Promise<AuditUnavailableError> {
   const code = (error as NodeJS.ErrnoException).code;
-  const npmMissing = code === 'ENOENT' && isDirectory(cwd);
+  const npmMissing = code === 'ENOENT' && await isDirectory(cwd);
   return new AuditUnavailableError(
     npmMissing ? 'npm could not be started for npm audit.' : 'npm audit could not be started.',
     npmMissing ? 'npm-not-found' : 'failed'
   );
 }
 
-function isDirectory(dir: string): boolean {
+async function isDirectory(dir: string): Promise<boolean> {
   try {
-    return statSync(dir).isDirectory();
+    return (await stat(dir)).isDirectory();
   } catch {
     return false;
   }

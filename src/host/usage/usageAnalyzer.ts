@@ -215,7 +215,7 @@ export async function analyzeDependencyUsage(
       // Discovery can return symlinks too, so enforce the same authority before every read.
       const target = await containedPath(absolutePath);
       if (target !== null) {
-        evidenceFiles.record(absolutePath);
+        await evidenceFiles.record(absolutePath);
         if (source) checkSourceIdentity(absolutePath, target);
       }
       return target === null ? null : readTextFileCapped(options.platform, target, readMetrics);
@@ -252,7 +252,7 @@ export async function analyzeDependencyUsage(
   for (const file of files.filter((entry) => STYLESHEET_EXTENSION.test(entry.filePath))) {
     if (options.token.isCancellationRequested) break;
     const target = await containedPath(file.absolutePath);
-    if (target !== null) evidenceFiles.record(file.absolutePath);
+    if (target !== null) await evidenceFiles.record(file.absolutePath);
     const text = target === null ? null : await readTextFileCapped(options.platform, target, readMetrics);
     const dialect = styleDialect(file.filePath) ?? 'css';
     if (text === null) {
@@ -275,7 +275,7 @@ export async function analyzeDependencyUsage(
       continue;
     }
     if (scannedPaths.has(absolutePath)) continue;
-    evidenceFiles.record(absolutePath);
+    await evidenceFiles.record(absolutePath);
     checkSourceIdentity(absolutePath, target);
     const text = await readTextFileCapped(options.platform, target, readMetrics);
     const filePath = relativeToFolder(options.folder, absolutePath);

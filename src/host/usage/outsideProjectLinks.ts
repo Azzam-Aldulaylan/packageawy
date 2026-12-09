@@ -107,7 +107,7 @@ export class OutsideProjectLinks {
     private readonly projectRoot: string,
     private readonly canonicalProject: string | null,
     /** Files and folders this check read, so changing them invalidates the result. */
-    private readonly recordFile: (file: string) => void = () => {},
+    private readonly recordFile: (file: string) => void | Promise<void> = () => {},
     private readonly io?: OutsideConfigFileSystem,
     private readonly limits?: OutsideConfigLimits
   ) {}
@@ -190,7 +190,7 @@ export class OutsideProjectLinks {
           }
           if (relatePaths(this.canonicalProject, target) !== 'outside') continue;
           this.links.push(candidate);
-          this.recordFile(candidate);
+          await this.recordFile(candidate);
           const name = candidates.get(candidate);
           if (name !== undefined) this.names.add(name);
           await this.addDestination(candidate, target);
@@ -237,7 +237,7 @@ export class OutsideProjectLinks {
       const file = queue.shift() as string;
       if (seen.has(file)) continue;
       seen.add(file);
-      this.recordFile(file);
+      await this.recordFile(file);
       const text = await this.reader.file(file);
       if (text === null) continue;
       const parsed = this.checkJson(text);
@@ -294,7 +294,7 @@ export class OutsideProjectLinks {
     const exact = path.join(directory, 'node_modules', value);
     for (const candidate of [exact, `${exact}.json`, path.join(exact, 'tsconfig.json')]) {
       this.reader.check();
-      this.recordFile(candidate);
+      await this.recordFile(candidate);
       await this.reader.file(candidate);
     }
     return await this.packageJsonFiles(path.join(directory, 'node_modules', name)) ?? [];
@@ -313,7 +313,7 @@ export class OutsideProjectLinks {
     const found: string[] = [];
     const visit = async (directory: string, depth: number): Promise<void> => {
       this.reader.check();
-      this.recordFile(directory);
+      await this.recordFile(directory);
       const entries = await this.reader.directory(directory, depth);
       if (entries === null) return;
       for (const entry of entries) {

@@ -27,7 +27,7 @@ export interface PackageawyIntegrationTestApi {
   runProcessForTest(request: ProcessRequest): Promise<RunningProcess>;
 }
 
-export function activate(context: vscode.ExtensionContext): void | PackageawyIntegrationTestApi {
+export async function activate(context: vscode.ExtensionContext): Promise<void | PackageawyIntegrationTestApi> {
   const performanceEnabled = vscode.workspace
     .getConfiguration('packageawy')
     .get<boolean>('debug.performance', false);
@@ -43,7 +43,7 @@ export function activate(context: vscode.ExtensionContext): void | PackageawyInt
     return;
   }
 
-  const platform = new VsCodePlatform(context);
+  const platform = await VsCodePlatform.create(context);
   context.subscriptions.push(platform);
   context.subscriptions.push(
     vscode.commands.registerCommand('packageawy.showLog', () => {

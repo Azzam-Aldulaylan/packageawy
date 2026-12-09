@@ -18,7 +18,7 @@ export class LocalImportCoverage {
     private readonly maxFiles: number,
     private readonly token: CancellationToken,
     private readonly scannedPaths: ReadonlySet<string>,
-    private readonly recordFile: (file: string) => void = () => {},
+    private readonly recordFile: (file: string) => void | Promise<void> = () => {},
   ) {}
 
   async complete(): Promise<boolean> {
@@ -31,7 +31,7 @@ export class LocalImportCoverage {
       const visit = async (directory: string): Promise<boolean> => {
         if (this.token.isCancellationRequested || ++count > this.maxFiles) return false;
         // Missing/excluded prefixes are still inputs to the loader's proof.
-        this.recordFile(directory);
+        await this.recordFile(directory);
         const canonical = await canonicalPath(directory);
         if (relatePaths(root, canonical) === 'outside' ||
             isExcluded(path.relative(root, directory).split(path.sep).join('/') + '/_') ||
@@ -63,7 +63,7 @@ export class LocalImportCoverage {
           // Bulk loaders can select data, which source discovery does not read.
           // Validate JSON explicitly: it cannot execute a hidden package loader.
           if (!/\.json$/i.test(file)) return false;
-          this.recordFile(target);
+          await this.recordFile(target);
           const text = await readTextFileCapped(this.platform, target);
           if (text === null) return false;
           JSON.parse(text);

@@ -4,21 +4,21 @@
  * would otherwise bloat the editor's global state, which VS Code loads and
  * saves as a single value.
  *
- * `get` is synchronous, as `KeyValueStore` requires: each file is read once,
- * on first access, and then served from memory. `update` changes the
- * in-memory value at once and writes the file in the background, one write
+ * `get` is synchronous, as `KeyValueStore` requires: known keys are loaded
+ * asynchronously before exposing the store, then served from memory.
+ * Like the old first-read cache, external file edits are not observed during
+ * a session; `update` replaces the cached value, including cached misses.
+ * `update` changes the in-memory value at once and writes the file in the
+ * background, one write
  * at a time per key, through a temporary file and a rename so a crash never
  * leaves half a file behind. A missing, unreadable, or corrupt file reads as
  * `undefined`. Callers validate what they read anyway.
  */
 
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import * as path from 'node:path';
 
 import type { KeyValueStore } from '../../core/cache/keyValueStore.js';
-
-const NOT_LOADED = Symbol('not-loaded');
 
 function fileNameFor(key: string): string {
   return `${encodeURIComponent(key)}.json`;
@@ -28,19 +28,26 @@ export class FileKeyValueStore implements KeyValueStore {
   private readonly values = new Map<string, unknown>();
   private readonly writes = new Map<string, Promise<void>>();
 
-  constructor(private readonly directory: string) {}
+  private constructor(private readonly directory: string) {}
 
-  get(key: string): unknown {
-    const cached = this.values.has(key) ? this.values.get(key) : NOT_LOADED;
-    if (cached !== NOT_LOADED) return cached;
-    let value: unknown;
-    try {
-      value = JSON.parse(readFileSync(this.filePath(key), 'utf8'));
-    } catch {
-      value = undefined;
+  /** Load every persisted key the consumer will read before its synchronous hydration. */
+  static async open(directory: string, keys: readonly string[]): Promise<FileKeyValueStore> {
+    const store = new FileKeyValueStore(directory);
+    for (const key of new Set(keys)) {
+      let value: unknown;
+      try {
+        value = JSON.parse(await readFile(store.filePath(key), 'utf8'));
+      } catch {
+        value = undefined;
+      }
+      store.values.set(key, value);
     }
-    this.values.set(key, value);
-    return value;
+    return store;
+  }
+
+  /** Memory only: persisted keys must have been included in `open`. */
+  get(key: string): unknown {
+    return this.values.get(key);
   }
 
   /**
@@ -78,16 +85,17 @@ export class FileKeyValueStore implements KeyValueStore {
  * `fallback` (global state), so a read-only or full disk keeps the cache
  * where it already was.
  */
-export function createCacheStore(
+export async function createCacheStore(
   directory: string,
-  fallback: KeyValueStore
-): { store: KeyValueStore; fileBacked: boolean } {
+  fallback: KeyValueStore,
+  keys: readonly string[]
+): Promise<{ store: KeyValueStore; fileBacked: boolean }> {
   try {
-    mkdirSync(directory, { recursive: true });
+    await mkdir(directory, { recursive: true });
     const probe = path.join(directory, `.write-check.${process.pid}`);
-    writeFileSync(probe, '');
-    rmSync(probe, { force: true });
-    return { store: new FileKeyValueStore(directory), fileBacked: true };
+    await writeFile(probe, '');
+    await rm(probe, { force: true });
+    return { store: await FileKeyValueStore.open(directory, keys), fileBacked: true };
   } catch {
     return { store: fallback, fileBacked: false };
   }

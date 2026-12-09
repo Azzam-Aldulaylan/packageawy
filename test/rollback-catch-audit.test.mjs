@@ -44,7 +44,9 @@ test('the audited modules cannot acquire an unclassified catch', () => {
   for (const [id, handler] of handlers) {
     if (catchTable.some(row => row.id === id)) continue;
     // Check exclusion by ancestry text because TypeScript SyntaxKind numbers can change.
-    let excludedHandler = false;
+    // Cache bootstrap moved from the exempt constructor to an awaited factory;
+    // it still only migrates cache values, without owning a project mutation.
+    let excludedHandler = id.startsWith('platform/vscode/vsCodePlatform.ts#') && handler.func === 'create';
     for (let ancestor = handler.node.parent; ancestor; ancestor = ancestor.parent) {
       if (ts.isConstructorDeclaration(ancestor) || ancestor.name && excluded.has(ancestor.name.getText())) excludedHandler = true;
     }

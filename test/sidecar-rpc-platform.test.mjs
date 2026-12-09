@@ -573,11 +573,12 @@ test('source watch sends portable filters, updates evidence paths, and accepts d
   assert.ok(registration.filter.include.includes('**/*.tsx'));
   assert.ok(registration.filter.excludeDirectories.includes('node_modules'));
   const scan = trackSourceEvidenceFiles(platform, folder.path, 'usage');
-  for (const relative of ['vendor/asset.svg', 'vendor/missing', 'vendor/missing.scss']) scan.record(file(relative));
+  for (const relative of ['vendor/asset.svg', 'vendor/missing', 'vendor/missing.scss']) await scan.record(file(relative));
   await tick();
-  const additions = client.notifications.find(r => r.method === 'files/watchPaths');
-  assert.equal(additions.params.replace, false);
-  assert.deepEqual(additions.params.paths.sort(), ['vendor/asset.svg', 'vendor/missing', 'vendor/missing.scss'].map(file).sort());
+  const additions = client.notifications.filter(r => r.method === 'files/watchPaths');
+  assert.ok(additions.length > 0);
+  assert.ok(additions.every(message => message.params.replace === false));
+  assert.deepEqual(additions.flatMap(message => message.params.paths).sort(), ['vendor/asset.svg', 'vendor/missing', 'vendor/missing.scss'].map(file).sort());
   const emit = paths => client.emit('files/didChange', { watchId: registration.watchId, paths });
   emit(['dist/debug.log', 'src/main.ts', 'src/main.ts', 'node_modules/pkg/index.js',
     'vendor/asset.svg', 'vendor/missing'].map(file));

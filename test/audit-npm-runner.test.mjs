@@ -9,6 +9,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import io from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -155,6 +156,32 @@ test('a missing project folder is a generic failure, not a missing npm', async (
   const error = await runner.run(missingDir).then(() => assert.fail('expected a rejection'), (e) => e);
   assert.equal(auditUnavailableReasonFor(error), 'failed');
 });
+
+test('spawn failure classification awaits stat without letting close or cancellation replace the failure', async t => {
+  let started;
+  const statStarted = new Promise(resolve => { started = resolve; });
+  let release;
+  t.mock.method(io, 'stat', () => { started(); return new Promise(resolve => { release = resolve; }); });
+  const controller = new AbortController();
+  const runner = new NodeAuditRunner({ spawnConfig: { command: path.join(tmpdir(), 'packageawy-no-such-npm') } });
+  let settled = false;
+  const running = runner.run(process.cwd(), controller.signal).catch(error => { settled = true; return error; });
+  await statStarted;
+  controller.abort();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(settled, false);
+  release({ isDirectory: () => true });
+  assert.equal(auditUnavailableReasonFor(await running), 'npm-not-found');
+});
+
+for (const error of [Object.assign(new Error('denied'), { code: 'EACCES' }), new TypeError('unexpected')]) {
+  test(`an unreadable audit working directory remains a generic failure (${error.name})`, async t => {
+    t.mock.method(io, 'stat', async () => { throw error; });
+    const runner = new NodeAuditRunner({ spawnConfig: { command: path.join(tmpdir(), 'packageawy-no-such-npm') } });
+    const failure = await runner.run(process.cwd()).catch(error => error);
+    assert.equal(auditUnavailableReasonFor(failure), 'failed');
+  });
+}
 
 test('audit failures are classified by kind, never by message text', async () => {
   await withTempDir(async (dir) => {

@@ -1,7 +1,7 @@
 /** Host-only input identities (including resolution misses) for the last and in-flight scans. */
 import * as path from 'node:path';
 import { isFsError } from '../expectedFsError.js';
-import { canonicalPathSync } from '../pathIdentity.js';
+import { canonicalPath, canonicalPathSync } from '../pathIdentity.js';
 import type { HostPlatform } from '../platform/hostPlatform.js';
 import { fileWatchMatcher } from '../platform/fileWatchFilter.js';
 import { USAGE_FILE_WATCH_FILTER, USAGE_FILE_WATCH_GLOB } from './workspaceFiles.js';
@@ -17,7 +17,7 @@ interface EvidenceRoot {
 }
 const projects = new WeakMap<HostPlatform, Map<string, EvidenceRoot>>();
 
-function evidencePath(file: string): string {
+function evidenceRootPath(file: string): string {
   try { return canonicalPathSync(file); }
   catch (cause) {
     if (!isFsError(cause)) throw cause;
@@ -32,7 +32,7 @@ function evidenceRoot(platform: HostPlatform, projectRoot: string): EvidenceRoot
   const existing = roots.get(lexical);
   if (existing !== undefined) return existing;
   // Canonicalize only on registration, never on the file-event hot path.
-  const canonical = evidencePath(projectRoot);
+  const canonical = evidenceRootPath(projectRoot);
   const root = roots.get(canonical) ?? { base: lexical, canonical, matcher: fileWatchMatcher(projectRoot, USAGE_FILE_WATCH_FILTER), scans: new Map(), listeners: new Set() };
   roots.set(lexical, root);
   roots.set(canonical, root);
@@ -45,7 +45,7 @@ function watchedPaths(root: EvidenceRoot): string[] {
 
 /** Keep old evidence watched until its replacement finishes; stale scans cannot replace newer ones. */
 export function trackSourceEvidenceFiles(platform: HostPlatform, projectRoot: string, kind: ScanKind): {
-  record(file: string): void;
+  record(file: string): Promise<void>;
   finish(publish?: boolean): void;
 } {
   const root = evidenceRoot(platform, projectRoot);
@@ -54,11 +54,22 @@ export function trackSourceEvidenceFiles(platform: HostPlatform, projectRoot: st
   const current = new Set<string>();
   evidence.current = current;
   return {
-    record: file => {
+    record: async file => {
       const added: string[] = [];
       // Record canonical targets and lexical links/misses, so delete/retarget
       // events need only an in-memory lookup, even inside node_modules.
-      const identities = new Set([evidencePath(file), path.resolve(file)]);
+      // Await registration before reading its evidence. Resolve afresh on each
+      // call so a deleted file or retargeted symlink never reuses an old identity.
+      let canonical: string;
+      try { canonical = await canonicalPath(file); }
+      catch (cause) {
+        if (!isFsError(cause)) throw cause;
+        canonical = path.resolve(file);
+      }
+      // A replacement may finish while realpath is pending. Its published
+      // membership must not be extended by this superseded registration.
+      if (evidence.current !== current) return;
+      const identities = new Set([canonical, path.resolve(file)]);
       for (const identity of [...identities]) {
         const relative = path.relative(root.canonical, identity);
         if (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)) {

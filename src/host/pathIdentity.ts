@@ -62,7 +62,11 @@ export async function canonicalPath(candidate: string, system: PathSystem = HOST
   }
 }
 
-/** Synchronous canonical spelling for the lock key, which is computed on synchronous paths. */
+/**
+ * Synchronous identity for atomic lock admission and first-time watcher-root
+ * registration. Per-file evidence registration uses canonicalPath instead;
+ * event filtering must never call this function.
+ */
 export function canonicalPathSync(candidate: string): string {
   const tail: string[] = [];
   let current = path.resolve(candidate);
