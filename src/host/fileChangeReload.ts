@@ -14,6 +14,7 @@
  */
 
 import type { DashboardController, MessageSink } from './dashboardController.js';
+import type { PeerResolutionPolicy } from '../core/registry/npmrc.js';
 import type { ResolvedRegistry } from '../core/types.js';
 import type { SelectedProjectInfo } from './webviewProtocol.js';
 import type { MutationTargetResolution } from './mutationTarget.js';
@@ -26,6 +27,7 @@ export interface ReloadedProject {
   registry: string;
   /** Full registry routing, including scoped overrides. */
   resolvedRegistry?: ResolvedRegistry;
+  peerPolicy: PeerResolutionPolicy;
   packageManager?: 'npm' | 'pnpm';
   importerId?: string;
   lockfileName?: 'package-lock.json' | 'npm-shrinkwrap.json' | 'pnpm-lock.yaml' | null;
@@ -106,6 +108,7 @@ export async function reloadControllerFromDisk<TCandidate>(
       lockfilePath: project.lockfilePath,
       registry: project.registry,
       resolvedRegistry,
+      peerPolicy: project.peerPolicy,
       packageManager: project.packageManager ?? 'npm',
       importerId: project.importerId ?? '.',
       lockfileName: project.lockfileName ?? null,

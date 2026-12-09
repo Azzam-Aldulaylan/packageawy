@@ -9,11 +9,16 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 
 import { DashboardController } from '../out/host/dashboardController.js';
 import { MemoryEtagStore } from '../out/core/registry/versions.js';
 import { PersistentProjectCacheStore } from '../out/core/cache/projectCacheStore.js';
 import { reloadControllerFromDisk } from '../out/host/fileChangeReload.js';
+import { discoverProjects, loadProject } from '../out/host/projectResolution.js';
+import { buildResolverArgs } from '../out/host/resolverVerifier.js';
 
 const REGISTRY = 'https://registry.npmjs.org';
 
@@ -68,7 +73,7 @@ const AFTER_LOCKFILE = JSON.stringify({
   },
 });
 
-function makeControllerAndStore(cacheKey) {
+function makeControllerAndStore(cacheKey, project = {}) {
   const projectCacheStore = new PersistentProjectCacheStore(fakeKeyValueStore());
   const controller = new DashboardController({
     root: '/tmp/project',
@@ -76,6 +81,7 @@ function makeControllerAndStore(cacheKey) {
     lockfileText: BEFORE_LOCKFILE,
     lockfilePath: '/tmp/project/package-lock.json',
     registry: REGISTRY,
+    ...project,
     httpClient: staticClient('1.6.0'),
     etagStore: new MemoryEtagStore(),
     projectInfo: { id: 'id:app', label: 'app', manifestPath: 'package.json' },
@@ -137,6 +143,59 @@ test('reloadControllerFromDisk actually replaces the controller snapshot, new ro
   // The persisted cache entry itself was overwritten with the fresh scan, not just the in-memory controller.
   const persisted = projectCacheStore.get(cacheKey);
   assert.equal(persisted.rows[0].current, '1.5.0');
+});
+
+test('a watched project .npmrc peer setting change reaches the controller policy after a file-change reload', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'packageawy-peer-reload-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const npmrcPath = path.join(root, '.npmrc');
+  const writePolicy = (strict, legacy) => writeFile(npmrcPath,
+    `registry=${REGISTRY}\nstrict-peer-deps=${strict}\nlegacy-peer-deps=${legacy}\n`);
+  await writeFile(path.join(root, 'package.json'), BEFORE_MANIFEST);
+  await writeFile(path.join(root, 'package-lock.json'), BEFORE_LOCKFILE);
+  await writePolicy(false, false);
+
+  const folder = { id: 'fixture', name: 'app', path: root };
+  const platform = {
+    workspaceFolders: () => [folder],
+    isWorkspaceTrusted: () => true,
+    getSetting: (_key, fallback) => fallback,
+    findFiles: async ({ include }) => [path.join(root,
+      include === '**/package.json' ? 'package.json' : 'package-lock.json')],
+  };
+  const [candidate] = await discoverProjects(platform);
+  const project = await loadProject(platform, candidate);
+  const cacheKey = 'peer-policy-reload';
+  const { controller } = makeControllerAndStore(cacheKey, project);
+  const source = {
+    loadProject: (candidate) => loadProject(platform, candidate),
+    toProjectInfo: () => ({ id: candidate.id, label: 'app', manifestPath: 'package.json' }),
+    cacheKeyFor: () => cacheKey,
+  };
+  assert.equal(controller.upgradeSource.peerPolicy.strictPeerDeps, false);
+  assert.equal(controller.upgradeSource.peerPolicy.legacyPeerDeps, false);
+  await controller.handleReady(recordingSink());
+
+  for (const [strict, legacy, expectedFlags] of [
+    [true, false, ['--strict-peer-deps']],
+    [false, true, ['--legacy-peer-deps']],
+    [false, false, []],
+  ]) {
+    await writePolicy(strict, legacy);
+    const outcome = await reloadControllerFromDisk({
+      candidate, controller, canChangeProject: false, sink: recordingSink(), source,
+      generationAtReadStart: controller.beginRevalidation(),
+    });
+    assert.equal(outcome.applied, true);
+    const policy = controller.upgradeSource.peerPolicy;
+    assert.deepEqual(policy, {
+      strictPeerDeps: strict,
+      legacyPeerDeps: legacy,
+      sources: { strictPeerDeps: 'project-npmrc', legacyPeerDeps: 'project-npmrc' },
+    }, 'the shared controller source must contain the freshly read peer policy');
+    assert.deepEqual(buildResolverArgs('npm', REGISTRY, policy)
+      .filter((arg) => arg === '--strict-peer-deps' || arg === '--legacy-peer-deps'), expectedFlags);
+  }
 });
 
 test('purging by the previous lockfile path before reloading (not after) preserves this project\'s own freshly-persisted entry when the resolved path is unchanged, the ordinary content-only-edit case', async () => {
