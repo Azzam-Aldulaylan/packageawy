@@ -4,6 +4,26 @@ All notable changes to Packageawy are listed here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+## [1.0.5] - 2026-12-10
+
+### Changed
+
+- Packageawy reads files without blocking the editor when it loads its cache, scans for usage and compatibility, or opens a folder setting.
+- Loading and analysis screens show "Not available right now" with Retry and Close after 45 seconds without an update. Checks that keep responding can wait up to 3, 5 or 10 minutes, depending on the check.
+- VS Code now frees memory used to track completed upgrade, removal and verification tasks.
+
+### Fixed
+
+- Manage rechecks usage after source edits, other project file changes and Git branch switches, also when package.json and the lockfile are the same on both branches. It shows "Checking usage…" and then the result.
+- A usage check that ends because files changed while it ran checks again instead of showing "Usage check failed".
+- Dashboard replies no longer update a different panel, replace a newer review or reopen a closed review.
+- A change result the dashboard cannot show displays "Result display unavailable" with Check status, Show log and Close review instead of a blank or wrong screen.
+- Confirm and Retry on a transitive fix show an error when the fix plan is no longer available.
+- Smart Cleanup now shows deprecation check results for more than 500 packages.
+- A project folder that holds a Packageawy backup made for another location shows a plain message instead of "Could not check for backups". The message tells you to move .packageawy-recovery aside, then refresh Packageawy.
+- Upgrade review uses the new `strict-peer-deps` or `legacy-peer-deps` setting after `.npmrc` changes.
+- Backup cleanup retries when another IDE leaves a temporary claim file behind.
+
 ## [1.0.4] - 2026-12-04
 
 ### Changed
@@ -258,6 +278,7 @@ First public pre-release.
 - Rejects unresolved `${...}` values in project `.npmrc` registry settings and never stores auth tokens.
 - Re-reads the project right before every change and stops rollback if it sees dependency files changed.
 
+[1.0.5]: https://github.com/Azzam-Aldulaylan/packageawy/releases/tag/v1.0.5
 [1.0.4]: https://github.com/Azzam-Aldulaylan/packageawy/releases/tag/v1.0.4
 [1.0.3]: https://github.com/Azzam-Aldulaylan/packageawy/releases/tag/v1.0.3
 [1.0.2]: https://github.com/Azzam-Aldulaylan/packageawy/releases/tag/v1.0.2
