@@ -762,10 +762,20 @@
   {
     "id": "recovery/removal.ts#1",
     "file": "src/host/recovery/removal.ts",
-    "line": 43,
+    "line": 45,
     "func": "removeSavedFiles",
     "mode": "propagate",
     "allowed": "SyntaxError",
+    "decision": "Only the listed condition is ordinary. Every other error propagates or settles unknown and fences.",
+    "fsMode": "Strict mutation or parse boundary"
+  },
+  {
+    "id": "recovery/removal.ts#2",
+    "file": "src/host/recovery/removal.ts",
+    "line": 67,
+    "func": "removeSavedFiles",
+    "mode": "propagate",
+    "allowed": "ENOTEMPTY or EEXIST with only regular claim temporaries; at most 8 removal attempts",
     "decision": "Only the listed condition is ordinary. Every other error propagates or settles unknown and fences.",
     "fsMode": "Strict mutation or parse boundary"
   },

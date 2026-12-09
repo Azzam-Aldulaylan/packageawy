@@ -1,3 +1,5 @@
+import path from 'node:path';
+import { isExpectedFsError } from '../expectedFsError.js';
 import { isOwner, isClaim, isId, RECOVERY_MESSAGES, RecoveryError, type Owner, type Journal } from './model.js';
 import { Storage } from './storage.js';
 
@@ -59,7 +61,24 @@ export async function removeSavedFiles(storage: Storage, identity: Owner, data: 
     await storage.boundary('removal:7');
     await check(); await storage.unlink('owner.json');
     await storage.boundary('removal:8');
-    await storage.removeFolder();
+    let removalError: unknown;
+    for (let attempt = 0; attempt < 8; attempt++) {
+      try { await storage.removeFolder(); break; }
+      catch (error) {
+        if (!isExpectedFsError(error, 'exclusiveCreate') && (!isExpectedFsError(error, 'cleanup') || (error as NodeJS.ErrnoException).code !== 'ENOTEMPTY')) throw error;
+        removalError ??= error;
+        const remaining = await storage.list();
+        for (const name of remaining) {
+          if (!name.startsWith('claim.json.tmp-') || !isId(name.slice(15))) throw new RecoveryError(RECOVERY_MESSAGES.unrecognized);
+          // Reject non-files before at() rejects symlinks, then recheck containment.
+          const info = await storage.fs.lstat(path.join(storage.folder, name));
+          if (!info.isFile()) throw new RecoveryError(RECOVERY_MESSAGES.unrecognized);
+          await storage.at(name);
+        }
+        if (attempt === 7) throw removalError;
+        for (const name of remaining) await storage.unlink(name);
+      }
+    }
     await storage.syncDirectory(storage.target.root);
     await storage.boundary('removal:9');
   };
