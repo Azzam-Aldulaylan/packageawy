@@ -80,6 +80,11 @@ for (const order of ['HEAD first', 'source first', 'rapid switches', 'running sc
       assert.match(overview(view), branch === 0 ? /No references found/ : /Used in 1 file/);
       assert.doesNotMatch(overview(view), /Checking usage…|Usage check failed/);
       assert.equal(s.posted.slice(start).some(m => m.status === 'usage-error'), false);
+      // Visible usage settles before the separately queued background cleanup.
+      // Let that pass finish: the next Reanalyze may otherwise join it after
+      // its readFile call, so the next iteration's interceptor never sees a read.
+      if (order === 'running scan') await until(() => s.posted.slice(start).some(m => m.status === 'cleanup-result' &&
+        Date.parse(m.cacheExpiresAt) > Date.now()) && !s.current.usageCoordinator.isBusy());
     }
   });
 }
