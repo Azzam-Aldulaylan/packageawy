@@ -8,6 +8,7 @@ import { isJournal, RECOVERY_MESSAGES } from '../out/host/recovery/model.js';
 import { RecoverySession } from '../out/host/recovery/session.js';
 import { prepareJournal } from '../out/host/recovery/journal.js';
 import { inspectRecovery } from '../out/host/recovery/inspection.js';
+import { removeSavedFiles } from '../out/host/recovery/removal.js';
 import { resolveMutationTarget } from '../out/host/mutationTarget.js';
 
 const failure = code => Object.assign(new Error(code), { code });
@@ -442,6 +443,83 @@ test('an unrecognized entry prevents deleting even recognized entries', async t 
   const before = await fs.readdir(path.join(f.folder, 'backups'));
   await assert.rejects(session.dismiss(true, false), { message: RECOVERY_MESSAGES.unrecognized });
   assert.deepEqual(await fs.readdir(path.join(f.folder, 'backups')), before);
+});
+
+for (const code of ['ENOTEMPTY', 'EEXIST']) test(`final removal retries late claim temporaries after ${code}`, async t => {
+  const f = await recoveryFixture(t);
+  let attempts = 0;
+  const journal = await f.prepare({
+    boundary: async name => {
+      if (name !== 'removal:8') return;
+      assert.deepEqual(await fs.readdir(f.folder), [], 'the original inventory has been removed');
+      for (const id of ['11111111-1111-4111-8111-111111111111', 'abcdef01-abcd-abcd-abcd-abcdef012345']) {
+        await fs.writeFile(path.join(f.folder, `claim.json.tmp-${id}`), 'late claim');
+      }
+    },
+    fs: { ...fs, rmdir: async (name, ...args) => {
+      if (name === f.folder && ++attempts === 1) throw failure(code);
+      return fs.rmdir(name, ...args);
+    } },
+  });
+  await removeSavedFiles(journal.storage, journal.owner, journal.data, null);
+  assert.equal(attempts, 2);
+  await assert.rejects(fs.lstat(f.folder), { code: 'ENOENT' });
+});
+
+for (const [kind, entry] of [
+  ['file', 'unknown'],
+  ['file', 'journal.json.tmp-abcdef01-abcd-abcd-abcd-abcdef012345'],
+  ['file', 'claim.json.tmp-ABCDEF01-ABCD-ABCD-ABCD-ABCDEF012345'],
+  ['file', 'claim.json.tmp-abcdef01-abcd-abcd-abcd-abcdef012345.extra'],
+  ['directory', 'claim.json.tmp-abcdef01-abcd-abcd-abcd-abcdef012345'],
+  ['symlink', 'claim.json.tmp-abcdef01-abcd-abcd-abcd-abcdef012345'],
+]) test(`final removal refuses a late ${kind}: ${entry}`, async t => {
+  if (kind === 'symlink' && process.platform === 'win32') return t.skip('creating symlinks can require elevated Windows privileges');
+  const f = await recoveryFixture(t);
+  const temporary = 'claim.json.tmp-11111111-1111-4111-8111-111111111111';
+  const journal = await f.prepare({ boundary: async name => {
+    if (name !== 'removal:8') return;
+    await fs.writeFile(path.join(f.folder, temporary), 'late claim');
+    const destination = path.join(f.folder, entry);
+    if (kind === 'directory') await fs.mkdir(destination);
+    else if (kind === 'symlink') await fs.symlink(f.manifest, destination);
+    else await fs.writeFile(destination, 'keep');
+  } });
+  await assert.rejects(removeSavedFiles(journal.storage, journal.owner, journal.data, null), { message: RECOVERY_MESSAGES.unrecognized });
+  assert.deepEqual((await fs.readdir(f.folder)).sort(), [temporary, entry].sort(), 'validate every entry before deleting any temporary');
+  assert.equal(await fs.readFile(path.join(f.folder, temporary), 'utf8'), 'late claim');
+  const info = await fs.lstat(path.join(f.folder, entry));
+  assert.equal(kind === 'directory' ? info.isDirectory() : kind === 'symlink' ? info.isSymbolicLink() : info.isFile(), true);
+});
+
+test('final removal stops after 8 attempts and propagates its original error', async t => {
+  const f = await recoveryFixture(t);
+  const original = failure('ENOTEMPTY');
+  let attempts = 0;
+  const journal = await f.prepare({ fs: { ...fs, rmdir: async (name, ...args) => {
+    if (name !== f.folder) return fs.rmdir(name, ...args);
+    attempts++;
+    assert.deepEqual(await fs.readdir(f.folder), []);
+    await fs.writeFile(path.join(f.folder, 'claim.json.tmp-11111111-1111-4111-8111-111111111111'), 'reappearing claim');
+    throw attempts === 1 ? original : failure('EEXIST');
+  } } });
+  await assert.rejects(removeSavedFiles(journal.storage, journal.owner, journal.data, null), error => error === original);
+  assert.equal(attempts, 8);
+  assert.deepEqual(await fs.readdir(f.folder), ['claim.json.tmp-11111111-1111-4111-8111-111111111111']);
+});
+
+for (const error of [failure('EIO'), failure('EACCES'), failure('ENOENT'), new Error('unexpected'),
+  Object.assign(new TypeError('bug'), { code: 'ENOTEMPTY' }), Object.assign(new TypeError('bug'), { code: 'EEXIST' }),
+]) test(`final removal propagates ${error.name}: ${error.message} unchanged`, async t => {
+  const f = await recoveryFixture(t);
+  let attempts = 0;
+  const journal = await f.prepare({ fs: { ...fs, rmdir: async (name, ...args) => {
+    if (name !== f.folder) return fs.rmdir(name, ...args);
+    attempts++;
+    throw error;
+  } } });
+  await assert.rejects(removeSavedFiles(journal.storage, journal.owner, journal.data, null), cause => cause === error);
+  assert.equal(attempts, 1);
 });
 
 for (const errorCode of ['EPERM', 'ENOTSUP']) test(`claim hard-link ${errorCode} refuses recovery without replacing project files`, async t => {
