@@ -1,4 +1,5 @@
 import { isFsError } from './expectedFsError.js';
+import { observeProjectInput, recordProjectInputs } from './projectInputDependencies.js';
 /**
  * Decides, once, which directory and which lockfile a dependency change
  * writes, and refuses when that cannot be established safely.
@@ -25,7 +26,7 @@ import { matchWorkspacePatterns } from '../core/workspace/patterns.js';
 import { PACKAGE_LOCK, PNPM_LOCK, SHRINKWRAP } from '../core/workspace/scan.js';
 import { rethrowUnexpectedResolverError } from './npmResolver.js';
 import { candidateNodePathsAsync, resolverListDirAsync } from './npmResolverAsync.js';
-import { canonicalPath, isMissingPathError, relatePaths, segmentsBelow } from './pathIdentity.js';
+import { canonicalPath, isMissingPathError, nativeRealpath, relatePaths, segmentsBelow } from './pathIdentity.js';
 import {
   findPnpmLockfileOverride,
   LOCKFILE_UNDETERMINED_REASON,
@@ -128,7 +129,7 @@ type ReadResult = { status: 'absent' } | { status: 'read'; text: string } | { st
 
 async function readText(filePath: string, strict = false): Promise<ReadResult> {
   try {
-    return { status: 'read', text: await readFile(filePath, 'utf8') };
+    return { status: 'read', text: await observeProjectInput(filePath, 'membership', 'read', () => readFile(filePath, 'utf8')) };
   } catch (cause) {
     if (!(strict ? isMissingPathError(cause) : isFsError(cause))) throw cause;
     return isMissingPathError(cause) ? { status: 'absent' } : { status: 'unreadable' };
@@ -137,7 +138,7 @@ async function readText(filePath: string, strict = false): Promise<ReadResult> {
 
 async function exists(filePath: string, strict = false): Promise<boolean | 'unreadable'> {
   try {
-    await lstat(filePath);
+    await observeProjectInput(filePath, path.basename(filePath).startsWith('pnpm-workspace.') ? 'membership' : 'lockfile', 'probe', () => lstat(filePath));
     return true;
   } catch (cause) {
     if (!(strict ? isMissingPathError(cause) : isFsError(cause))) throw cause;
@@ -150,7 +151,7 @@ async function hasSymlinkFrom(folder: string, segments: readonly string[]): Prom
   let current = folder;
   for (const segment of ['', ...segments]) {
     if (segment !== '') current = path.join(current, segment);
-    const stat = await lstat(current);
+    const stat = await observeProjectInput(current, 'structure', 'probe', () => lstat(current));
     if (stat.isSymbolicLink()) return true;
   }
   return false;
@@ -239,14 +240,16 @@ async function pnpmMembership(project: string, strict: boolean): Promise<Members
 
 /** Resolves the mutation target for one project in its owning folder. */
 export async function resolveMutationTarget(input: ResolveMutationTargetInput): Promise<MutationTargetResolution> {
-  try {
-    return await resolveOrRefuse(input);
-  } catch (cause) {
-    if (input.throwOnUnexpectedError || !isFsError(cause)) throw cause;
-    // A filesystem error part way through means the answer is unknown, and
-    // an unknown answer is an expected refusal, not an internal failure.
-    return undetermined();
-  }
+  return recordProjectInputs(async () => {
+    try {
+      return await resolveOrRefuse(input);
+    } catch (cause) {
+      if (input.throwOnUnexpectedError || !isFsError(cause)) throw cause;
+      // A filesystem error part way through means the answer is unknown, and
+      // an unknown answer is an expected refusal, not an internal failure.
+      return undetermined();
+    }
+  });
 }
 
 async function resolveOrRefuse(input: ResolveMutationTargetInput): Promise<MutationTargetResolution> {
@@ -264,8 +267,8 @@ async function resolveOrRefuse(input: ResolveMutationTargetInput): Promise<Mutat
   }
   // The native realpath gives the on-disk spelling, so the comparisons
   // below are exact and never fold case.
-  const canonicalFolder = await canonicalPath(folder);
-  const project = await canonicalPath(projectDir);
+  const canonicalFolder = await canonicalPath(folder, { path, realpath: candidate => observeProjectInput(candidate, 'structure', 'probe', () => nativeRealpath(candidate)) });
+  const project = await canonicalPath(projectDir, { path, realpath: candidate => observeProjectInput(candidate, 'structure', 'probe', () => nativeRealpath(candidate)) });
   if (relatePaths(canonicalFolder, project) === 'outside') return refused('PATH_ESCAPES', PATH_ESCAPES_REASON);
 
   const membership = input.packageManager === 'npm' ? await npmMembership(project, strict) : await pnpmMembership(project, strict);
@@ -284,7 +287,7 @@ async function resolveOrRefuse(input: ResolveMutationTargetInput): Promise<Mutat
   const canonicalLockfile = path.join(root, lockfileName);
   let lockfileExists = false;
   try {
-    const stat = await lstat(canonicalLockfile);
+    const stat = await observeProjectInput(canonicalLockfile, 'lockfile', 'probe', () => lstat(canonicalLockfile));
     if (stat.isSymbolicLink() || !stat.isFile()) return refused('PATH_ESCAPES', PATH_ESCAPES_REASON);
     lockfileExists = true;
   } catch (cause) {
