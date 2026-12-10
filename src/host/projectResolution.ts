@@ -264,7 +264,8 @@ async function readProject(
   const base = candidate.folder.path;
   const root = candidate.dir === '' ? base : path.join(base, candidate.dir);
   const endManifestRead = performance.start('manifest read');
-  const manifestText = await readFile(path.join(base, candidate.manifestPath), 'utf8');
+  const manifestPath = path.join(base, candidate.manifestPath);
+  const manifestText = await observeProjectInput(manifestPath, 'manifest', 'read', () => readFile(manifestPath, 'utf8'));
   endManifestRead({ bytes: Buffer.byteLength(manifestText) });
   const endManifestParse = performance.start('manifest parse');
   const manifest = parseManifest(manifestText);

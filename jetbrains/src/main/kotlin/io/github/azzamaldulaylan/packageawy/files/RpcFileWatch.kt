@@ -38,6 +38,12 @@ class RpcFileWatch(
         evidencePaths.addAll(paths)
     }
 
+    @Synchronized fun updateExact(next: ExactWatch) {
+        if (closed) Params.invalid("Watch disposed")
+        val current = exact ?: Params.invalid("Watch is not exact")
+        current.replace(next)
+    }
+
     fun onPath(raw: String) = onEvent(FileWatchEvent("change", raw))
 
     @Synchronized fun onEvent(event: FileWatchEvent) {

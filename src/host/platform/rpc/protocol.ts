@@ -139,6 +139,8 @@ export const Methods = {
   storageUpdate: 'storage/update',
   filesFind: 'files/find',
   filesWatch: 'files/watch',
+  /** Replace exact identities on an existing parent. Returns the original readiness reply shape. */
+  filesWatchExact: 'files/watchExact',
   filesDidChange: 'files/didChange',
   filesUnwatch: 'files/unwatch',
   filesWatchPaths: 'files/watchPaths',
