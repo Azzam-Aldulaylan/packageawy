@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 
-export type ProjectInputReason = 'registry' | 'membership' | 'lockfile' | 'pnpmfile' | 'pnpm-config' | 'structure';
+export type ProjectInputReason = 'manifest' | 'registry' | 'membership' | 'lockfile' | 'pnpmfile' | 'pnpm-config' | 'structure';
 export type ProjectInputOperation = 'read' | 'probe' | 'search';
 export interface ProjectInputDependency {
   path: string;

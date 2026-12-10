@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import path from 'node:path';
 import { isRecoveryPath } from '../../../core/workspace/scan.js';
 import { exactWatchPathKey } from '../exactFileWatchIdentity.js';
+import { sameExactWatchParent } from '../fileWatchRegistration.js';
 import { exactFileWatchMatcher } from '../exactFileWatchMatcher.js';
 import { fileWatchMatcher, type FileWatchFilter, type FileWatcher } from '../fileWatchFilter.js';
 import type { ExactFileWatchEvent, ExactFileWatchRequest } from '../fileWatchRegistration.js';
@@ -13,7 +14,7 @@ export function vsCodeFileWatcher(
 ): FileWatcher {
   const subscriptions: vscode.Disposable[] = [];
   const matcher = filter === undefined ? undefined : fileWatchMatcher(base, filter);
-  const matchesExact = exact === undefined ? undefined : exactFileWatchMatcher(exact);
+  let matchesExact = exact === undefined ? undefined : exactFileWatchMatcher(exact);
   const isBase = (file: string) => exact === undefined ? file === base :
     exactWatchPathKey(file, path, exact.caseSensitivityBySegment ?? exact.caseSensitivity)
       === exactWatchPathKey(base, path, exact.caseSensitivityBySegment ?? exact.caseSensitivity);
@@ -44,7 +45,13 @@ export function vsCodeFileWatcher(
       if (parent !== base && path.parse(parent).root !== parent) install(parent, '*', true);
     }
     return { ready: Promise.resolve({ ready: true, stage: 'subscriptions-installed' }), dispose,
-      updatePaths: (paths, replace) => matcher?.updatePaths(paths, replace) };
+      updatePaths: (paths, replace) => matcher?.updatePaths(paths, replace),
+      updateExact: async request => {
+        if (closed) return { ready: false, reason: 'disposed' };
+        if (exact === undefined || !sameExactWatchParent(exact, request)) return { ready: false, reason: 'rejected' };
+        matchesExact = exactFileWatchMatcher(request);
+        return { ready: true, stage: 'subscriptions-installed' };
+      } };
   } catch {
     dispose();
     return { ready: Promise.resolve({ ready: false, reason: 'rejected' }), dispose };

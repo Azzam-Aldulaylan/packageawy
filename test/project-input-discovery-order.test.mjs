@@ -8,6 +8,7 @@ import test from 'node:test';
 
 import { resolveMutationTarget } from '../out/host/mutationTarget.js';
 import { ProjectInputRecorder, projectInputs } from '../out/host/projectInputDependencies.js';
+import { fixture as swapFixture, planFor } from './helpers/exact-watch-swap-fixtures.mjs';
 import { loadProject } from '../out/host/projectResolution.js';
 
 const missing = () => Object.assign(new Error('missing'), { code: 'ENOENT' });
@@ -38,6 +39,7 @@ function fixture(t, manager = 'npm', options = {}) {
   const calls = [];
   patch(t, io, 'readFile', file => {
     calls.push(['read', file]);
+    options.onRead?.(file, content);
     if (file === options.failRead) throw options.error;
     if (file === options.pnpmfile) return Promise.resolve('');
     return content.has(file) ? Promise.resolve(content.get(file)) : Promise.reject(missing());
@@ -157,3 +159,42 @@ test('a failed early canonical probe is retained and stops membership I/O', asyn
   assert.ok(projectInputs(result.mutationTarget).some(entry => entry.path === root && entry.kind === 'structural' && entry.status === 'unreadable'));
   assert.ok(!f.calls.some(([operation, file]) => operation === 'read' && file === path.join(root, 'packages/package.json')));
 });
+
+
+test('selected npm member manifest is signed and watched without changing discovery reads', async t => {
+  let reads = 0;
+  const selected = path.join(project, 'package.json');
+  const f = fixture(t, 'npm', { onRead(file, content) {
+    if (file === selected && ++reads >= 3) content.set(selected, manifest({ description: 'changed at validation' }));
+  } });
+  const planned = [];
+  const swap = swapFixture();
+  swap.makePlan = inputs => {
+    const entry = inputs.find(entry => entry.path === selected);
+    assert.equal(entry.reason, 'manifest');
+    assert.equal(entry.status, 'read');
+    assert.match(entry.signature, /^[a-f0-9]{64}$/);
+    planned.push(entry.signature);
+    return planFor([selected]);
+  };
+  const result = await swap.commit({ discover: () => f.load() });
+  assert.equal(result.rounds, 2);
+  assert.equal(reads, 5);
+  assert.notEqual(planned[1], planned[2]);
+  assert.equal(JSON.parse(result.snapshot.manifestText).description, 'changed at validation');
+  assert.deepEqual(swap.registrations[0].request.files, [selected]);
+  assert.equal(f.calls.filter(([operation, file]) => operation === 'read' && file === selected).length, reads);
+  swap.swapper.dispose();
+});
+
+for (const error of [missing(), new SyntaxError('invalid manifest'), Error('unexpected manifest failure')]) {
+  test(`selected manifest failed read records ${error.message} and preserves the cause`, async t => {
+    const selected = path.join(project, 'package.json');
+    const f = fixture(t, 'npm', { failRead: selected, error });
+    const recorder = new ProjectInputRecorder();
+    await assert.rejects(recorder.run(() => f.load()), cause => cause === error);
+    assert.deepEqual(f.calls, [['read', selected]]);
+    assert.deepEqual(recorder.snapshot(), [{ path: selected, kind: 'file', reason: 'manifest', operation: 'read',
+      status: error.code === 'ENOENT' ? 'absent' : 'unreadable' }]);
+  });
+}

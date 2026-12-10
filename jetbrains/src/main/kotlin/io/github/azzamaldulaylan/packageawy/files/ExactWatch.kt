@@ -12,8 +12,16 @@ class ExactWatch private constructor(
     files: List<String>,
     structural: List<String>,
 ) {
-    private val files = files.map(::key).toSet()
-    private val structural = structural.map(::key).toSet()
+    private data class Identities(val files: Set<String>, val structural: Set<String>)
+    @Volatile private var identities = Identities(files.map(::key).toSet(), structural.map(::key).toSet())
+
+    /** The installed parent and case policy stay fixed. Readers see an atomic replacement. */
+    fun replace(next: ExactWatch) {
+        if (parent != next.parent || sensitivity != next.sensitivity || sensitivities != next.sensitivities) {
+            Params.invalid("Exact watch parent and policy cannot change")
+        }
+        identities = next.identities
+    }
 
     private fun key(raw: String): String {
         val path = Path.of(raw).toAbsolutePath().normalize()
@@ -28,9 +36,12 @@ class ExactWatch private constructor(
     fun isBase(raw: String): Boolean = key(raw) == key(parent)
     private fun isChild(raw: String): Boolean = Path.of(raw).parent?.let { isBase(it.toString()) } == true
 
-    fun matches(event: FileWatchEvent): Boolean = event.paths.any {
-        val identity = key(it)
-        identity in files || (event.structural && identity in structural)
+    fun matches(event: FileWatchEvent): Boolean {
+        val current = identities
+        return event.paths.any {
+            val identity = key(it)
+            identity in current.files || (event.structural && identity in current.structural)
+        }
     }
 
     companion object {

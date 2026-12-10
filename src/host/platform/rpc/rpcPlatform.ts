@@ -251,13 +251,15 @@ export class RpcPlatform implements HostPlatform {
   }
 
   watchExactFiles(request: ExactFileWatchRequest, listener: ExactFileWatchListener): FileWatcher {
-    const matches = exactFileWatchMatcher(request);
+    let matches = exactFileWatchMatcher(request);
     return this.registerFiles({ baseDir: request.parent, glob: '*', exact: request, eventVersion: 1 },
-      event => { if (matches(event)) listener(event); });
+      event => { if (matches(event)) listener(event); }, undefined,
+      next => { matches = exactFileWatchMatcher(next); });
   }
 
   private registerFiles(params: Record<string, unknown>, listener: (event: ExactFileWatchEvent, seen: Set<string>, isActive: () => boolean) => void,
-    update: (paths: readonly string[], replace: boolean) => void = () => undefined): FileWatcher {
+    update: (paths: readonly string[], replace: boolean) => void = () => undefined,
+    replaceExact?: (request: ExactFileWatchRequest) => void): FileWatcher {
     if (this.disposed) return { ready: Promise.resolve({ ready: false, reason: 'disposed' }), dispose() {} };
     const watchId = this.nextId++;
     this.fileWatches.set(watchId, listener);
@@ -269,7 +271,7 @@ export class RpcPlatform implements HostPlatform {
     }, (paths, replace) => {
       update(paths, replace);
       this.connection.sendNotification(Methods.filesWatchPaths, { watchId, paths, replace });
-    });
+    }, 15_000, replaceExact);
     if (!removed) this.fileRegistrations.set(watchId, watcher);
     watcher.ready.then(result => { if (!result.ready) this.writeLog(`files/watch ${result.reason}`); }).catch(() => undefined);
     if (this.disposed) watcher.dispose();

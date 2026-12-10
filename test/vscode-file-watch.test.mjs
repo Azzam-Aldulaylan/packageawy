@@ -79,3 +79,22 @@ test('enclosing shallow subscription delivers structural events for an explicitl
   assert.deepEqual(seen, [{ kind: 'delete', path: exact.parent }, { kind: 'create', path: exact.parent }]);
   watch.dispose();
 });
+
+test('exact replacements reuse installed subscriptions and stop at disposal', async () => {
+  subscriptions = []; failure = undefined;
+  const seen = [];
+  const watch = vsCodeFileWatcher(exact.parent, '*', event => seen.push(event), undefined, exact);
+  await watch.ready;
+  const next = { ...exact, files: ['/work/a[1]/other'], structuralPaths: [exact.parent] };
+  assert.equal((await watch.updateExact(next)).ready, true);
+  assert.equal(subscriptions.length, 2);
+  subscriptions[0].callbacks.get('change')({ fsPath: exact.files[0] });
+  subscriptions[0].callbacks.get('change')({ fsPath: next.files[0] });
+  subscriptions[1].callbacks.get('delete')({ fsPath: exact.parent });
+  assert.deepEqual(seen, [{ kind: 'change', path: next.files[0] }, { kind: 'delete', path: exact.parent }]);
+  assert.equal((await watch.updateExact({ ...next, parent: '/elsewhere' })).reason, 'rejected');
+  assert.equal((await watch.updateExact({ ...next, caseSensitivity: 'insensitive' })).reason, 'rejected');
+  watch.dispose();
+  assert.equal((await watch.updateExact(exact)).reason, 'disposed');
+  assert.ok(subscriptions.every(item => item.disposed));
+});

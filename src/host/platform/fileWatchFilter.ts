@@ -1,5 +1,6 @@
 import * as path from 'node:path';
-import type { FileWatchReadiness } from './fileWatchRegistration.js';
+import type { ExactFileWatchRequest, FileWatchReadiness } from './fileWatchRegistration.js';
+import type { CancellationToken } from './hostPlatform.js';
 
 /** Portable globs plus evidence paths, including directory membership and resolution misses. */
 export interface FileWatchFilter {
@@ -13,6 +14,11 @@ export interface FileWatcher {
   /** Registration completion only. Callers must reread and revalidate after readiness. */
   readonly ready: Promise<FileWatchReadiness>;
   dispose(): void;
+  /** Replace identities on the same shallow parent and case policy. Await before rereading.
+   * Failed updates never authorize publication. Cancellation settles obsolete transport waits
+   * without releasing the installed parent. Disposal cancels pending updates.
+   */
+  updateExact?(request: ExactFileWatchRequest, token?: CancellationToken): Promise<FileWatchReadiness>;
   /** Incremental additions during scans; replacement when old evidence is retired. */
   updatePaths?(paths: readonly string[], replace: boolean): void;
 }

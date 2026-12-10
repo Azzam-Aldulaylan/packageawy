@@ -85,6 +85,16 @@ class FileWatchHandlers(private val connection: JsonRpcConnection, private val h
             } catch (error: Exception) { slot.stop(error) }
             slot.result
         }
+        connection.onRequest("files/watchExact") { raw, _ ->
+            val p = Params.of(raw)
+            p.only("watchId", "exact")
+            val key = p.id("watchId").toString()
+            val exact = ExactWatch.parse(p.optObj("exact") ?: Params.invalid("Missing exact watch"))
+            val slot = synchronized(this) { watches[key] } ?: Params.invalid("Unknown watch")
+            slot.watch.updateExact(exact)
+            // Reuse the original readiness boundary, including its failure and teardown outcome.
+            slot.result
+        }
         connection.onNotification("files/unwatch") { raw ->
             val p = Params.of(raw)
             p.only("watchId")
