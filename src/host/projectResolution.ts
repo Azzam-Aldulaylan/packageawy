@@ -1,4 +1,6 @@
 import { isExpectedFsError, isFsError } from './expectedFsError.js';
+import { observeProjectInput, observeLockfileSearch, recordProjectInputs } from './projectInputDependencies.js';
+import type { ProjectInputReason } from './projectInputDependencies.js';
 /**
  * Finds the project(s) the dashboard can render, using the platform's
  * workspace search rather than a recursive filesystem walk.
@@ -36,6 +38,7 @@ import {
   discoverProjectCandidates,
   dirOf,
   nearestLockfileDir,
+  lockfileWatchDirs,
   otherPackageManagerForLockfiles,
   packageManagerForLockfile,
   PNPM_LOCK,
@@ -99,9 +102,9 @@ export interface DiscoveredProject extends DiscoveredProjectCandidate {
 const EXCLUDE_GLOB = `**/{${DEFAULT_EXCLUDED_DIRS.join(',')}}/**`;
 const LOCKFILE_GLOB = `**/{${PACKAGE_LOCK},${SHRINKWRAP},${PNPM_LOCK},${YARN_LOCK},${BUN_LOCK},${BUN_LOCKB}}`;
 
-async function readIfExists(absolutePath: string, strict = false): Promise<string | undefined> {
+async function readIfExists(absolutePath: string, strict = false, reason: ProjectInputReason = 'registry'): Promise<string | undefined> {
   try {
-    return await readFile(absolutePath, 'utf8');
+    return await observeProjectInput(absolutePath, reason, 'read', () => readFile(absolutePath, 'utf8'));
   } catch (cause) {
     if (!(strict ? isExpectedFsError(cause, 'read') : isFsError(cause))) throw cause;
     return undefined;
@@ -134,7 +137,10 @@ async function findLockfile(
   projectDir: string,
   preferredPackageManager: PackageManagerKind
 ): Promise<{ lockfile: { dir: string; name: string } | null; other: 'yarn' | 'bun' | null }> {
-  const files = await platform.findFiles({ folder, dir: '', include: LOCKFILE_GLOB, exclude: EXCLUDE_GLOB });
+  const candidates = lockfileWatchDirs(projectDir).flatMap(dir =>
+    [PACKAGE_LOCK, SHRINKWRAP, PNPM_LOCK, YARN_LOCK, BUN_LOCK, BUN_LOCKB].map(name => path.join(folder.path, dir, name)));
+  const files = await observeLockfileSearch(candidates, () =>
+    platform.findFiles({ folder, dir: '', include: LOCKFILE_GLOB, exclude: EXCLUDE_GLOB }));
 
   const namesByDir = new Map<string, string[]>();
   const allNamesByDir = new Map<string, string[]>();
@@ -244,6 +250,17 @@ export async function loadProject(
   environment?: MutationTargetEnvironment,
   strict = false
 ): Promise<ResolvedProject> {
+  return recordProjectInputs(() => readProject(platform, candidate, performance, environment, strict));
+}
+
+async function readProject(
+  platform: HostPlatform,
+  candidate: DiscoveredProject,
+  performance: PerformanceRecorder = NOOP_PERFORMANCE_RECORDER,
+  /** Test seam. Production reads the real environment, home directory and Node installations. */
+  environment?: MutationTargetEnvironment,
+  strict = false
+): Promise<ResolvedProject> {
   const base = candidate.folder.path;
   const root = candidate.dir === '' ? base : path.join(base, candidate.dir);
   const endManifestRead = performance.start('manifest read');
@@ -291,7 +308,7 @@ export async function loadProject(
     lockfileRoot = target.root;
   }
   const endLockfileRead = performance.start('lockfile read');
-  const lockfileText = lockfilePath === null ? null : ((await readIfExists(lockfilePath)) ?? null);
+  const lockfileText = lockfilePath === null ? null : ((await readIfExists(lockfilePath, false, 'lockfile')) ?? null);
   endLockfileRead({ bytes: lockfileText === null ? 0 : Buffer.byteLength(lockfileText) });
   const importerRelative = path.relative(lockfileRoot, root).split(path.sep).join('/');
   const importerId = importerRelative === '' ? '.' : importerRelative;
