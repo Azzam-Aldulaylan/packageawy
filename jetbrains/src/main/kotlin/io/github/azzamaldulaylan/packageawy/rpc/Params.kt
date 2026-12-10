@@ -8,6 +8,12 @@ import com.google.gson.JsonPrimitive
 /** Typed, validated access to a request's params. Bad input fails with INVALID_PARAMS. */
 class Params(private val obj: JsonObject) {
 
+    fun has(name: String): Boolean = obj.has(name)
+
+    fun only(vararg names: String) {
+        if (obj.keySet().any { it !in names }) invalid("Unknown field")
+    }
+
     fun string(name: String): String = optString(name) ?: invalid("$name must be a string")
 
     fun optString(name: String): String? {

@@ -3,18 +3,10 @@ package io.github.azzamaldulaylan.packageawy.host
 import com.google.gson.JsonElement
 import com.google.gson.JsonPrimitive
 import io.github.azzamaldulaylan.packageawy.ConnectedPair
+import io.github.azzamaldulaylan.packageawy.files.FileWatchEvent
 import io.github.azzamaldulaylan.packageawy.rpc.ErrorCodes
 import io.github.azzamaldulaylan.packageawy.rpc.ResponseError
 import io.github.azzamaldulaylan.packageawy.storage.StateFile
-import org.junit.jupiter.api.AfterEach
-import org.junit.jupiter.api.Assertions.assertEquals
-import org.junit.jupiter.api.Assertions.assertFalse
-import org.junit.jupiter.api.Assertions.assertNull
-import org.junit.jupiter.api.Assertions.assertTrue
-import org.junit.jupiter.api.BeforeEach
-import org.junit.jupiter.api.Test
-import org.junit.jupiter.api.io.TempDir
-import org.junit.jupiter.api.assertThrows
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CompletableFuture
@@ -22,6 +14,15 @@ import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.assertThrows
+import org.junit.jupiter.api.io.TempDir
 
 class ClientHandlersTest {
     @TempDir
@@ -134,7 +135,7 @@ class ClientHandlersTest {
     fun `file watch forwards changes with its id and unwatch disposes`() {
         call("files/watch", mapOf("watchId" to "w7", "baseDir" to dir.toString(), "glob" to "*.json"))
         assertEquals("watch:*.json", nextEvent())
-        host.fileListeners.single().invoke("/x/package.json")
+        host.fileListeners.single().invoke(FileWatchEvent("change", "/x/package.json"))
         val (method, params) = notifications.poll(5, TimeUnit.SECONDS)!!
         assertEquals("files/didChange", method)
         assertEquals("w7", params!!.asJsonObject["watchId"].asString)
@@ -147,7 +148,7 @@ class ClientHandlersTest {
     fun `integer ids are accepted and echoed as integers`() {
         call("files/watch", mapOf("watchId" to 12, "baseDir" to dir.toString(), "glob" to "*.json"))
         nextEvent()
-        host.fileListeners.single().invoke("/x/a.json")
+        host.fileListeners.single().invoke(FileWatchEvent("change", "/x/a.json"))
         val (_, params) = notifications.poll(5, TimeUnit.SECONDS)!!
         assertTrue(params!!.asJsonObject["watchId"].asJsonPrimitive.isNumber)
         assertEquals(12, params.asJsonObject["watchId"].asInt)

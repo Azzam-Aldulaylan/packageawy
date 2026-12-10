@@ -84,6 +84,7 @@ function startClient(home, selectedManifestPath) {
   const respond = async (message) => {
     requests.push(message);
     let result = null;
+    if (message.method === 'files/watch') result = { ready: true, version: 1 };
     if (message.method === 'files/find') result = await findFiles(message.params);
     if (message.method === 'window/showQuickPick') {
       result = message.params.items.findIndex((item) => item.description === selectedManifestPath);

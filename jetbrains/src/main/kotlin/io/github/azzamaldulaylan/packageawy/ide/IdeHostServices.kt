@@ -20,6 +20,9 @@ import com.intellij.openapi.vfs.VfsUtil
 import com.intellij.openapi.wm.ToolWindowManager
 import com.intellij.ui.ColoredListCellRenderer
 import com.intellij.ui.SimpleTextAttributes
+import io.github.azzamaldulaylan.packageawy.files.ExactWatch
+import io.github.azzamaldulaylan.packageawy.files.FileWatchEvent
+import io.github.azzamaldulaylan.packageawy.files.FileWatchRegistration
 import io.github.azzamaldulaylan.packageawy.host.HostServices
 import io.github.azzamaldulaylan.packageawy.host.ProcessStart
 import io.github.azzamaldulaylan.packageawy.host.QuickPickEntry
@@ -149,8 +152,10 @@ class IdeHostServices(
         }
     }
 
-    override fun watchFiles(baseDir: String, glob: String, onChange: (String) -> Unit): AutoCloseable =
-        fileEvents.watchFiles(baseDir, glob, onChange)
+    override fun watchFiles(baseDir: String, glob: String, exact: ExactWatch?,
+        onChange: (FileWatchEvent) -> Unit
+    ): FileWatchRegistration =
+        fileEvents.watchFiles(baseDir, glob, exact, onChange)
 
     override fun watchGitHead(projectPath: String, onChange: () -> Unit): AutoCloseable? =
         fileEvents.watchGitHead(projectPath, onChange)
