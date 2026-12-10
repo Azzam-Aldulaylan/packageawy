@@ -1,7 +1,8 @@
-import { fileWatchMatcher, type FileWatchFilter, type FileWatcher } from '../fileWatchFilter.js';
+import { vsCodeFileWatcher } from './vsCodeFileWatcher.js';
+import type { ExactFileWatchRequest, ExactFileWatchListener } from '../fileWatchRegistration.js';
+import { type FileWatchFilter, type FileWatcher } from '../fileWatchFilter.js';
 /** HostPlatform on the VS Code extension API. */
 
-import { isRecoveryPath } from '../../../core/workspace/scan.js';
 import { readFile } from 'node:fs/promises';
 import { readFileChunks } from '../fileChunks.js';
 
@@ -314,15 +315,11 @@ export class VsCodePlatform implements HostPlatform {
   }
 
   watchFiles(baseDir: string, glob: string, listener: (filePath: string) => void, filter?: FileWatchFilter): FileWatcher {
-    const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(vscode.Uri.file(baseDir), glob));
-    const matcher = filter === undefined ? undefined : fileWatchMatcher(baseDir, filter);
-    const onEvent = (uri: vscode.Uri): void => {
-      if (!isRecoveryPath(uri.fsPath) && (matcher?.matches(uri.fsPath) ?? true)) listener(uri.fsPath);
-    };
-    watcher.onDidChange(onEvent);
-    watcher.onDidCreate(onEvent);
-    watcher.onDidDelete(onEvent);
-    return { dispose: () => watcher.dispose(), updatePaths: (paths, replace) => matcher?.updatePaths(paths, replace) };
+    return vsCodeFileWatcher(baseDir, glob, event => listener(event.path), filter);
+  }
+
+  watchExactFiles(request: ExactFileWatchRequest, listener: ExactFileWatchListener): FileWatcher {
+    return vsCodeFileWatcher(request.parent, '*', listener, undefined, request);
   }
 
   watchGitHead(projectPath: string, onHeadChanged: () => void): Promise<Disposable | undefined> {

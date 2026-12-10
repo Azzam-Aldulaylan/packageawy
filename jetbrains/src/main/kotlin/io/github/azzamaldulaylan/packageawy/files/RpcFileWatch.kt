@@ -1,5 +1,6 @@
 package io.github.azzamaldulaylan.packageawy.files
 
+import io.github.azzamaldulaylan.packageawy.rpc.Params
 import java.nio.file.Path
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
@@ -12,60 +13,90 @@ class RpcFileWatch(
     private val excludedDirectories: Set<String>,
     paths: List<String>,
     private val scheduler: ScheduledExecutorService,
-    private val send: (List<String>) -> Unit,
+    private val exact: ExactWatch? = null,
+    private val send: (List<FileWatchEvent>) -> Unit,
 ) : AutoCloseable {
     private val base = Path.of(baseDir).toAbsolutePath().normalize()
-    private val evidencePaths = paths.map { Path.of(it).toAbsolutePath().normalize() }.toMutableSet()
-    private val pending = linkedSetOf<String>()
+    private val evidencePaths = watchPaths(paths).toMutableSet()
+    private val pending = linkedSetOf<FileWatchEvent>()
     private var scheduled: ScheduledFuture<*>? = null
     private var closed = false
     private var watch: AutoCloseable? = null
 
-    @Synchronized fun attach(value: AutoCloseable) {
-        if (closed) value.close() else watch = value
+    fun attach(value: AutoCloseable) {
+        val dispose = synchronized(this) {
+            if (closed) true else { watch = value; false }
+        }
+        if (dispose) value.close()
     }
 
-    @Synchronized fun updatePaths(paths: List<String>, replace: Boolean) {
+    fun updatePaths(paths: List<String>, replace: Boolean) = updateValidatedPaths(watchPaths(paths), replace)
+
+    @Synchronized internal fun updateValidatedPaths(paths: List<Path>, replace: Boolean) {
         if (closed) return
         if (replace) evidencePaths.clear()
-        evidencePaths.addAll(paths.map { Path.of(it).toAbsolutePath().normalize() })
+        evidencePaths.addAll(paths)
     }
 
-    @Synchronized fun onPath(raw: String) {
+    fun onPath(raw: String) = onEvent(FileWatchEvent("change", raw))
+
+    @Synchronized fun onEvent(event: FileWatchEvent) {
         if (closed) return
+        if (exact != null && !exact.matches(event)) return
+        if (event.paths.none(::matches)) return
+        pending.add(event)
+        if (scheduled == null) scheduled = scheduler.schedule(::flush, 10, TimeUnit.MILLISECONDS)
+    }
+
+    private fun matches(raw: String): Boolean {
         if (include != null) {
-            val path = runCatching { Path.of(raw).toAbsolutePath().normalize() }.getOrNull() ?: return
-            if (!path.startsWith(base)) return
+            val path = runCatching { Path.of(raw).toAbsolutePath().normalize() }.getOrNull() ?: return false
+            if (!path.startsWith(base)) return false
             // Evidence includes directory membership and missing paths. Ancestor
             // moves/deletes and descendant changes both affect that evidence.
             if (evidencePaths.none { path.startsWith(it) || it.startsWith(path) }) {
                 val relative = FileFinder.relative(base, path)
                 val segments = relative.split('/')
-                if (segments.dropLast(1).any { it in excludedDirectories }) return
+                if (segments.dropLast(1).any { it in excludedDirectories }) return false
                 if (include.none { it.matches(relative) }) {
                     // Path-only events cannot distinguish files from renamed or
                     // deleted folders, including dotted names. Keep possible
                     // directories holding included files without filesystem IO.
-                    if (include.isEmpty() || segments.last() in excludedDirectories) return
+                    if (include.isEmpty() || segments.last() in excludedDirectories) return false
                 }
             }
         }
-        pending.add(raw)
-        if (scheduled == null) scheduled = scheduler.schedule(::flush, 10, TimeUnit.MILLISECONDS)
+        return true
     }
 
-    @Synchronized private fun flush() {
-        scheduled = null
-        if (closed) return
-        pending.toList().chunked(256).forEach(send)
-        pending.clear()
+    private fun flush() {
+        val drained = synchronized(this) {
+            scheduled = null
+            if (closed) return
+            pending.toList().also { pending.clear() }
+        }
+        for (batch in drained.chunked(256)) {
+            if (synchronized(this) { closed }) return
+            send(batch)
+        }
     }
 
-    @Synchronized override fun close() {
-        closed = true
-        scheduled?.cancel(false)
-        pending.clear()
-        watch?.close()
-        watch = null
+    override fun close() {
+        val attached = synchronized(this) {
+            if (closed) return
+            closed = true
+            scheduled?.cancel(false)
+            pending.clear()
+            watch.also { watch = null }
+        }
+        attached?.close()
     }
+}
+
+/** Validate the entire replacement before looking up a slot or changing evidence. */
+internal fun watchPaths(paths: List<String>): List<Path> = paths.map { raw ->
+    val path = runCatching { Path.of(raw) }.getOrNull()
+        ?: Params.invalid("Invalid watch path")
+    if (!path.isAbsolute) Params.invalid("Watch path must be absolute")
+    path.normalize()
 }

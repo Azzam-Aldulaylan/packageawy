@@ -1,6 +1,9 @@
 package io.github.azzamaldulaylan.packageawy.host
 
 import com.google.gson.JsonElement
+import io.github.azzamaldulaylan.packageawy.files.ExactWatch
+import io.github.azzamaldulaylan.packageawy.files.FileWatchEvent
+import io.github.azzamaldulaylan.packageawy.files.FileWatchRegistration
 import io.github.azzamaldulaylan.packageawy.rpc.CancelSignal
 import java.util.concurrent.CompletableFuture
 
@@ -59,7 +62,9 @@ interface HostServices {
     fun postToWebview(message: JsonElement)
     fun revealWebview()
 
-    fun watchFiles(baseDir: String, glob: String, onChange: (path: String) -> Unit): AutoCloseable
+    fun watchFiles(
+        baseDir: String, glob: String, exact: ExactWatch?, onChange: (FileWatchEvent) -> Unit,
+    ): FileWatchRegistration
 
     /** Null when HEAD cannot be observed for the project. */
     fun watchGitHead(projectPath: String, onChange: () -> Unit): AutoCloseable?

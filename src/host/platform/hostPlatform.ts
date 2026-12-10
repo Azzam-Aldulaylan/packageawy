@@ -1,3 +1,4 @@
+import type { ExactFileWatchRequest, ExactFileWatchListener } from './fileWatchRegistration.js';
 /**
  * Everything src/host needs from the editor it runs in. VsCodePlatform
  * implements it on the VS Code API. Nothing here may import `vscode`.
@@ -25,8 +26,8 @@
  *   Cancelling the token sends `$/cancelRequest`.
  * - The sidecar performs `statFile`, `readFile`, and `readFileChunks` locally
  *   because it shares the client's filesystem.
- * - `watchFiles` is a `files/watch` request with a watch id. The client sends
- *   `files/didChange` notifications with that id and a batch of paths. Optional filters run before RPC;
+ * - `watchFiles` and `watchExactFiles` use `files/watch` with a watch id and readiness.
+ *   `files/didChange` carries versioned events and legacy paths. Filters run before RPC;
  *   `files/watchPaths` updates evidence paths and their membership. Disposing
  *   sends a `files/unwatch` notification.
  * - `watchGitHead` is a `git/watchHead` request with a watch id. The client
@@ -186,6 +187,7 @@ export interface HostPlatform {
   /** Incremental local reads; the iterator closes its file when the caller stops early. */
   readFileChunks(filePath: string): AsyncIterable<Uint8Array>;
   /** Calls `listener` when a file matching `glob` under `baseDir` is created, changed or deleted. */
+  watchExactFiles(request: ExactFileWatchRequest, listener: ExactFileWatchListener): FileWatcher;
   watchFiles(baseDir: string, glob: string, listener: (filePath: string) => void, filter?: FileWatchFilter): FileWatcher;
   /** Undefined when HEAD cannot be observed for `projectPath`. */
   watchGitHead(projectPath: string, onHeadChanged: () => void): Promise<Disposable | undefined>;

@@ -1,3 +1,4 @@
+import { parseFileEvents } from './fileWatchValidation.js';
 /** Checks parameters the client sends. Each parser throws an InvalidParams error on a bad shape. */
 
 import type { WorkspaceFolder } from '../hostPlatform.js';
@@ -6,7 +7,6 @@ import type {
   DidChangeFoldersParams,
   DidChangeSettingsParams,
   DidChangeTrustParams,
-  FileDidChangeParams,
   InitializeParams,
   OpenManifestParams,
   ProcessDidExitParams,
@@ -80,13 +80,7 @@ export function parseDidChangeSettings(params: unknown): DidChangeSettingsParams
   return { settings: record(record(params, 'params')['settings'], 'settings') };
 }
 
-export function parseFileDidChange(params: unknown): FileDidChangeParams {
-  const value = record(params, 'params');
-  // Accept single-path notifications from older clients as well.
-  const paths = value['paths'] === undefined ? [value['path']] : value['paths'];
-  if (!Array.isArray(paths)) throw new ResponseError(ErrorCodes.InvalidParams, 'paths must be an array');
-  return { watchId: integer(value['watchId'], 'watchId'), paths: paths.map(item => string(item, 'path')) };
-}
+export const parseFileDidChange = parseFileEvents;
 
 export function parseIdParam(params: unknown, name: string): number {
   const value = record(params, 'params')[name];

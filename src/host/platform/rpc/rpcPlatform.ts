@@ -1,3 +1,7 @@
+import { registerRpcFileWatcher } from './rpcFileWatcher.js';
+import { pathWatchListener } from './pathWatchListener.js';
+import { exactFileWatchMatcher } from '../exactFileWatchMatcher.js';
+import type { ExactFileWatchEvent, ExactFileWatchRequest, ExactFileWatchListener } from '../fileWatchRegistration.js';
 import { fileWatchMatcher, type FileWatchFilter, type FileWatcher } from '../fileWatchFilter.js';
 /** HostPlatform over the sidecar's JSON-RPC connection. See ../hostPlatform.ts for the protocol. */
 
@@ -103,7 +107,8 @@ export class RpcPlatform implements HostPlatform {
   private disposed = false;
   private resolveTeardown: () => void = () => undefined;
   private readonly teardown = new Promise<void>((resolve) => { this.resolveTeardown = resolve; });
-  private readonly fileWatches = new Map<number, (filePath: string) => void>();
+  private readonly fileWatches = new Map<number, (event: ExactFileWatchEvent, seen: Set<string>, isActive: () => boolean) => void>();
+  private readonly fileRegistrations = new Map<number, ReturnType<typeof registerRpcFileWatcher>>();
   private readonly headWatches = new Map<number, () => void>();
   private readonly progress = new Map<number, CancellationTokenSource>();
   private readonly processes = new Map<number, ProcessState>();
@@ -119,7 +124,10 @@ export class RpcPlatform implements HostPlatform {
     init: InitializeParams,
     private readonly writeLog: Log = () => undefined
   ) {
-    connection.onClose?.(() => this.dispose());
+    connection.onClose?.(() => {
+      for (const watch of this.fileRegistrations.values()) watch.disconnect();
+      this.dispose();
+    });
     this.folders = init.workspaceFolders;
     this.trusted = init.isWorkspaceTrusted;
     this.settings = { ...init.settings };
@@ -140,9 +148,13 @@ export class RpcPlatform implements HostPlatform {
       }
     });
     connection.onNotification(Methods.filesDidChange, (params) => {
-      const { watchId, paths } = parseFileDidChange(params);
-      for (const path of new Set(paths)) {
-        if (!isRecoveryPath(path)) this.fileWatches.get(watchId)?.(path);
+      const { watchId, events } = parseFileDidChange(params);
+      const seen = new Set<string>();
+      for (const event of events) {
+        if (!isRecoveryPath(event.path) || ('oldPath' in event && !isRecoveryPath(event.oldPath))) {
+          const listener = this.fileWatches.get(watchId);
+          listener?.(event, seen, () => this.fileWatches.get(watchId) === listener);
+        }
       }
     });
     connection.onNotification(Methods.gitDidChangeHead, (params) => {
@@ -232,24 +244,36 @@ export class RpcPlatform implements HostPlatform {
   }
 
   watchFiles(baseDir: string, glob: string, listener: (filePath: string) => void, filter?: FileWatchFilter): FileWatcher {
-    const watchId = this.nextId++;
     const matcher = filter === undefined ? undefined : fileWatchMatcher(baseDir, filter);
-    this.fileWatches.set(watchId, file => { if (matcher?.matches(file) ?? true) listener(file); });
-    this.connection.sendRequest(Methods.filesWatch, { watchId, baseDir, glob, ...(filter === undefined ? {} : { filter }) }).catch(() => {
-      // No path or raw error: the IDE log can end up in bug reports.
-      this.writeLog('files/watch failed');
+    return this.registerFiles({ baseDir, glob, ...(filter === undefined ? {} : { filter }) },
+      pathWatchListener(baseDir, glob, listener, file => matcher?.matches(file) ?? true),
+      (paths, replace) => matcher?.updatePaths(paths, replace));
+  }
+
+  watchExactFiles(request: ExactFileWatchRequest, listener: ExactFileWatchListener): FileWatcher {
+    const matches = exactFileWatchMatcher(request);
+    return this.registerFiles({ baseDir: request.parent, glob: '*', exact: request, eventVersion: 1 },
+      event => { if (matches(event)) listener(event); });
+  }
+
+  private registerFiles(params: Record<string, unknown>, listener: (event: ExactFileWatchEvent, seen: Set<string>, isActive: () => boolean) => void,
+    update: (paths: readonly string[], replace: boolean) => void = () => undefined): FileWatcher {
+    if (this.disposed) return { ready: Promise.resolve({ ready: false, reason: 'disposed' }), dispose() {} };
+    const watchId = this.nextId++;
+    this.fileWatches.set(watchId, listener);
+    let removed = false;
+    const watcher = registerRpcFileWatcher(this.connection, { ...params, watchId, eventVersion: 1 }, () => {
+      removed = true;
+      this.fileWatches.delete(watchId);
+      this.fileRegistrations.delete(watchId);
+    }, (paths, replace) => {
+      update(paths, replace);
+      this.connection.sendNotification(Methods.filesWatchPaths, { watchId, paths, replace });
     });
-    return {
-      updatePaths: (paths, replace) => {
-        if (!this.fileWatches.has(watchId)) return;
-        matcher?.updatePaths(paths, replace);
-        this.connection.sendNotification(Methods.filesWatchPaths, { watchId, paths, replace });
-      },
-      dispose: () => {
-        if (!this.fileWatches.delete(watchId)) return;
-        this.connection.sendNotification(Methods.filesUnwatch, { watchId });
-      },
-    };
+    if (!removed) this.fileRegistrations.set(watchId, watcher);
+    watcher.ready.then(result => { if (!result.ready) this.writeLog(`files/watch ${result.reason}`); }).catch(() => undefined);
+    if (this.disposed) watcher.dispose();
+    return watcher;
   }
 
   async watchGitHead(projectPath: string, onHeadChanged: () => void): Promise<Disposable | undefined> {
@@ -408,6 +432,7 @@ export class RpcPlatform implements HostPlatform {
 
   dispose(): void {
     this.disposed = true;
+    for (const watch of this.fileRegistrations.values()) watch.dispose();
     this.resolveTeardown();
     for (const state of this.processes.values()) {
       state.exited = true; state.exitCode = undefined;

@@ -22,6 +22,7 @@ object ErrorCodes {
     const val INVALID_PARAMS = -32602
     const val INTERNAL_ERROR = -32603
     const val REQUEST_CANCELLED = -32800
+    const val WATCH_REGISTRATION_TIMEOUT = -32001
 }
 
 class ResponseError(val code: Int, message: String) : RuntimeException(message)

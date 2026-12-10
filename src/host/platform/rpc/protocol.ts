@@ -5,6 +5,7 @@
  * type says null.
  */
 
+import type { ExactFileWatchEvent } from '../exactFileWatchMatcher.js';
 import type { WorkspaceFolder } from '../hostPlatform.js';
 
 export type StorageSnapshot = Record<string, unknown>;
@@ -42,6 +43,8 @@ export interface DidChangeSettingsParams {
 export interface FileDidChangeParams {
   watchId: number;
   paths: string[];
+  eventVersion?: 1;
+  events?: ExactFileWatchEvent[];
 }
 
 export interface ProcessDidExitParams {

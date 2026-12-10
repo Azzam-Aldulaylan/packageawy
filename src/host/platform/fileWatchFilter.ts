@@ -1,4 +1,5 @@
 import * as path from 'node:path';
+import type { FileWatchReadiness } from './fileWatchRegistration.js';
 
 /** Portable globs plus evidence paths, including directory membership and resolution misses. */
 export interface FileWatchFilter {
@@ -9,6 +10,8 @@ export interface FileWatchFilter {
 }
 
 export interface FileWatcher {
+  /** Registration completion only. Callers must reread and revalidate after readiness. */
+  readonly ready: Promise<FileWatchReadiness>;
   dispose(): void;
   /** Incremental additions during scans; replacement when old evidence is retired. */
   updatePaths?(paths: readonly string[], replace: boolean): void;

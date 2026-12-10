@@ -4,8 +4,7 @@ import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonPrimitive
 import io.github.azzamaldulaylan.packageawy.files.FileFinder
-import io.github.azzamaldulaylan.packageawy.files.Glob
-import io.github.azzamaldulaylan.packageawy.files.RpcFileWatch
+import io.github.azzamaldulaylan.packageawy.files.FileWatchHandlers
 import io.github.azzamaldulaylan.packageawy.rpc.ErrorCodes
 import io.github.azzamaldulaylan.packageawy.rpc.JsonRpcConnection
 import io.github.azzamaldulaylan.packageawy.rpc.Params
@@ -19,7 +18,6 @@ import java.util.Base64
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executor
-import java.util.concurrent.Executors
 
 /**
  * Registers every client side handler of the protocol in hostPlatform.ts on
@@ -33,10 +31,7 @@ class ClientHandlers(
     private val background: Executor,
     private val log: (String, Throwable?) -> Unit = { _, _ -> },
 ) : AutoCloseable {
-    private val fileWatches = ConcurrentHashMap<String, RpcFileWatch>()
-    private val fileEventScheduler = Executors.newSingleThreadScheduledExecutor { task ->
-        Thread(task, "Packageawy file events").apply { isDaemon = true }
-    }
+    private val fileWatches = FileWatchHandlers(connection, host)
     private val headWatches = ConcurrentHashMap<String, AutoCloseable>()
     private val processes = ConcurrentHashMap<Long, ProcessStop>()
     private val successfulProcesses = ConcurrentHashMap<Long, ProcessStop>()
@@ -166,30 +161,7 @@ class ClientHandlers(
             }, background)
         }
 
-        request("files/watch") { p ->
-            val watchId = p.id("watchId")
-            val baseDir = absolutePath(p.string("baseDir")).toString()
-            val glob = p.string("glob")
-            val filter = p.optObj("filter")
-            val watch = RpcFileWatch(baseDir, filter?.stringList("include")?.map { Glob(it) },
-                filter?.stringList("excludeDirectories")?.toSet() ?: emptySet(),
-                filter?.stringList("paths") ?: emptyList(), fileEventScheduler) { paths ->
-                connection.sendNotification("files/didChange", mapOf("watchId" to watchId, "paths" to paths))
-            }
-            watch.attach(host.watchFiles(baseDir, glob, watch::onPath))
-            fileWatches.put(key(watchId), watch)?.close()
-            null
-        }
-
-        notification("files/watchPaths") { p ->
-            val replace = p.raw("replace")
-            if (replace == null || !replace.isJsonPrimitive || !replace.asJsonPrimitive.isBoolean) {
-                Params.invalid("replace must be a boolean")
-            }
-            fileWatches[key(p.id("watchId"))]?.updatePaths(p.stringList("paths"), replace.asBoolean)
-        }
-
-        notification("files/unwatch") { p -> fileWatches.remove(key(p.id("watchId")))?.close() }
+        fileWatches.register()
 
         request("git/watchHead") { p ->
             val watchId = p.id("watchId")
@@ -325,9 +297,8 @@ class ClientHandlers(
     }
 
     override fun close() {
-        fileEventScheduler.shutdownNow()
-        for (watch in fileWatches.values + headWatches.values) runCatching { watch.close() }
-        fileWatches.clear()
+        fileWatches.close()
+        for (watch in headWatches.values) runCatching { watch.close() }
         headWatches.clear()
         for (slot in processes.values + successfulProcesses.values) slot.release()
         processes.clear()
