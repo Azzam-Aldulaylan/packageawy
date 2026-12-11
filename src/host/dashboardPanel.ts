@@ -35,7 +35,7 @@ import { deriveProjectCacheKey } from '../core/cache/keys.js';
 import { computeSourceFingerprint, sourceFingerprintsMatch } from '../core/cache/sourceFingerprint.js';
 import { PersistentEtagStore } from '../core/cache/persistentEtagStore.js';
 import { PersistentProjectCacheStore } from '../core/cache/projectCacheStore.js';
-import { isSameProjectReload, lockfileWatchDirs, projectCandidateLabel } from '../core/workspace/scan.js';
+import { isSameProjectReload, projectCandidateLabel } from '../core/workspace/scan.js';
 import { NodeHttpClient } from '../core/registry/http.js';
 import type { PerformanceRecorder } from '../core/performance/measurement.js';
 import { createPerformanceSession } from '../core/performance/measurement.js';
@@ -67,6 +67,10 @@ import { fireAndForget } from '../core/fireAndForget.js';
 import { failedRequestSettlement } from './failedRequestSettlement.js';
 import { RequestDelivery, requestHistory, settleOperation, withoutRequest } from './requestContext.js';
 import { isOperationRequest, REQUEST_FAMILIES } from './webviewProtocol.js';
+import { DashboardObservation } from './dashboardObservation.js';
+import { displayBeforeObservation } from './displayBeforeObservation.js';
+
+import { QueuedObservationActions } from './queuedObservationActions.js';
 import { canonicalProjectRoot } from './projectMutationLock.js';
 
 /** Spec's fixed background-refresh cadence: independent of the configurable `cacheTtlMinutes`, which only decides whether a given tick actually needs to do anything (see DashboardController.needsBackgroundRefresh). */
@@ -100,8 +104,8 @@ export interface DashboardPanelOptions {
   createdAt?: number;
   /** Absolute path of a package.json to select on first load instead of asking. */
   initialManifestPath?: string;
-  /** Opted into only by the VS Code host. The sidecar waits for ready. */
   speculativeStartup?: boolean;
+  clock?: import('./branchChangeCoordinator.js').BranchTimerScheduler;
 }
 
 export interface DashboardPanelIntegrationTestSnapshot {
@@ -187,11 +191,8 @@ export class DashboardPanel {
    * whole workspace for new ones.
    */
   private candidateCount = 0;
-  /** A package.json the user asked to open ("Open in Packageawy") that the next initial selection uses. */
   private requestedManifestPath: string | undefined;
-  /** Set by the first `ready`: requests before it supersede speculative startup. */
   private webviewReady = false;
-  /** Opens after startup preparation so its first live message is the ready-time replay. */
   private deliveryReady = false;
   private recoverySnapshotDelivered = false;
   private recoveryInspectionPending = false;
@@ -208,25 +209,47 @@ export class DashboardPanel {
     controller?: DashboardController;
     error?: ProtocolError;
   } | undefined;
-  /** Automatic usage analysis waits until the first ready, including its scan, has settled. */
   private automaticUsageReleased = false;
   private automaticUsagePending = false;
   private automaticUsageForce = false;
   /** Incremented at the start of every `reloadAndScan` call. See that method's doc comment for the race it closes. */
   private reloadGeneration = 0;
 
-  /** file watchers for the currently selected project's manifest/lockfile topology, recreated on every project switch. */
-  private manifestWatcher: Disposable | undefined;
-  /** One watcher per ancestor directory (see setupFileWatchers), never a single glob built by interpolating directory names, which real directory content could break out of. */
-  private lockfileWatchers: Disposable[] = [];
-  private configurationWatchers: Disposable[] = [];
-  /** Source/config watcher used only to obsolete an open project-compatibility review. It never invalidates dashboard dependency facts. */
+  private readonly timers: import('./branchChangeCoordinator.js').BranchTimerScheduler;
+  private readonly queuedActions = new QueuedObservationActions();
+  private observationStatusSent = false;
+  private readonly observation = new DashboardObservation({
+    clock: { setTimeout: (fn, ms) => this.timers.setTimeout(fn, ms), clearTimeout: timer => this.timers.clearTimeout(timer) },
+    log: line => this.platform.log?.(line),
+    platform: { watchExactFiles: (request, listener) => this.platform.watchExactFiles(request, listener) },
+    accepted: (_selection, kind, preparing) => {
+      if (kind === 'lockfile' && this.selectedLockfilePath !== null) this.projectCacheStore.deleteByLockfilePath(this.selectedLockfilePath);
+      this.onWatchedFileEvent(kind, preparing);
+    },
+    refresh: () => {
+      if (this.disposed || this.backgroundStopped || this.branchChangeCoordinator.hasPending) return;
+      this.fileChangeCoordinator.notify('configuration');
+      if (this.invalidationTimer !== undefined) return;
+      this.invalidationTimer = this.timers.setTimeout(() => {
+        this.invalidationTimer = undefined;
+        fireAndForget(this.fileChangeCoordinator.flush(), this.onBackgroundError('file-reload'));
+      }, FILE_EVENT_DEBOUNCE_MS);
+    },
+    isRefreshing: () => this.controller?.scanRunning() ?? false,
+    note: (complete, show, pending) => {
+      this.controller?.setObservationComplete(complete);
+      this.controller?.setObservationPending(pending);
+      if (!complete) this.usageCoordinator.invalidateProjectSource(this.selectedProject?.id);
+      this.postObservationStatus(show, pending);
+    },
+  });
   private projectCompatibilitySourceWatcher: Disposable | undefined;
+  private sourceWatchedProjectId: string | undefined;
   /** The absolute lockfile path the current persisted entry was built against: needed to purge every npm-workspace sibling sharing it once a reload has just replaced it. Null means the selected project has no lockfile. */
   private selectedLockfilePath: string | null = null;
-  private invalidationTimer: NodeJS.Timeout | undefined;
+  private invalidationTimer: unknown | undefined;
   private releaseSourceEventBatch: (() => void) | undefined;
-  private projectCompatibilityInvalidationTimer: NodeJS.Timeout | undefined;
+  private projectCompatibilityInvalidationTimer: unknown | undefined;
   /** Advanced before debouncing so final analysis reads can detect events that race their snapshot. */
   private projectCompatibilitySourceGeneration = 0;
   /** Monotonic dependency/source/config identity for on-demand Smart Cleanup evidence. */
@@ -236,14 +259,13 @@ export class DashboardPanel {
   private gitWatchedProjectPath: string | undefined;
   private gitWatcherSetupGeneration = 0;
   private branchProjectPickerCancellation: CancellationTokenSource | undefined;
-  /** Owns coalescing, upgrade-busy deferral, and serialized generation-checked reloads for watcher events. See fileChangeCoordinator.ts. This panel only owns the actual watcher subscriptions and debounce timing. */
   private readonly fileChangeCoordinator = new FileChangeCoordinator({
     isBusy: () => this.upgradeCoordinator.isMutationBusy(),
     currentGeneration: () => this.reloadGeneration,
     reload: (kinds, generation) => this.reloadAfterFileChange(kinds, generation),
   });
   private readonly branchChangeCoordinator = new BranchChangeCoordinator(
-    realBranchTimerScheduler,
+    { setTimeout: (fn, ms) => this.timers.setTimeout(fn, ms), clearTimeout: timer => this.timers.clearTimeout(timer) },
     {
       isMutationBusy: () => this.upgradeCoordinator.isMutationBusy(),
       reconcile: (generation) => this.reconcileAfterGitHeadChange(generation),
@@ -259,6 +281,7 @@ export class DashboardPanel {
   };
 
   private constructor(platform: HostPlatform, channel: WebviewChannel, options: DashboardPanelOptions) {
+    this.timers = options.clock ?? realBranchTimerScheduler;
     this.platform = platform;
     this.channel = channel;
     this.integrationTestMode = options.integrationTestMode;
@@ -291,6 +314,7 @@ export class DashboardPanel {
           performance.finish({ status: message.status });
         }
         fireAndForget(this.postWebviewMessage(message), this.onBackgroundError('webview-delivery', false));
+        if ('data' in message) this.postObservationStatus();
         if (cancelsRecoveryPaint) this.scheduleRecoveryInspection();
         else if ('data' in message) {
           if (this.recoveryInspectionAttempts > 0) this.scheduleRecoveryInspection();
@@ -415,6 +439,7 @@ export class DashboardPanel {
       this.upgradeCoordinator.disposeWhenIdle();
       this.usageCoordinator.dispose();
       this.smartCleanupMetadataCoordinator.dispose();
+      this.observation.dispose();
       this.disposeWatchers();
       this.gitHeadWatcher?.dispose();
       this.gitHeadWatcher = undefined;
@@ -433,7 +458,6 @@ export class DashboardPanel {
     // Only while the panel is open: disposed above the moment it closes.
     this.backgroundTimer.start();
   }
-
   /** Reveals the open panel. False when none is open. */
   static reveal(): boolean {
     const existing = DashboardPanel.current;
@@ -447,7 +471,6 @@ export class DashboardPanel {
     DashboardPanel.current = panel;
     if (panel.speculativeStartup) panel.startStartup();
   }
-
   /**
    * Selects the project that owns `manifestPath` in the open panel ("Open in
    * Packageawy"). False when no panel is open.
@@ -459,7 +482,6 @@ export class DashboardPanel {
     fireAndForget(existing.openManifest(manifestPath), existing.onBackgroundError('open-manifest'));
     return true;
   }
-
   /**
    * The sidecar's last resort for a rejection nothing handled. Pauses changes
    * in the open panel, stops its background work and shows the banner.
@@ -471,12 +493,10 @@ export class DashboardPanel {
     current.reportRuntimeFailure(context, error);
     return true;
   }
-
   /** The refresh command only refreshes what is already open. It never opens a panel. */
   static async refresh(): Promise<void> {
     await DashboardPanel.current?.handle({ type: 'refresh' });
   }
-
   /**
    * Narrow Extension Host test seam. It is enabled only for VS Code's test
    * extension mode (or the explicit child-process flag used by the runner),
@@ -508,7 +528,6 @@ export class DashboardPanel {
       messages: current.integrationTestMessages.map((event) => ({ ...event })),
     };
   }
-
   /** Dispatches through the same validator and handler used by the webview. */
   static async dispatchIntegrationTestMessage(raw: unknown): Promise<void> {
     const current = DashboardPanel.current;
@@ -542,7 +561,6 @@ export class DashboardPanel {
 
   private bootstrapReadyId: string | undefined;
   private readonly readyRequests = new Map<string, Promise<void>>();
-
   /** A replay of ready shares its original dispatch and never rotates the live epoch. */
   private handleRequest(message: WebviewToHostMessage): Promise<void> {
     if (message.type !== 'ready' || message.request === undefined) return this.handleRequestOnce(message);
@@ -552,7 +570,6 @@ export class DashboardPanel {
     this.readyRequests.set(message.request.id, pending);
     return pending;
   }
-
   /** Register synchronously. A second delivery can only inspect the first request. */
   private async handleRequestOnce(message: WebviewToHostMessage): Promise<void> {
     if (message.type === 'ready') {
@@ -606,7 +623,6 @@ export class DashboardPanel {
         reason: 'The response is not available for display.', facts: this.requests.facts(context) });
     }, message);
   }
-
   /**
    * The one entry point for webview messages. It never rejects: a failure in
    * the message or in the refresh after it is logged and pauses changes.
@@ -640,7 +656,6 @@ export class DashboardPanel {
       this.reportRuntimeFailure('refresh-after-message', error);
     }
   }
-
   /**
    * Logs an unexpected failure. With `fence`, it also pauses changes, stops
    * background work and shows the banner, once. A transaction that already
@@ -665,7 +680,6 @@ export class DashboardPanel {
     }
     this.postRuntimeError();
   }
-
   /** The package a message about stored state is about, for answering it if its handler fails. */
   private requestTarget(message: WebviewToHostMessage): string | undefined {
     if (isChangeStartingMessage(message) || message.type === 'retry-remediation') {
@@ -676,7 +690,6 @@ export class DashboardPanel {
     }
     return undefined;
   }
-
   /** Ends the webview's loading or busy state for the request that failed. */
   private settleFailedRequest(message: WebviewToHostMessage, changeTarget: string | undefined): void {
     if (message.type === 'ready' || message.type === 'refresh') {
@@ -702,7 +715,6 @@ export class DashboardPanel {
       }
     }
   }
-
   /**
    * Ends a load or refresh whose handler failed. With nothing to show (first
    * load, or `loading` replaced the view) it sends the existing fatal error
@@ -752,7 +764,6 @@ export class DashboardPanel {
       }
     }
   }
-
   /**
    * Called once on failure. Turns off everything that would start work on
    * its own: watchers, the refresh timer, the Git HEAD watcher (including a
@@ -763,6 +774,7 @@ export class DashboardPanel {
   private stopBackgroundWork(): void {
     if (this.backgroundStopped) return;
     this.backgroundStopped = true;
+    this.observation.dispose();
     this.disposeWatchers();
     this.gitWatcherSetupGeneration += 1;
     this.gitHeadWatcher?.dispose();
@@ -908,7 +920,7 @@ export class DashboardPanel {
     const cold = this.controller === undefined;
     const controller = await this.ensureController();
     if (controller === undefined) return;
-    const outcome = await controller.handleReady(this.sink);
+    const outcome = cold ? await controller.handleStartupReady(this.sink) : await controller.handleReady(this.sink);
     if (cold && outcome?.status === 'failed' && this.controller === controller) {
       this.clearCurrentProject();
       return;
@@ -917,6 +929,9 @@ export class DashboardPanel {
   }
 
   private async handleOtherMessage(message: Exclude<WebviewToHostMessage, { type: 'ready' }>): Promise<void> {
+    if (this.queuedActions.needsWait(message) && !await this.queuedActions.admit(message, this.observation,
+      () => [this.selectedProject, this.reloadGeneration, this.startupGeneration, this.requests.epoch, this.requests.epochRetired, this.disposed, this.backgroundStopped],
+      () => this.requestTarget(message), reply => this.sink.postMessage(reply))) return;
     if (message.type === 'reveal-check-terminal') { await this.upgradeCoordinator.revealCheckTerminal(message.commandId); return; }
     if (message.type === 'inspect-recovery') {
       if (message.id === undefined && (this.recoveryInspectionPending || this.recoveryInspectionScheduled)) this.scheduleRecoveryInspection();
@@ -1163,7 +1178,6 @@ export class DashboardPanel {
     await controller.handleReady(this.sink);
     this.requestAutomaticUsageRefresh();
   }
-
   /**
    * The webview names an advisory, never a URL. See
    * webviewProtocol.ts's doc on `open-advisory` and
@@ -1182,7 +1196,6 @@ export class DashboardPanel {
     this.controller?.reconcileProjectRoots(new Set(candidates.map(candidate =>
       path.join(candidate.folder.path, candidate.dir))));
   }
-
   /**
    * Re-discovers every candidate and shows the picker, regardless of how
    * many candidates existed the last time discovery ran, so a project
@@ -1243,7 +1256,6 @@ export class DashboardPanel {
 
     await this.reloadAndScan(picked);
   }
-
   /**
    * Before the first project loads, the request becomes the initial
    * selection. After that it switches projects through the same path and
@@ -1295,72 +1307,16 @@ export class DashboardPanel {
     await this.reloadAndScan(target);
   }
 
-  /**
-   * Re-reads a candidate's package.json/the lockfile from disk and
-   * (re)builds the controller's project snapshot before scanning: used by
-   * manual refresh, a successful upgrade, and picking a new project via
-   * `changeProject`, so none of them ever scan against stale, in-memory
-   * manifest/lockfile text. The fetch machinery (httpClient/etagStore/
-   * auditRunner) is shared across every reload via panel-level fields, so a
-   * reload does not lose ETag caching.
-   *
-   * Defaults to `this.selectedProject`: refresh and the post-upgrade
-   * reload both call this with no argument, so they always re-read the
-   * currently selected project, never silently reverting to whichever
-   * candidate discovery happened to find first.
-   *
-   * `reloadGeneration` guards against a subtler race than the upgrade lock
-   * covers: `onDidReceiveMessage` dispatches each message via `void
-   * this.handle(raw)`, unawaited, so nothing stops two `reloadAndScan` calls
-   * from being in flight together (e.g. a slow Refresh on project A racing a
-   * fast "change project" pick of B). Without a generation check, whichever
-   * call's `loadProject` (disk I/O) happens to resolve last wins and
-   * overwrites `this.selectedProject`, which could silently revert an
-   * explicit, later project switch back to an earlier, slower request. This
-   * mirrors the identical "a newer run supersedes an older one outright"
-   * rule `DashboardController.run()` already applies one layer down for
-   * racing scans of the same project. This is the same rule for racing
-   * calls that can now target different projects.
-   *
-   * A watcher event can also arrive during this method's `loadProject`
-   * await: queued in `fileChangeCoordinator` and scheduled behind its own
-   * debounce timer. `setupFileWatchers` below tears down and rebuilds the
-   * watchers once this reload has its fresh data, which cancels that
-   * timer, and since this method never runs through the coordinator's own
-   * `runAndDrain` self-draining loop (that only fires for watcher-triggered
-   * reloads), nothing else would ever flush the queued event. Handled in two
-   * places, not one, because which project a pending event is about
-   * changes partway through this method, right at `setupFileWatchers`:
-   *   - Immediately after `setupFileWatchers` installs the new watchers (for
-   *     a switch), before the next `await`: anything pending right then can
-   *     only be a leftover from the old watchers (nothing has had a chance
-   *     to fire on the brand new ones yet, since no await has happened in
-   *     between): discarded outright, since it was never about the newly
-   *     selected project. Skipped for a same-project reload: there is no
-   *     "old" vs "new" selection to disambiguate, so nothing here would ever
-   *     be anything but relevant.
-   *   - After the forced scan completes, unconditionally: by then
-   *     any old-project leftover has already been cleared (the step above),
-   *     so whatever is pending is guaranteed to be a genuine event from the
-   *     currently active watchers: for the project this method just
-   *     finished reloading, switch or not: always drained, never discarded.
-   *
-   * One more supersession point sits right before that final flush: this
-   * call's `generation` is re-checked against `this.reloadGeneration`
-   * one last time, after the network scan has had the whole
-   * length of that scan to be overtaken by an entirely newer, faster
-   * reloadAndScan call. Superseded here, this call must flush nothing at
-   * all: the newer call already owns (or is about to own) that job for
-   * whatever project is now actually selected.
-   */
   private async reloadAndScan(
     candidate: DiscoveredProject | undefined = this.selectedProject,
     options: { forceUsageRecheck?: boolean; clearOnLoadFailure?: boolean; strict?: boolean } = {}
   ): Promise<BackgroundRefreshOutcome> {
     if (candidate === undefined) return { status: 'superseded' }; // nothing selected yet
 
-    const usageReloadToken = this.usageCoordinator.sourceReloadToken(candidate.id);
-    const previousProjectId = this.selectedProject?.id;
+    let usageReloadToken = this.usageCoordinator.sourceReloadToken(candidate.id);
+    const previous = { project: this.selectedProject, lockfilePath: this.selectedLockfilePath,
+      packageManager: this.selectedPackageManager, count: this.candidateCount };
+    const previousProjectId = previous.project?.id;
     const sameProjectReload = isSameProjectReload(previousProjectId, candidate.id);
     if (!sameProjectReload) {
       this.smartCleanupSourceGeneration += 1;
@@ -1368,21 +1324,6 @@ export class DashboardPanel {
       this.usageCoordinator.invalidateProjectSource(candidate.id);
     }
 
-    // Captured before the disk read even starts, not after: the moment this
-    // reload begins, whatever the existing controller currently considers
-    // eligible must stop being trusted for Upgrade until a matching
-    // revalidation actually completes, and the panel announces that
-    // immediately too (not only once a scan actually starts), so Upgrade
-    // buttons visibly disable for the whole debounce-plus-disk-read window,
-    // not just the network round trip. `revalidation` stays undefined when
-    // there's no existing controller yet (unreachable in practice. See the
-    // method doc: this mirrors the same defensive style as
-    // `this.controller?.dispose()` elsewhere). `generationAtReadStart` is
-    // threaded through to `updateProjectSnapshot` below so it can tell
-    // whether anything else called `beginRevalidation()` while this
-    // specific disk read was in flight. See that method's doc for why
-    // a project reload must never silently claim a later, unrelated event's
-    // generation as its own.
     const controllerBeforeReload = this.controller;
     const revalidation =
       controllerBeforeReload === undefined
@@ -1393,110 +1334,87 @@ export class DashboardPanel {
           };
     revalidation?.controller.announceRevalidating(this.sink);
 
+    this.observation.cancel();
     this.reloadGeneration += 1;
     const generation = this.reloadGeneration;
-    // This reload is authoritative and about to fully replace the current
-    // snapshot itself: anything a watcher had queued (pending or already
-    // deferred behind an upgrade) before this reload began is superseded
-    // outright, never applied on top of what this call is about to write.
-    // (A burst that arrives during this reload's disk read is handled
-    // separately, below. See the method doc.)
     this.fileChangeCoordinator.discardPending();
 
-    let project: ResolvedProject;
-    let controller: DashboardController;
+    const failed = (cause: unknown): BackgroundRefreshOutcome => {
+      if (!(cause instanceof SyntaxError) && !(options.strict ? isExpectedFsError(cause, 'read') : isFsError(cause))) throw cause;
+      if (this.disposed || generation !== this.reloadGeneration) return { status: 'superseded' };
+      const settled = revalidation?.controller.settleProjectLoadFailure(cause, path.join(candidate.folder.path, candidate.dir), revalidation.generationAtReadStart);
+      if (sameProjectReload && settled === false) return { status: 'superseded' };
+      const error = this.toProtocolError(cause);
+      this.usageCoordinator.finishSourceReload(candidate.id, this.usageCoordinator.sourceReloadToken(candidate.id), error);
+      if (options.clearOnLoadFailure === true) {
+        this.clearCurrentProjectForBranch(
+          'The selected package.json disappeared while this branch was loading. Select a project and try again.',
+          'ProjectChangedDuringBranchLoadError'
+        );
+        return readFailure = { status: 'failed', error };
+      }
+      if (!sameProjectReload && this.selectedProject === candidate) {
+        this.clearCurrentProject();
+        this.selectedProject = previous.project; this.selectedLockfilePath = previous.lockfilePath;
+        this.selectedPackageManager = previous.packageManager; this.candidateCount = previous.count;
+        if (previous.project !== undefined) this.setupFileWatchers(previous.project, path.join(previous.project.folder.path, previous.project.dir, 'package.json'));
+      }
+      this.sink.postMessage({ status: 'fatal-error', error });
+      if (this.controller?.lastResultSnapshot() === null) this.clearCurrentProject();
+      return readFailure = { status: 'failed', error };
+    };
+    let controller: DashboardController | undefined, readFailure: BackgroundRefreshOutcome | undefined;
+    let applied = false;
     for (;;) {
       try {
-        project = await this.loadProjectMeasured(candidate, 'Packageawy project reload', options.strict);
+        const project = await this.observeProject(candidate, () => {
+          if (revalidation !== undefined) revalidation.generationAtReadStart = revalidation.controller.readGeneration(path.join(candidate.folder.path, candidate.dir));
+          usageReloadToken = this.usageCoordinator.sourceReloadToken(candidate.id);
+          return this.loadProjectMeasured(candidate, 'Packageawy project reload', options.strict);
+        }, project => {
+          const projectInfo = toProjectInfo(candidate);
+          const canChangeProject = this.candidateCount > 1;
+          const cacheKey = this.cacheKeyFor(candidate, project);
+          if (revalidation === undefined) {
+            controller = this.buildController(project, projectInfo, canChangeProject, cacheKey);
+            this.controller = controller;
+            applied = true;
+          } else {
+            controller = revalidation.controller;
+            applied = controller.updateProjectSnapshot({ ...project, projectInfo, canChangeProject, cacheKey },
+              revalidation.generationAtReadStart).structurallyCurrent;
+          }
+          if (!applied) return;
+          this.selectedProject = candidate;
+          this.setupFileWatchers(candidate, path.join(project.root, 'package.json'));
+          this.selectedLockfilePath = project.lockfilePath;
+        }, () => !this.disposed && generation === this.reloadGeneration, options.strict, failed);
+        if (project === undefined) return { status: 'superseded' };
       } catch (cause) {
         if (!(cause instanceof SyntaxError) && !(options.strict ? isExpectedFsError(cause, 'read') : isFsError(cause))) throw cause;
-        if (this.disposed || generation !== this.reloadGeneration) return { status: 'superseded' };
-        const settled = revalidation?.controller.settleProjectLoadFailure(cause, path.join(candidate.folder.path, candidate.dir), revalidation.generationAtReadStart);
-        if (sameProjectReload && settled === false) return { status: 'superseded' };
-        const error = this.toProtocolError(cause);
-        this.usageCoordinator.finishSourceReload(candidate.id, usageReloadToken, error);
-        if (options.clearOnLoadFailure === true) {
-          this.clearCurrentProjectForBranch(
-            'The selected package.json disappeared while this branch was loading. Select a project and try again.',
-            'ProjectChangedDuringBranchLoadError'
-          );
-          return { status: 'failed', error };
-        }
-        this.sink.postMessage({ status: 'fatal-error', error });
-        if (this.controller?.lastResultEvidence() === null) this.clearCurrentProject();
-        return { status: 'failed', error };
+        return failed(cause);
       }
+      if (readFailure !== undefined) return readFailure;
       if (this.disposed || generation !== this.reloadGeneration) return { status: 'superseded' };
-      const projectInfo = toProjectInfo(candidate);
-      const canChangeProject = this.candidateCount > 1;
-      const cacheKey = this.cacheKeyFor(candidate, project);
-      if (revalidation === undefined) {
-        controller = this.buildController(project, projectInfo, canChangeProject, cacheKey);
-        this.controller = controller;
-      } else {
-        controller = revalidation.controller;
-        const update = controller.updateProjectSnapshot(
-          { ...project, projectInfo, canChangeProject, cacheKey },
-          revalidation.generationAtReadStart
-        );
-        if (!update.structurallyCurrent) {
-          // Keep the old selection and its watchers until the target's disk
-          // inputs are accepted. A newer read of this root needs a reread,
-          // even when no target watcher exists yet to queue one for us.
-          revalidation.generationAtReadStart = controller.beginRevalidation(project.root);
-          continue;
-        }
-      }
-      break;
+      if (applied) break;
     }
-    this.selectedProject = candidate;
-    this.setupFileWatchers(candidate, path.join(project.root, 'package.json'));
-    this.selectedLockfilePath = project.lockfilePath;
-
-    if (!sameProjectReload) {
-      // Before the next await, pending events can only belong to the old
-      // watchers. The accepted snapshot now owns the new selection.
-      this.fileChangeCoordinator.discardPending();
-    }
-    // A same-project manual/post-action refresh already has useful rows on
-    // screen. Keep them visible (marked stale by the revalidation announcement
-    // above) while the forced scan runs. A genuine project switch must still
-    // clear the old project's rows so they are never presented under the new
-    // project identity.
+    if (controller === undefined) return { status: 'superseded' };
+    const displaySettled = this.observation.displaySettled;
+    // Same-project reloads retain stale rows; switches start a fresh table.
     const scanOutcome = sameProjectReload
       ? await controller.refreshInBackground(this.sink, 'structural', options.strict)
       : await controller.handleRefresh(this.sink, options.strict);
+    const finalOutcome = await displaySettled;
+    if (readFailure !== undefined) return readFailure;
 
-    // The network scan can take long enough for an
-    // entirely separate, newer reloadAndScan call (a faster project switch,
-    // or another refresh) to start AND finish while this one was still
-    // awaiting it: that newer call already ran (or is about to run) its
-    // own end-of-method flush, for its own, now-current project. This one is
-    // superseded outright: touching the coordinator here at all would either
-    // duplicate that newer flush or, worse, act on pending state that
-    // belongs to whatever project is now actually selected, not the one this
-    // call was for. Bail without flushing anything.
     if (this.disposed || generation !== this.reloadGeneration) return { status: 'superseded' };
 
-    // Queued, not awaited: dependency data is already published to the
-    // webview above, so usage/cleanup analysis must never block on it: it
-    // runs quietly in the background, or is deferred if something (another
-    // usage analysis, or the mutation lock this call may itself still be
-    // running under, e.g. an upgrade's `reloadFinalState`) is still busy.
-    // See UsageAnalysisCoordinator.requestBackgroundUsageRefresh's doc.
-    this.usageCoordinator.finishSourceReload(candidate.id, usageReloadToken);
+    if (this.observation.complete) this.usageCoordinator.finishSourceReload(candidate.id, usageReloadToken);
     this.requestAutomaticUsageRefresh({ force: options.forceUsageRecheck === true });
 
-    // Whatever is pending now is guaranteed to be from the *currently
-    // active* watchers: any old-project leftover was already cleared above
-    // for a switch, and a same-project reload never had an old/new
-    // distinction to begin with. Always drain, never discard: a no-op if
-    // nothing arrived, otherwise a fresh, mandatory second disk read through
-    // the normal `reloadAfterFileChange` path.
     await this.fileChangeCoordinator.flush();
-    return scanOutcome;
+    return finalOutcome ?? scanOutcome;
   }
-
   /**
    * Reloads the dashboard and then performs one bounded final disk reread.
    * Smart Cleanup uses this host-only evidence to prove that its completion
@@ -1516,7 +1434,7 @@ export class DashboardPanel {
       outcome = await this.reloadAndScan(candidate, { forceUsageRecheck: true, strict: true });
     }
     if (outcome?.status !== 'succeeded' || this.disposed || candidate !== this.selectedProject || controller !== this.controller) return undefined;
-    const evidence = controller.lastResultEvidence();
+    const evidence = controller.lastResultEvidence(true);
     if (evidence === null) return undefined;
 
     const generationAtReadStart = this.smartCleanupSourceGeneration;
@@ -1543,11 +1461,9 @@ export class DashboardPanel {
       confirmedSourceFingerprint,
     };
   }
-
   /**
-   * Applies the package-manager transaction's freshly re-read local project
-   * state without starting a registry/audit scan. Every watcher event queued
-   * before this snapshot is already represented by the read and is discarded;
+   * Applies local transaction facts and starts their early display scan while
+   * validation finishes. Previously queued events are represented by this read;
    * new watchers are installed immediately so later external edits retain the
    * normal structural-invalidation path.
    */
@@ -1558,35 +1474,32 @@ export class DashboardPanel {
     const controller = this.controller;
     if (candidate === undefined || controller === undefined) return undefined;
 
+    this.observation.cancel();
     this.reloadGeneration += 1;
     const generation = this.reloadGeneration;
     // Only events already queued before this read belong to the transaction
     // whose final state we are about to capture. Events arriving during the
     // read remain queued and are drained after the mutation lock is released.
     this.fileChangeCoordinator.discardPending();
-    const generationAtReadStart = controller.beginRevalidation();
-    const project = await this.loadProjectMeasured(candidate, 'Packageawy post-upgrade local refresh', true);
-    if (
-      this.disposed ||
-      generation !== this.reloadGeneration ||
-      candidate !== this.selectedProject ||
-      project.root !== controller.root
-    ) {
-      return undefined;
-    }
-    controller.invalidateCache();
-    const update = controller.updateProjectSnapshot(
-      {
-        ...project,
-        projectInfo: toProjectInfo(candidate),
-        canChangeProject: this.candidateCount > 1,
-        cacheKey: this.cacheKeyFor(candidate, project),
-      },
-      generationAtReadStart
-    );
-    this.setupFileWatchers(candidate, path.join(project.root, 'package.json'));
-    this.selectedLockfilePath = project.lockfilePath;
-    return { project, structurallyCurrent: update.structurallyCurrent };
+    let generationAtReadStart = controller.beginRevalidation();
+    let structurallyCurrent = false;
+    const project = await this.observeProject(candidate, () => {
+      generationAtReadStart = controller.readGeneration();
+      return this.loadProjectMeasured(candidate, 'Packageawy post-upgrade local refresh', true);
+    }, project => {
+      if (project.root !== controller.root) return;
+      controller.invalidateCache();
+      structurallyCurrent = controller.updateProjectSnapshot({ ...project, projectInfo: toProjectInfo(candidate),
+        canChangeProject: this.candidateCount > 1, cacheKey: this.cacheKeyFor(candidate, project) }, generationAtReadStart).structurallyCurrent;
+      this.setupFileWatchers(candidate, path.join(project.root, 'package.json'));
+      this.selectedLockfilePath = project.lockfilePath;
+    }, () => !this.disposed && generation === this.reloadGeneration && candidate === this.selectedProject, true);
+    if (project === undefined || this.disposed || generation !== this.reloadGeneration) return undefined;
+    const readSettled = this.observation.readSettled;
+    if (project !== undefined) fireAndForget(controller.refreshInBackground(this.sink, 'structural', true), this.onBackgroundError('background-refresh', false));
+    const finalProject = await readSettled;
+    if (this.disposed || generation !== this.reloadGeneration) return undefined;
+    return finalProject === undefined ? undefined : { project: finalProject, structurallyCurrent };
   }
 
   private mutationEnrichment:
@@ -1596,7 +1509,6 @@ export class DashboardPanel {
         state: 'running' | 'succeeded' | 'failed' | 'cancelled' | 'superseded';
       }
     | undefined;
-
   /** Starts only the derived/network phase after local facts are already visible. */
   private async refreshMutationEnrichmentInBackground(
     refreshId: string,
@@ -1687,6 +1599,7 @@ export class DashboardPanel {
 
   /** Discovery and disk reads are speculative too. Never select or write from an old request. */
   private startStartup(): void {
+    this.observation.cancel();
     this.startupGeneration += 1;
     this.reloadGeneration += 1;
     const previousProjectId = this.selectedProject?.id;
@@ -1712,6 +1625,11 @@ export class DashboardPanel {
     this.startup = startup;
     const requested = this.requestedManifestPath;
     const isCurrent = (): boolean => !this.disposed && startup.generation === this.startupGeneration;
+    const failed = (cause: unknown): BackgroundRefreshOutcome => {
+      const error = this.toProtocolError(cause);
+      if (isCurrent()) { startup.error = error; this.sink.postMessage({ status: 'fatal-error', error }); }
+      return { status: 'failed', error };
+    };
     startup.preparation = (async () => {
       const performance = createPerformanceSession('Packageawy project load', this.performanceEnabled());
       try {
@@ -1726,17 +1644,17 @@ export class DashboardPanel {
         startup.candidate = candidate;
         this.candidateCount = candidates.length;
         this.selectedProject = candidate;
-        const project = await loadProject(this.platform, candidate, performance);
-        if (!isCurrent()) return;
-        this.setupFileWatchers(candidate, path.join(project.root, 'package.json'));
-        this.selectedLockfilePath = project.lockfilePath;
-        const controller = this.buildController(project, toProjectInfo(candidate), candidates.length > 1,
-          this.cacheKeyFor(candidate, project));
-        this.controller = controller;
-        startup.controller = controller;
-        controller.startStartup(this.sink);
+        await this.observeProject(candidate, () => loadProject(this.platform, candidate, performance), project => {
+          this.setupFileWatchers(candidate, path.join(project.root, 'package.json'));
+          this.selectedLockfilePath = project.lockfilePath;
+          const controller = this.buildController(project, toProjectInfo(candidate), candidates.length > 1,
+            this.cacheKeyFor(candidate, project));
+          this.controller = controller;
+          startup.controller = controller;
+        }, isCurrent, false, failed);
+        if (isCurrent()) startup.controller?.startStartup(this.sink);
       } catch (cause) {
-        if (isCurrent()) startup.error = this.toProtocolError(cause);
+        if (isCurrent()) failed(cause);
       } finally {
         performance.finish();
       }
@@ -1769,26 +1687,32 @@ export class DashboardPanel {
     const performance = createPerformanceSession('Packageawy project load', this.performanceEnabled());
     const generation = this.reloadGeneration;
     const isCurrent = (): boolean => !this.disposed && generation === this.reloadGeneration;
+    const failed = (cause: unknown): BackgroundRefreshOutcome => {
+      const error = this.toProtocolError(cause);
+      if (isCurrent()) this.sink.postMessage({ status: 'fatal-error', error });
+      return { status: 'failed', error };
+    };
     try {
       const candidate = await this.selectInitialProject(performance, isCurrent);
       if (!isCurrent() || candidate === undefined) return undefined;
-
-      const project = await loadProject(this.platform, candidate, performance, undefined, strict);
-      if (!isCurrent()) return undefined;
       this.selectedProject = candidate;
-
-      this.setupFileWatchers(candidate, path.join(project.root, 'package.json'));
-      this.selectedLockfilePath = project.lockfilePath;
-      this.controller = this.buildController(
-        project,
-        toProjectInfo(candidate),
-        this.candidateCount > 1,
-        this.cacheKeyFor(candidate, project)
-      );
-      return this.controller;
+      const initial = await this.observeProject(candidate, () => loadProject(this.platform, candidate, performance, undefined, strict), project => {
+        this.selectedProject = candidate;
+        this.setupFileWatchers(candidate, path.join(project.root, 'package.json'));
+        this.selectedLockfilePath = project.lockfilePath;
+        this.controller = this.buildController(project, toProjectInfo(candidate), this.candidateCount > 1,
+          this.cacheKeyFor(candidate, project));
+      }, isCurrent, strict);
+      if (!isCurrent() || initial === undefined) return undefined;
+      const controller = this.controller, readSettled = this.observation.readSettled;
+      controller?.startStartup(this.sink);
+      const project = await readSettled;
+      return isCurrent() && project !== undefined ? controller : undefined;
     } catch (cause) {
       if (!isCurrent()) return undefined;
-      this.sink.postMessage({ status: 'fatal-error', error: this.toProtocolError(cause) });
+      failed(cause);
+      this.controller?.dispose();
+      this.controller = undefined;
       return undefined;
     } finally {
       performance.finish();
@@ -1844,18 +1768,8 @@ export class DashboardPanel {
   ): DashboardController {
     this.selectedPackageManager = project.packageManager;
     return new DashboardController({
-      root: project.root,
-      manifestText: project.manifestText,
-      lockfileText: project.lockfileText,
-      lockfilePath: project.lockfilePath,
-      packageManager: project.packageManager,
-      importerId: project.importerId,
-      lockfileName: project.lockfileName,
-      otherPackageManager: project.otherPackageManager ?? null,
-      mutationTarget: project.mutationTarget,
-      registry: project.registry,
-      resolvedRegistry: project.resolvedRegistry,
-      peerPolicy: project.peerPolicy,
+      onScanSettled: () => this.observation.resumeRetry(),
+      ...project,
       httpClient: this.httpClient,
       etagStore: this.etagStore,
       auditRunner: this.auditRunner,
@@ -1883,6 +1797,41 @@ export class DashboardPanel {
     return dashboardError(cause, (line) => this.platform.log?.(line));
   }
 
+  private async observeProject(candidate: DiscoveredProject, discover: () => Promise<ResolvedProject>,
+    publish: (project: ResolvedProject, complete: boolean) => void, isCurrent: () => boolean, strict = false,
+    failed?: (cause: unknown) => BackgroundRefreshOutcome | void): Promise<ResolvedProject | undefined> {
+    if (this.backgroundStopped) {
+      this.observation.displaySettled = Promise.resolve();
+      this.observation.readSettled = Promise.resolve(undefined);
+      const project = await discover();
+      if (!isCurrent()) return undefined;
+      publish(project, false);
+      this.controller?.setObservationComplete(false);
+      this.controller?.setObservationPending(true);
+      this.observation.complete = false;
+      this.observation.readSettled = Promise.resolve(project);
+      return project;
+    }
+    return displayBeforeObservation({ observation: this.observation, candidate, discover, publish, current: isCurrent, strict,
+      applied: (project, complete) => {
+        this.selectedLockfilePath = project.lockfilePath; this.selectedPackageManager = project.packageManager;
+        if (complete) this.fileChangeCoordinator.discardPending();
+      },
+      snapshot: project => ({ ...project, projectInfo: toProjectInfo(candidate), canChangeProject: this.candidateCount > 1,
+        cacheKey: this.cacheKeyFor(candidate, project) }),
+      controller: () => this.controller, sink: this.sink,
+      failed });
+  }
+
+  private postObservationStatus(show = this.observation.showNote, pending = this.observation.pending): void {
+    if (!show && !pending && this.shownDashboardStatus === 'fatal-error') { this.observationStatusSent = false; return; }
+    if (!show && !pending && !this.observationStatusSent) return;
+    this.observationStatusSent = show || pending;
+    const lastCheckedAt = this.controller?.displayValidationTime();
+    this.sink.postMessage({ status: 'watch-observation', complete: this.observation.complete, pending,
+      showNote: show, ...(lastCheckedAt === undefined ? {} : { lastCheckedAt }) });
+  }
+
   private async loadProjectMeasured(candidate: DiscoveredProject, operation: string, strict = false): Promise<ResolvedProject> {
     const performance = createPerformanceSession(operation, this.performanceEnabled());
     try {
@@ -1892,7 +1841,6 @@ export class DashboardPanel {
     }
   }
 
-  /** project identity (stable across scans) plus registry. See deriveProjectCacheKey for why both are needed to avoid cross-registry contamination within the same project. */
   private cacheKeyFor(candidate: DiscoveredProject, project: ResolvedProject): string {
     return deriveProjectCacheKey(candidate.id, project.registry, project.packageManager, project.resolvedRegistry.scoped);
   }
@@ -1918,20 +1866,14 @@ export class DashboardPanel {
   }
 
   private disposeWatchers(): void {
-    this.manifestWatcher?.dispose();
-    this.manifestWatcher = undefined;
-    for (const watcher of this.lockfileWatchers) watcher.dispose();
-    this.lockfileWatchers = [];
-    for (const watcher of this.configurationWatchers) watcher.dispose();
-    this.configurationWatchers = [];
     this.projectCompatibilitySourceWatcher?.dispose();
     this.projectCompatibilitySourceWatcher = undefined;
     if (this.invalidationTimer !== undefined) {
-      clearTimeout(this.invalidationTimer);
+      this.timers.clearTimeout(this.invalidationTimer);
       this.invalidationTimer = undefined;
     }
     if (this.projectCompatibilityInvalidationTimer !== undefined) {
-      clearTimeout(this.projectCompatibilityInvalidationTimer);
+      this.timers.clearTimeout(this.projectCompatibilityInvalidationTimer);
       this.projectCompatibilityInvalidationTimer = undefined;
     }
     this.releaseSourceEventBatch?.();
@@ -1959,6 +1901,7 @@ export class DashboardPanel {
 
   private onGitHeadChanged(): void {
     if (this.disposed || this.backgroundStopped) return;
+    this.observation.cancel();
     this.branchProjectPickerCancellation?.cancel();
     // Supersede an in-flight reload immediately. The debounced reconciliation
     // below owns the first snapshot that may become authoritative on this HEAD.
@@ -1973,11 +1916,11 @@ export class DashboardPanel {
     this.upgradeCoordinator.handleDependencySourceChanged();
     this.fileChangeCoordinator.discardPending();
     if (this.invalidationTimer !== undefined) {
-      clearTimeout(this.invalidationTimer);
+      this.timers.clearTimeout(this.invalidationTimer);
       this.invalidationTimer = undefined;
     }
     if (this.projectCompatibilityInvalidationTimer !== undefined) {
-      clearTimeout(this.projectCompatibilityInvalidationTimer);
+      this.timers.clearTimeout(this.projectCompatibilityInvalidationTimer);
       this.projectCompatibilityInvalidationTimer = undefined;
     }
     this.releaseSourceEventBatch?.();
@@ -1988,6 +1931,7 @@ export class DashboardPanel {
   /** Supersede all work and return to the ordinary full discovery/load path. */
   private clearCurrentProject(): void {
     this.reloadGeneration += 1;
+    this.observation.cancel();
     this.startupGeneration += 1;
     this.startup = undefined;
     this.branchProjectPickerCancellation?.cancel();
@@ -2003,6 +1947,7 @@ export class DashboardPanel {
     this.selectedPackageManager = null;
     this.selectedLockfilePath = null;
     this.candidateCount = 0;
+    this.observation.reset();
     this.disposeWatchers();
     this.gitWatcherSetupGeneration += 1;
     this.gitHeadWatcher?.dispose();
@@ -2088,35 +2033,14 @@ export class DashboardPanel {
     fireAndForget(this.upgradeCoordinator.checkOpenAnalysisFreshness(), this.onBackgroundError('freshness-check', false));
   }
 
-  /**
-   * Recreated on every project switch/reload so watchers always track the
-   * currently selected project's actual files.
-   *
-   * One watcher per ancestor directory `lockfileWatchDirs` returns: every
-   * directory `nearestLockfileDir` could ever resolve to for this project,
-   * up to the workspace folder root: each watching only the fixed pattern
-   * `{package-lock.json,npm-shrinkwrap.json,pnpm-lock.yaml}`. Deliberately not a single
-   * watcher built by interpolating every ancestor directory name into one
-   * glob string: a directory name is real filesystem content the workspace
-   * happens to contain, and a legal one containing `*`, `?`, `[`, `]`, `{`,
-   * `}`, or `,` would be reinterpreted as glob syntax instead of matched
-   * literally. See lockfileWatchDirs's doc. Each directory here is used
-   * only as the watcher's literal base directory, exactly like the manifest
-   * watcher below already does. Only the hardcoded filenames, which this
-   * codebase controls, ever appear in the glob pattern itself.
-   */
   private setupFileWatchers(candidate: DiscoveredProject, manifestPath: string): void {
     // After a failure, a read-only refresh must not bring the watchers back.
     if (this.backgroundStopped) return;
-    this.disposeWatchers();
-    this.projectCompatibilitySourceGeneration += 1;
     this.setupGitHeadWatcher(manifestPath);
-
-    this.manifestWatcher = this.platform.watchFiles(
-      path.dirname(manifestPath),
-      path.basename(manifestPath),
-      () => this.onWatchedFileEvent('manifest')
-    );
+    if (this.sourceWatchedProjectId === candidate.id && this.projectCompatibilitySourceWatcher !== undefined) return;
+    this.disposeWatchers();
+    this.sourceWatchedProjectId = candidate.id;
+    this.projectCompatibilitySourceGeneration += 1;
 
     const projectBase = candidate.dir === ''
       ? candidate.folder.path
@@ -2131,7 +2055,7 @@ export class DashboardPanel {
       // A bounded collection window: continuous relevant events cannot keep
       // moving the refresh deadline, and pending usage keeps one owner.
       if (this.projectCompatibilityInvalidationTimer !== undefined) return;
-      this.projectCompatibilityInvalidationTimer = setTimeout(() => {
+      this.projectCompatibilityInvalidationTimer = this.timers.setTimeout(() => {
         this.projectCompatibilityInvalidationTimer = undefined;
         this.releaseSourceEventBatch?.();
         this.releaseSourceEventBatch = undefined;
@@ -2146,29 +2070,6 @@ export class DashboardPanel {
       onProjectCompatibilitySourceEvent
     );
 
-    const onConfigurationEvent = (): void => this.onWatchedFileEvent('configuration');
-    this.configurationWatchers.push(
-      this.platform.watchFiles(path.dirname(manifestPath), '.npmrc', onConfigurationEvent)
-    );
-
-    const onLockfileEvent = (): void => this.onWatchedFileEvent('lockfile');
-    for (const dir of lockfileWatchDirs(candidate.dir)) {
-      const dirPath = path.join(candidate.folder.path, dir);
-      this.lockfileWatchers.push(
-        this.platform.watchFiles(dirPath, '{package-lock.json,npm-shrinkwrap.json,pnpm-lock.yaml}', onLockfileEvent)
-      );
-      // Everything the mutation target is resolved from, at every level
-      // inside the folder: an ancestor package.json can start or stop
-      // claiming this project as a workspace member, and settings or a
-      // pnpmfile can move the lockfile. The project's own package.json and
-      // .npmrc already have watchers above.
-      const targetInputs = dir === candidate.dir
-        ? '{pnpm-workspace.yaml,pnpm-workspace.yml,.pnpmfile.cjs,.pnpmfile.mjs}'
-        : '{package.json,.npmrc,pnpm-workspace.yaml,pnpm-workspace.yml,.pnpmfile.cjs,.pnpmfile.mjs}';
-      this.configurationWatchers.push(
-        this.platform.watchFiles(dirPath, targetInputs, onConfigurationEvent)
-      );
-    }
   }
 
   /**
@@ -2184,7 +2085,7 @@ export class DashboardPanel {
    * `ready` (Upgrade buttons enabled) for the whole debounce window even
    * though the host has already revoked eligibility for it.
    */
-  private onWatchedFileEvent(kind: FileChangeKind): void {
+  private onWatchedFileEvent(kind: FileChangeKind, preparing = false): void {
     if (this.disposed || this.backgroundStopped) return;
     this.controller?.beginRevalidation();
     this.controller?.announceRevalidating(this.sink);
@@ -2193,8 +2094,9 @@ export class DashboardPanel {
     this.upgradeCoordinator.handleDependencySourceChanged();
     if (this.branchChangeCoordinator.hasPending) return;
     this.fileChangeCoordinator.notify(kind);
-    if (this.invalidationTimer !== undefined) clearTimeout(this.invalidationTimer);
-    this.invalidationTimer = setTimeout(() => {
+    if (preparing) return;
+    if (this.invalidationTimer !== undefined) this.timers.clearTimeout(this.invalidationTimer);
+    this.invalidationTimer = this.timers.setTimeout(() => {
       this.invalidationTimer = undefined;
       fireAndForget(this.fileChangeCoordinator.flush(), this.onBackgroundError('file-reload'));
       // A watcher event only requests revalidation. Compare the retained
@@ -2231,7 +2133,8 @@ export class DashboardPanel {
   private async reloadAfterFileChange(kinds: ReadonlySet<FileChangeKind>, generation: number): Promise<void> {
     const candidate = this.selectedProject;
     const controller = this.controller;
-    if (candidate === undefined || controller === undefined) return;
+    if (candidate === undefined) return;
+    if (controller === undefined) { await this.reloadAndScan(candidate); return; }
     // Every drained coordinator iteration is its revalidation attempt,
     // called again here even though `onWatchedFileEvent` already called it
     // for the raw event that led here, so that a burst drained automatically
@@ -2240,25 +2143,25 @@ export class DashboardPanel {
     // discarded) so `updateProjectSnapshot` (inside `reloadControllerFromDisk`
     // below) can tell whether anything else called `beginRevalidation()`
     // while this disk read was in flight. See that method's doc.
-    const usageReloadToken = this.usageCoordinator.sourceReloadToken(candidate.id);
-    const generationAtReadStart = controller.beginRevalidation();
+    let usageReloadToken = this.usageCoordinator.sourceReloadToken(candidate.id);
+    let generationAtReadStart = controller.beginRevalidation();
     controller.announceRevalidating(this.sink);
     const previousLockfilePath = this.selectedLockfilePath;
 
-    // A shared npm-workspace root lockfile affects every member project, not
-    // just this one: purge by the previous resolved path (what every
-    // currently-persisted entry, including sibling members with no live
-    // controller right now, was actually keyed against) before reloading,
-    // not after. `reloadControllerFromDisk` below ends by persisting a fresh
-    // entry for this project's cacheKey under its (possibly identical,
-    // a lockfile content edit with no topology change is the common case)
-    // resolved lockfile path. Purging afterward by that same path would
-    // immediately delete the entry this very reload just wrote.
+    // Evict every member's shared-lockfile cache before reload, so the newly
+    // persisted entry survives this burst's invalidation.
     if (kinds.has('lockfile') && previousLockfilePath !== null) {
       this.projectCacheStore.deleteByLockfilePath(previousLockfilePath);
     }
 
-    let outcome;
+    let outcome, readFailed = false, displaySettled = Promise.resolve() as DashboardObservation['displaySettled'];
+    const failed = (cause: unknown): void => {
+      if (this.disposed || this.backgroundStopped || generation !== this.reloadGeneration || candidate !== this.selectedProject) return;
+      if (!controller.settleProjectLoadFailure(cause, path.join(candidate.folder.path, candidate.dir), generationAtReadStart)) return;
+      readFailed = true;
+      this.usageCoordinator.finishSourceReload(candidate.id, this.usageCoordinator.sourceReloadToken(candidate.id), this.toProtocolError(cause));
+      this.sink.postMessage({ status: 'fatal-error', error: this.toProtocolError(cause) });
+    };
     try {
       outcome = await reloadControllerFromDisk({
         candidate,
@@ -2267,32 +2170,27 @@ export class DashboardPanel {
         sink: this.sink,
         source: this.reloadSource,
         generationAtReadStart,
-        // A failure that lands while the disk read is in flight must not start a scan.
+        prepare: async (discover, publish) => {
+          const project = await this.observeProject(candidate, () => {
+            generationAtReadStart = controller.readGeneration();
+            usageReloadToken = this.usageCoordinator.sourceReloadToken(candidate.id);
+            return discover() as Promise<ResolvedProject>;
+          }, project => publish(project, generationAtReadStart), () => !this.disposed && !this.backgroundStopped &&
+            generation === this.reloadGeneration && candidate === this.selectedProject, false, failed);
+          displaySettled = this.observation.displaySettled;
+          return project;
+        },
         isStillCurrent: () => !this.disposed && !this.backgroundStopped &&
           generation === this.reloadGeneration && candidate === this.selectedProject,
       });
-    } catch (cause) {
-      if (this.disposed || this.backgroundStopped || generation !== this.reloadGeneration || candidate !== this.selectedProject) return;
-      if (!controller.settleProjectLoadFailure(cause, path.join(candidate.folder.path, candidate.dir), generationAtReadStart)) return;
-      this.usageCoordinator.finishSourceReload(candidate.id, usageReloadToken, this.toProtocolError(cause));
-      this.sink.postMessage({ status: 'fatal-error', error: this.toProtocolError(cause) });
-      return;
-    }
-    if (this.disposed || !outcome.applied) return;
+      await displaySettled;
+    } catch (cause) { failed(cause); return; }
+    if (this.disposed || readFailed || !outcome.applied) return;
 
-    // `reloadControllerFromDisk`'s `isStillCurrent` check above only runs
-    // once, right after its `loadProject` disk read resolves: before the
-    // network scan (`refreshInBackground`) it awaits next. A switch can
-    // start and fully complete during that scan, same as the disk-read gap
-    // this method's doc explains: re-check both generation and candidate
-    // identity again here, right before mutating panel-level state, so a
-    // stale `outcome` from an old project can never install its watchers or
-    // lockfile path over whatever project is now actually selected.
+    // Recheck ownership after the network scan as well as the disk read.
     if (generation !== this.reloadGeneration || candidate !== this.selectedProject) return;
 
-    this.setupFileWatchers(candidate, path.join(outcome.project.root, 'package.json'));
-    this.selectedLockfilePath = outcome.project.lockfilePath;
-    this.usageCoordinator.finishSourceReload(candidate.id, usageReloadToken);
+    if (this.observation.complete) this.usageCoordinator.finishSourceReload(candidate.id, usageReloadToken);
     // The watcher event cleared the likely-unused findings. Bring them back
     // for the new source. Some editors report a change only after the
     // change's own refresh has already run.

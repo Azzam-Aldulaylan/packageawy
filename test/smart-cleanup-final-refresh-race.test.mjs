@@ -1,3 +1,4 @@
+import { panelExactWatch, fixtureWatchPlan } from './helpers/panel-exact-watch.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
@@ -57,6 +58,7 @@ async function fixture(t, { autoClose = false, watcher = 'stable', hostKind = 'v
       const watch = { baseDir, glob, listener, active: true }; watches.push(watch);
       return { dispose() { watch.active = false; } };
     },
+    watchExactFiles: panelExactWatch(watches),
     watchGitHead: async () => undefined,
     showWarningMessage() {}, showInformationMessage() {}, showErrorMessage() {},
     showModalWarning: async () => undefined,
@@ -81,6 +83,7 @@ async function fixture(t, { autoClose = false, watcher = 'stable', hostKind = 'v
     postMessage: message => { assert.ok(isHostToWebviewMessage(message), JSON.stringify(message)); posted.push(message); view.event(message); },
     onDidReceiveMessage() {}, onDidDispose: listener => { dispose = listener; }, reveal() {},
   }, { extensionVersion: 'test', integrationTestMode: false });
+  panel.observation.swapper.options.plan = fixtureWatchPlan;
   t.after(() => dispose());
   panel.deliveryReady = true;
   // Background usage is outside this test. App receives the same reviewed
@@ -175,8 +178,10 @@ for (const hostKind of ['vscode', 'jetbrains']) test(`${hostKind}: persistent su
   const f = await fixture(t, { hostKind, watcher: 'persistent' });
   await assertSuccess(f, false);
   assert.equal(f.result.smartCleanup.status, 'partial');
-  assert.deepEqual(f.scanOutcomes, ['superseded', 'superseded']);
-  assert.equal(f.finalScans, 2);
+  // Each of the two bounded reload attempts has an early scan and one final
+  // scan when an event supersedes its early inputs during watch preparation.
+  assert.deepEqual(f.scanOutcomes, ['superseded', 'superseded', 'superseded', 'superseded']);
+  assert.equal(f.finalScans, 4);
   assert.deepEqual(f.result.smartCleanup.metrics, []);
   assert.match(html(f.view), /Final dashboard counts could not be refreshed\. Analyze the current project to update them\./);
   assert.equal(workspace(f.view).props.state.result.metricsNote, f.result.smartCleanup.reason);

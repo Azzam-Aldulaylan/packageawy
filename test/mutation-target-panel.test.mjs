@@ -47,11 +47,11 @@ test('watchers cover every file the mutation target is resolved from inside the 
   const live = s.watchers.filter((watcher) => !watcher.disposed);
   const globsAt = (dir) => live.filter((watcher) => watcher.base === path.join(s.root, dir)).map((watcher) => watcher.glob).join(' ');
   for (const dir of ['', 'packages']) {
-    for (const name of ['package.json', '.npmrc', 'pnpm-workspace.yaml', '.pnpmfile.cjs', '.pnpmfile.mjs']) {
+    for (const name of ['package.json', 'package-lock.json', 'pnpm-lock.yaml']) {
       assert.ok(globsAt(dir).includes(name), `${name} is watched at ${dir || 'the folder root'}`);
     }
   }
-  for (const name of ['pnpm-workspace.yaml', '.pnpmfile.cjs', '.npmrc', 'package.json']) {
+  for (const name of ['.npmrc', 'package.json', 'package-lock.json']) {
     assert.ok(globsAt('packages/app').includes(name), `${name} is watched in the project`);
   }
 });

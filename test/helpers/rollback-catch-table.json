@@ -1162,7 +1162,17 @@
   {
     "id": "dashboardController.ts#2",
     "file": "src/host/dashboardController.ts",
-    "line": 1127,
+    "line": 507,
+    "func": "finishObservationDisplay",
+    "allowed": "Default: any errno. Strict: read",
+    "mode": "propagate",
+    "decision": "Retained-result cache publication keeps the scan's graceful default and strict mutation mode. Unlisted failures propagate; an ordinary cache failure revokes derived authority without becoming a disk-read failure.",
+    "fsMode": "Graceful default / explicit strict"
+  },
+  {
+    "id": "dashboardController.ts#3",
+    "file": "src/host/dashboardController.ts",
+    "line": 1152,
     "func": "run",
     "allowed": "Default: any errno. Strict: FetchError, SyntaxError, YAMLException, UnsupportedLockfileError, UnsupportedPnpmLockfileError, cancellation or read",
     "mode": "propagate",

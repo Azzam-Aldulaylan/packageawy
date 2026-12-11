@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
+import { writeFileSync } from 'node:fs';
 import { panel, deferred, json, lockfile, until } from './helpers/dashboard-startup.mjs';
 
 const kinds = ['full', 'structural', 'time', 'local-mutation', 'startup', 'ready'];
@@ -19,6 +20,7 @@ test('seeded multi-project disk/scan/watcher/switch interleavings converge using
     const disk = new Map([['a', 0], ['b', 100]]);
     const detail = () => `seed ${seed}: ${trace.join(' > ')}`;
     const s = await panel(t, { projects: ['a', 'b'], early: false, ttl: 0 });
+    writeFileSync(path.join(s.root, 'b/package-lock.json'), lockfile.replaceAll('1.0.0', version(100)));
     s.gate.resolve();
     s.current.requestAutomaticUsageRefresh = () => {};
     const check = (rows, name, destination) => {
@@ -83,6 +85,7 @@ test('seeded multi-project disk/scan/watcher/switch interleavings converge using
       covered.add('watcher');
       const name = s.current.selectedProject.dir;
       disk.set(name, disk.get(name) + 1); trace.push(`watcher:${name}`);
+      writeFileSync(path.join(s.root, name, 'package-lock.json'), lockfile.replaceAll('1.0.0', version(disk.get(name))));
       const live = s.watchers.find(w => !w.disposed && w.base === path.join(s.root, name) && w.glob.includes('package-lock.json'));
       assert.ok(live, detail());
       live.listener(path.join(s.root, name, 'package-lock.json'));
@@ -122,7 +125,7 @@ test('seeded multi-project disk/scan/watcher/switch interleavings converge using
       watcher();
       releaseRead(pendingReads().find(read => read.name === 'b'));
       await drain(); await switching; converged();
-      assert.equal(reads.filter(read => read.name === 'b').length, 1, detail());
+      assert.equal(reads.filter(read => read.name === 'b').length, 3, detail());
 
       // A failing watcher read with another event during it already has a
       // mandatory retry queued by the production coordinator's drain loop.

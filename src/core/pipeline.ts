@@ -38,6 +38,7 @@ import { ABBREVIATED_ACCEPT, fetchAllVersions, fetchPackument } from './registry
 import type { PackumentDoc } from './registry/versions.js';
 import { DEFAULT_CONCURRENCY, runPool } from './registry/pool.js';
 import { limitMetadataRequests } from './registry/requestLimiter.js';
+import { scanResources } from './registry/scanResources.js';
 import { registryForPackage } from './registry/npmrc.js';
 import { resolveUpgradeCandidate } from './upgrade/candidate.js';
 import type { Advisory, AttributedAdvisory, FixAvailable, PackageRow, ScanDataAvailability, VersionInfo } from './types.js';
@@ -198,9 +199,10 @@ export async function buildPackageRows(
 ): Promise<BuildPackageRowsResult> {
   const { root, manifestText, lockfileText, registry, signal } = options;
   const recorder = options.performance ?? NOOP_PERFORMANCE_RECORDER;
-  const httpClient = instrumentHttpClient(options.httpClient, recorder);
+  const resources = scanResources(options.httpClient, options.etagStore, signal);
+  const httpClient = instrumentHttpClient(resources.httpClient, recorder);
   const metadataClient = limitMetadataRequests(httpClient, options.concurrency);
-  const etagStore = instrumentEtagStore(options.etagStore, recorder);
+  const etagStore = instrumentEtagStore(resources.etagStore, recorder);
   const resolvedRegistry = options.resolvedRegistry;
   const registryFor = (name: string): string =>
     resolvedRegistry === undefined ? registry : registryForPackage(resolvedRegistry, name);

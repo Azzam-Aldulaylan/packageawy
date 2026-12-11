@@ -103,6 +103,28 @@ test('structural-only planned inputs reject ordinary directory changes', async (
 });
 
 for (const [label, p, base] of [['macOS', path.posix, '/Users/dev/project'], ['Windows', path.win32, 'C:\\Users\\dev\\project']]) {
+  test(`${label} planner preserves conservative unknown segments below known sensitive parents`, async () => {
+    const parent = p.join(base, 'Empty');
+    const target = p.join(parent, 'npmrc');
+    const directory = { isDirectory: () => true, isSymbolicLink: () => false };
+    const plan = await planExactFileWatches([{ path: target }], {
+      folderPath: base, homeDir: p.dirname(base),
+      casePolicy: directory => directory === parent ? 'insensitive' : 'sensitive',
+    }, { path: p, realpath: async file => file, readlink: async () => assert.fail('not a link'),
+      lstat: async file => {
+        if (file === target) throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+        return directory;
+      } });
+    assert.equal(plan.complete, true);
+    const request = plan.requests.find(request => request.parent === parent);
+    assert.equal(request.caseSensitivity, 'insensitive');
+    assert.equal(request.caseSensitivityBySegment.at(-2), 'sensitive', 'Empty belongs to its known sensitive parent');
+    assert.equal(request.caseSensitivityBySegment.at(-1), 'insensitive', 'npmrc belongs to the unproven directory');
+    const match = exactFileWatchMatcher(JSON.parse(JSON.stringify(request)), p);
+    assert.equal(match({ kind: 'create', path: p.join(parent, 'NPMRC') }), true);
+    assert.equal(match({ kind: 'create', path: p.join(base, 'empty/NPMRC') }), false);
+    assert.equal(match({ kind: 'create', path: p.join(parent, 'NPMRC-other') }), false);
+  });
   for (const outer of ['insensitive', 'sensitive']) {
     test(`${label} nested volume below a case-${outer} opened folder preserves structural coverage and segment identities`, async () => {
       const volume = p.join(base, 'Volume');

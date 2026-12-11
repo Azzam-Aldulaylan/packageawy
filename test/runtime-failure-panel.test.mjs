@@ -300,7 +300,10 @@ test('a disk read in flight when the failure lands starts no scan', async (t) =>
   const candidate = { id: 'project', dir: '', folder: { id: 'f', name: 'app', path: '/work/app' } };
   fixture.panel.selectedProject = candidate;
   fixture.panel.controller = {
+    root: '/work/app',
+    setObservationComplete() {}, setObservationPending() {}, displayValidationTime() {},
     beginRevalidation: () => 1,
+    readGeneration: () => 1,
     announceRevalidating() {},
     invalidateCache() {},
     updateProjectSnapshot() {},

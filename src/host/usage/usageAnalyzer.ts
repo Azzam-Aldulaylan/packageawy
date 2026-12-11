@@ -87,6 +87,7 @@ export async function analyzeDependencyUsage(
   // project are not project source. Leave them out instead of counting them
   // unreadable, unless the project names that folder (see outsideProjectLinks.ts).
   const evidenceFiles = trackSourceEvidenceFiles(options.platform, projectRoot, 'usage');
+  evidenceFiles.discover(listedFiles.map(file => file.absolutePath));
   const outsideLinks = new OutsideProjectLinks(projectRoot, canonicalProject, evidenceFiles.record, options.outsideConfigFileSystem, options.outsideConfigLimits);
   const endOutsideDiscovery = performance.start('outside config discovery');
   await outsideLinks.prepare(
@@ -126,6 +127,8 @@ export async function analyzeDependencyUsage(
     overlaps: overlappingFiles,
   });
   const fileCapReached = sourceFiles.length >= maxFiles || coverageFiles.length >= maxFiles;
+  // A truncated discovery cannot prove an unlisted subtree irrelevant.
+  if (fileCapReached) evidenceFiles.discover([projectRoot]);
 
   let scannedSourceFiles = 0;
   const sourceTotal = files.filter((file) => file.source).length;

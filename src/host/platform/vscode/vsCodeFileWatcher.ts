@@ -30,7 +30,7 @@ export function vsCodeFileWatcher(
       if (closed || isRecoveryPath(uri.fsPath)) return;
       if (baseOnly && (kind === 'change' || !isBase(uri.fsPath))) return;
       const event = { kind, path: uri.fsPath };
-      if ((matcher?.matches(uri.fsPath) ?? true) && (matchesExact?.(event) ?? true)) listener(event);
+      if ((matcher?.matches(uri.fsPath, kind !== 'change') ?? true) && (matchesExact?.(event) ?? true)) listener(event);
     };
     subscriptions.push(watcher.onDidChange(accept('change')));
     subscriptions.push(watcher.onDidCreate(accept('create')));

@@ -33,13 +33,13 @@ function compile(glob: string): RegExp {
 }
 
 export function fileWatchMatcher(base: string, filter: FileWatchFilter): {
-  matches(file: string): boolean;
+  matches(file: string, structural?: boolean): boolean;
   updatePaths(paths: readonly string[], replace: boolean): void;
 } {
   const patterns = filter.include.map(compile);
   let paths = new Set(filter.paths.map(file => path.resolve(file)));
   return {
-    matches(file) {
+    matches(file, structural = true) {
       const absolute = path.resolve(file);
       const relative = path.relative(base, absolute);
       if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return false;
@@ -52,11 +52,10 @@ export function fileWatchMatcher(base: string, filter: FileWatchFilter): {
       const segments = relative.split(path.sep);
       if (segments.slice(0, -1).some(dir => filter.excludeDirectories.includes(dir))) return false;
       if (patterns.some(pattern => pattern.test(segments.join('/')))) return true;
-      // Events have no file type, and deleted/renamed directories cannot be
-      // inspected reliably. Any non-excluded path could be a directory holding
-      // included files, including dotted names. Prefer a coalesced refresh to
-      // dropping a structural event; do not guess from the filename extension.
-      return patterns.length > 0 && !filter.excludeDirectories.includes(segments[segments.length - 1]!);
+      // Structural paths may be moved/deleted directories, including dotted
+      // names. Keep them for the host's evidence/type check. Ordinary content
+      // events need an included pattern or a consumed evidence identity.
+      return structural && patterns.length > 0 && !filter.excludeDirectories.includes(segments[segments.length - 1]!);
     },
     updatePaths(files, replace) {
       if (replace) paths = new Set();

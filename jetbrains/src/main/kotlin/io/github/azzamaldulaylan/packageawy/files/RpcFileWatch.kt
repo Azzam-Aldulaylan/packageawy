@@ -49,12 +49,12 @@ class RpcFileWatch(
     @Synchronized fun onEvent(event: FileWatchEvent) {
         if (closed) return
         if (exact != null && !exact.matches(event)) return
-        if (event.paths.none(::matches)) return
+        if (event.paths.none { matches(it, event.structural) }) return
         pending.add(event)
         if (scheduled == null) scheduled = scheduler.schedule(::flush, 10, TimeUnit.MILLISECONDS)
     }
 
-    private fun matches(raw: String): Boolean {
+    private fun matches(raw: String, structural: Boolean): Boolean {
         if (include != null) {
             val path = runCatching { Path.of(raw).toAbsolutePath().normalize() }.getOrNull() ?: return false
             if (!path.startsWith(base)) return false
@@ -65,10 +65,10 @@ class RpcFileWatch(
                 val segments = relative.split('/')
                 if (segments.dropLast(1).any { it in excludedDirectories }) return false
                 if (include.none { it.matches(relative) }) {
-                    // Path-only events cannot distinguish files from renamed or
-                    // deleted folders, including dotted names. Keep possible
-                    // directories holding included files without filesystem IO.
-                    if (include.isEmpty() || segments.last() in excludedDirectories) return false
+                    // Retain structural directory candidates for the sidecar's
+                    // evidence/type check. Content changes need an included
+                    // pattern or consumed evidence, without filesystem IO here.
+                    if (!structural || include.isEmpty() || segments.last() in excludedDirectories) return false
                 }
             }
         }

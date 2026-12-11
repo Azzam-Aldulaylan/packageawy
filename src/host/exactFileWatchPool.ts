@@ -158,6 +158,18 @@ export class ExactFileWatchPool {
     }
   }
 
+  /** Partial observation retains old inputs under the new owner without accumulating owners. */
+  retainPrevious(previous: symbol, owner: symbol): void {
+    const identities = this.identities.get(owner);
+    if (identities === undefined) return;
+    for (const identity of this.identities.get(previous) ?? []) identities.add(identity);
+    for (const registration of this.registrations) {
+      const atoms = registration.owners.get(previous);
+      if (atoms !== undefined) this.retain(registration, owner, atoms);
+    }
+    this.release(previous);
+  }
+
   private update(registration: Registration, retry = false): void {
     const desired = new Set([...registration.owners.values()].flatMap(atoms => [...atoms]));
     const unchanged = desired.size === registration.atoms.size && [...desired].every(atom => registration.atoms.has(atom));

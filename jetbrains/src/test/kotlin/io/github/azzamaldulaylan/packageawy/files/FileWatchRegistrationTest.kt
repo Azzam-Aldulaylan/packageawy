@@ -121,6 +121,35 @@ class FileWatchRegistrationTest {
     }
 
     @Test
+    fun `conservative unknown children survive both Kotlin matchers with sensitive ancestors`() {
+        val exact = ExactWatch.parse(Params.of(JsonRpcConnection.toJson(mapOf(
+            "parent" to "/Work/Empty", "pattern" to "*", "recursive" to false,
+            "caseSensitivity" to "insensitive",
+            "caseSensitivityBySegment" to listOf("sensitive", "sensitive", "sensitive", "insensitive"),
+            "files" to listOf("/Work/Empty/npmrc"), "structuralPaths" to listOf("/Work/Empty/missing"),
+        ))))
+        val matcher = WatchMatcher("/Work/Empty", "*", true, exact)
+        val scheduler = Executors.newSingleThreadScheduledExecutor()
+        val gate = CountDownLatch(1)
+        scheduler.execute { gate.await() }
+        val batches = LinkedBlockingQueue<List<FileWatchEvent>>()
+        val watch = RpcFileWatch("/Work/Empty", null, emptySet(), emptyList(), scheduler, exact) { batches.add(it) }
+        try {
+            val expected = listOf(FileWatchEvent("create", "/Work/Empty/NPMRC"),
+                FileWatchEvent("create", "/Work/Empty/MISSING"),
+                FileWatchEvent("rename", "/away", "/Work/Empty/MISSING"))
+            val rejected = listOf(FileWatchEvent("create", "/work/Empty/NPMRC"),
+                FileWatchEvent("create", "/Work/empty/NPMRC"),
+                FileWatchEvent("create", "/Work/Empty/NPMRC-other"),
+                FileWatchEvent("change", "/Work/Empty/MISSING"))
+            expected.forEach { assertTrue(exact.matches(it)); assertTrue(matcher.matches(it)); watch.onEvent(it) }
+            rejected.forEach { assertFalse(exact.matches(it)); assertFalse(matcher.matches(it)); watch.onEvent(it) }
+            gate.countDown()
+            assertEquals(expected, batches.poll(5, TimeUnit.SECONDS))
+        } finally { gate.countDown(); watch.close(); scheduler.shutdownNow() }
+    }
+
+    @Test
     fun `malformed exact fields and invalid event pairs are rejected`() {
         val base = mapOf("parent" to "/work/app", "pattern" to "*", "recursive" to false,
             "caseSensitivity" to "sensitive", "files" to emptyList<String>(), "structuralPaths" to emptyList<String>())

@@ -12,7 +12,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { cp, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -332,9 +332,10 @@ test('likely-unused findings come back after a package.json change event', async
   // The change an editor reports after a package manager rewrote the manifest.
   const manifestPath = path.join(project, 'package.json');
   await writeFile(manifestPath, (await readFile(manifestPath, 'utf8')).replace('"1.0.0"', '"1.0.1"'));
-  const watch = client.requests.find((r) => r.method === 'files/watch' && r.params.glob === 'package.json');
+  const canonicalManifestPath = await realpath(manifestPath);
+  const watch = client.requests.find((r) => r.method === 'files/watch' && r.params.exact?.files.includes(canonicalManifestPath));
   assert.ok(watch, 'package.json is watched');
-  client.notify('files/didChange', { watchId: watch.params.watchId, path: manifestPath });
+  client.notify('files/didChange', { watchId: watch.params.watchId, eventVersion: 1, events: [{ kind: 'change', path: canonicalManifestPath }] });
 
   await client.waitFor((n) => cleanupResults().indexOf(n) >= before && hasFindings(n), 30_000);
 });

@@ -1,8 +1,9 @@
 import path from 'node:path';
-import { planExactFileWatches, type ExactFileWatchPlan } from './exactFileWatchPlan.js';
+import { planExactFileWatches, type ExactFileWatchPlan, type ExactFileWatchRequest } from './exactFileWatchPlan.js';
 import { ExactFileWatchPool, ExactWatchSwapError, type WatchLease } from './exactFileWatchPool.js';
 import { exactWatchSpellingKey } from './platform/exactFileWatchIdentity.js';
-import { exactFileWatchMatcher, type ExactFileWatchEvent } from './platform/exactFileWatchMatcher.js';
+import type { ExactFileWatchEvent } from './platform/exactFileWatchMatcher.js';
+import { exactWatchInputMatch, retainedWatchInputIdentities, type ExactWatchInputMatch } from './exactWatchInputMatch.js';
 import type { Disposable } from './platform/hostPlatform.js';
 import { ProjectInputRecorder } from './projectInputDependencies.js';
 import {
@@ -19,8 +20,11 @@ interface Attempt {
   round: number;
   dirty: boolean;
   events: number;
+  readCurrent: boolean;
+  unstable: boolean;
+  observationSignature?: string;
   published: boolean;
-  matches: ((event: ExactFileWatchEvent) => boolean)[];
+  matches: ExactWatchInputMatch[];
   interrupted: Promise<Stop>;
   stopped?: Stop;
   stop(reason: Stop): void;
@@ -29,6 +33,8 @@ interface Committed {
   owner: symbol;
   selection: string;
   matches: Attempt['matches'];
+  requests: readonly ExactFileWatchRequest[];
+  plan: ExactFileWatchPlan;
 }
 interface Observation<T> {
   snapshot: T;
@@ -67,7 +73,7 @@ export class ExactFileWatchSwap implements Disposable {
     let interrupt!: (reason: Stop) => void;
     const attempt: Attempt = {
       owner: Symbol(request.selection), selection: request.selection, round: 0, dirty: false,
-      events: 0, published: false, matches: [], interrupted: new Promise(resolve => { interrupt = resolve; }),
+      events: 0, readCurrent: false, unstable: false, published: false, matches: [], interrupted: new Promise(resolve => { interrupt = resolve; }),
       stop: reason => {
         if (attempt.stopped !== undefined || attempt.published) return;
         attempt.stopped = reason;
@@ -79,7 +85,8 @@ export class ExactFileWatchSwap implements Disposable {
     if (this.disposed) attempt.stop('disposed');
     if (request.token?.isCancellationRequested) attempt.stop('cancelled');
     const cancel = () => attempt.stop('cancelled');
-    return { result: this.run(request, attempt), cancel, dispose: cancel };
+    return { result: this.run(request, attempt), cancel, dispose: cancel,
+      isActive: () => !this.disposed && this.active === attempt && attempt.stopped === undefined };
   }
 
   private state(attempt: Attempt, state: ExactWatchSwapState): void {
@@ -128,19 +135,21 @@ export class ExactFileWatchSwap implements Disposable {
         sort(watch.files.map(key)), sort(watch.structuralPaths.map(key))])),
       sort(plan.identities.map(identity => [key(identity.path), identity.kind])), plan.complete, sort(plan.incomplete),
     ]);
+    if (attempt.observationSignature !== undefined && attempt.observationSignature !== signature) attempt.unstable = true;
+    attempt.observationSignature = signature;
     return { snapshot, plan, signature, identities };
   }
 
-  private check<T>(attempt: Attempt, observed: Observation<T>): void {
-    if (!observed.plan.complete) throw new ExactWatchSwapError('coverage');
+  private check<T>(attempt: Attempt, observed: Observation<T>, partial = false): void {
+    if (!partial && !observed.plan.complete) throw new ExactWatchSwapError('coverage');
     this.pool.check(observed.plan, attempt.owner, observed.identities);
   }
 
-  private async prepare<T>(attempt: Attempt, observed: Observation<T>): Promise<WatchLease> {
+  private async prepare<T>(attempt: Attempt, observed: Observation<T>, partial = false): Promise<WatchLease> {
     this.current(attempt);
-    this.check(attempt, observed);
+    this.check(attempt, observed, partial);
     // Earlier discovered inputs remain relevant throughout preparation.
-    attempt.matches.push(...observed.plan.requests.map(request => exactFileWatchMatcher(request, this.p)));
+    attempt.matches.push(exactWatchInputMatch(observed.plan, this.p));
     this.state(attempt, 'registering');
     this.current(attempt);
     const lease = this.pool.acquire(observed.plan, attempt.owner);
@@ -149,22 +158,50 @@ export class ExactFileWatchSwap implements Disposable {
     return lease;
   }
 
+  private retainedRequests(requests: readonly ExactFileWatchRequest[]): ExactFileWatchRequest[] {
+    const parents = new Map<string, ExactFileWatchRequest>();
+    for (const request of requests) {
+      const key = JSON.stringify([request.parent, request.caseSensitivity, request.caseSensitivityBySegment]);
+      const previous = parents.get(key);
+      parents.set(key, previous === undefined ? request : { ...request,
+        files: [...new Set([...request.files, ...previous.files])],
+        structuralPaths: [...new Set([...request.structuralPaths, ...previous.structuralPaths])],
+      });
+    }
+    return [...parents.values()];
+  }
+
   private async run<T>(request: ExactWatchSwapRequest<T>, attempt: Attempt): Promise<ExactWatchSwapResult<T>> {
-    const timer = this.clock.setTimeout(() => attempt.stop('deadline'), EXACT_WATCH_SWAP_TIMEOUT_MS);
+    const timer = this.clock.setTimeout(() => attempt.stop('deadline'), this.options.timeoutMs ?? EXACT_WATCH_SWAP_TIMEOUT_MS);
     let subscription: Disposable | undefined;
     let latest: Observation<T> | undefined;
+    let freshRead: T | undefined;
+    const observingRequest = { ...request, discover: async () => {
+      attempt.readCurrent = false;
+      const events = attempt.events;
+      const snapshot = await request.discover();
+      this.current(attempt);
+      attempt.readCurrent = events === attempt.events;
+      freshRead = snapshot;
+      return snapshot;
+    } };
     try {
       this.current(attempt);
       subscription = request.token?.onCancellationRequested(() => attempt.stop('cancelled'));
       for (attempt.round = 1; attempt.round <= EXACT_WATCH_ROUND_LIMIT; attempt.round += 1) {
         attempt.dirty = false;
         attempt.events = 0;
-        latest ??= await this.observe(request, attempt, 'discovering');
-        await this.prepare(attempt, latest);
-        latest = await this.observe(request, attempt, 'rereading');
-        const lease = await this.prepare(attempt, latest);
-        const validation = await this.observe(request, attempt, 'revalidating');
-        this.check(attempt, validation);
+        latest ??= await this.observe(observingRequest, attempt, 'discovering');
+        await this.prepare(attempt, latest, request.publishIncomplete !== undefined);
+        latest = await this.observe(observingRequest, attempt, 'rereading');
+        const lease = await this.prepare(attempt, latest, request.publishIncomplete !== undefined);
+        const validation = await this.observe(observingRequest, attempt, 'revalidating');
+        this.check(attempt, validation, request.publishIncomplete !== undefined);
+        if (!validation.plan.complete && request.publishIncomplete !== undefined &&
+            request.context === 'same-project' && this.committed?.selection === request.selection) {
+          this.pool.check({ ...validation.plan, requests: [...validation.plan.requests, ...this.committed.requests] },
+            attempt.owner, validation.identities);
+        }
         const stable = latest.signature === validation.signature;
         latest = validation;
         if (!stable || attempt.dirty) continue;
@@ -173,20 +210,36 @@ export class ExactFileWatchSwap implements Disposable {
         if (attempt.dirty) continue;
         // No await between the last validation, publication and ownership transfer.
         attempt.published = true;
-        try { request.publish(latest.snapshot, 'complete'); }
+        try {
+          if (latest.plan.complete) request.publish(latest.snapshot, 'complete');
+          else request.publishIncomplete!(latest.snapshot);
+        }
         catch (cause) { attempt.published = false; throw new ExactWatchSwapError('publish', cause); }
         if (this.disposed || this.active !== attempt) {
           this.pool.release(attempt.owner);
-          return { status: 'complete', observation: 'complete', snapshot: latest.snapshot, rounds: attempt.round };
+          return latest.plan.complete ? { status: 'complete', observation: 'complete', snapshot: latest.snapshot, rounds: attempt.round }
+            : { status: 'incomplete', observation: 'incomplete', evidenceFreshness: false, reviveRemovalEvidence: false,
+              reason: 'coverage', retainedPrevious: false, snapshot: latest.snapshot, rounds: attempt.round };
         }
         const previous = this.committed;
-        this.committed = { owner: attempt.owner, selection: attempt.selection,
-          matches: latest.plan.requests.map(watch => exactFileWatchMatcher(watch, this.p)) };
+        const partial = !latest.plan.complete;
+        const retain = partial && request.context === 'same-project' && previous?.selection === request.selection;
+        const requests = this.retainedRequests([...latest.plan.requests, ...(retain ? previous.requests : [])]);
+        const { inputIdentities: _inputs, ...withoutInputs } = latest.plan;
+        const plan = retain ? { ...withoutInputs, requests, ...retainedWatchInputIdentities(latest.plan, previous.plan) } : latest.plan;
+        this.committed = { owner: attempt.owner, selection: attempt.selection, requests, plan,
+          matches: [exactWatchInputMatch(plan, this.p)] };
         attempt.matches = this.committed.matches;
         this.state(attempt, 'retiring');
         if (!this.disposed && this.committed?.owner === attempt.owner) this.pool.commit(attempt.owner, lease, latest.identities);
         else this.pool.release(attempt.owner);
-        if (previous !== undefined) this.pool.release(previous.owner);
+        if (retain) this.pool.retainPrevious(previous.owner, attempt.owner);
+        else if (previous !== undefined) this.pool.release(previous.owner);
+        if (partial) {
+          this.state(attempt, 'incomplete');
+          return { status: 'incomplete', observation: 'incomplete', evidenceFreshness: false, reviveRemovalEvidence: false,
+            reason: 'coverage', retainedPrevious: retain, snapshot: latest.snapshot, rounds: attempt.round };
+        }
         this.state(attempt, 'complete');
         return { status: 'complete', observation: 'complete', snapshot: latest.snapshot, rounds: attempt.round };
       }
@@ -207,7 +260,7 @@ export class ExactFileWatchSwap implements Disposable {
       }
       this.state(attempt, 'incomplete');
       return { status: 'incomplete', observation: 'incomplete', evidenceFreshness: false, reviveRemovalEvidence: false,
-        reason, retainedPrevious, cause: cause instanceof ExactWatchSwapError ? cause.cause : cause, ...(latest === undefined ? {} : { snapshot: latest.snapshot }), rounds };
+        reason, retainedPrevious, currentRead: attempt.readCurrent && !attempt.dirty && !attempt.unstable, cause: cause instanceof ExactWatchSwapError ? cause.cause : cause, ...(latest === undefined && freshRead === undefined ? {} : { snapshot: (freshRead ?? latest?.snapshot) as T }), rounds };
     } finally {
       this.clock.clearTimeout(timer);
       subscription?.dispose();
@@ -219,15 +272,17 @@ export class ExactFileWatchSwap implements Disposable {
     if (this.disposed) return;
     const attempt = this.active;
     const preparing = attempt !== undefined && attempt.stopped === undefined && !attempt.published;
-    const matchesCandidate = attempt !== undefined && attempt.stopped === undefined
-      && attempt.matches.some(matches => matches(event));
-    const matchesCommitted = this.committed?.selection === this.selection
-      && this.committed?.matches.some(matches => matches(event));
-    if ((!matchesCandidate && !matchesCommitted) || this.selection === undefined) return;
-    try { this.options.onAcceptedEvent?.({ selection: this.selection, event, preparing }); }
+    const matches = [
+      ...(attempt !== undefined && attempt.stopped === undefined ? attempt.matches : []),
+      ...(this.committed !== undefined && this.committed.selection === this.selection ? this.committed.matches : []),
+    ].map(match => match(event)).filter(reasons => reasons !== false);
+    if (matches.length === 0 || this.selection === undefined) return;
+    const inputs = matches.some(inputs => inputs === undefined) ? undefined : matches.flatMap(inputs => inputs ?? []);
+    try { this.options.onAcceptedEvent?.({ selection: this.selection, event, preparing, inputs }); }
     catch { /* Owner failures must not suppress dirty tracking or the scheduling signal. */ }
     if (this.disposed || this.active !== attempt) return;
     if (preparing) {
+      attempt.readCurrent = false;
       attempt.dirty = true;
       attempt.events = Math.min(attempt.events + 1, EXACT_WATCH_EVENTS_PER_ROUND + 1);
       if (attempt.events > EXACT_WATCH_EVENTS_PER_ROUND) this.refresh('overflow');

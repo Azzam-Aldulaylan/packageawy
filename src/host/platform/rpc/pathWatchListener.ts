@@ -29,13 +29,13 @@ function compile(glob: string): RegExp {
 
 /** Project event pairs into matching paths, once per identity in each RPC batch. */
 export function pathWatchListener(baseDir: string, glob: string, listener: (file: string) => void,
-  matchesFilter: (file: string) => boolean): (event: ExactFileWatchEvent, seen: Set<string>, isActive: () => boolean) => void {
+  matchesFilter: (file: string, structural: boolean) => boolean): (event: ExactFileWatchEvent, seen: Set<string>, isActive: () => boolean) => void {
   const pattern = compile(glob);
   return (event, seen, isActive) => {
     for (const file of 'oldPath' in event ? [event.oldPath, event.path] : [event.path]) {
       const relative = path.relative(baseDir, file);
       if (relative === '' || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) continue;
-      if (seen.has(file) || isRecoveryPath(file) || !pattern.test(relative.split(path.sep).join('/')) || !matchesFilter(file)) continue;
+      if (seen.has(file) || isRecoveryPath(file) || !pattern.test(relative.split(path.sep).join('/')) || !matchesFilter(file, event.kind !== 'change')) continue;
       if (!isActive()) return;
       seen.add(file);
       listener(file);

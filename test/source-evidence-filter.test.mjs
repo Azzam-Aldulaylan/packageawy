@@ -199,3 +199,70 @@ test('a stale scan cannot publish over a newer scan after async registration', a
   assert.equal(shouldInvalidateSourceEvidence(platform, root, oldPath), false);
   assert.equal(shouldInvalidateSourceEvidence(platform, root, path.join(root, 'node_modules/current.svg')), true);
 });
+
+test('10,000-operation in-project churn measures the content-change filter before and after', () => {
+  const matcher = fileWatchMatcher('/work', USAGE_FILE_WATCH_FILTER);
+  let before = 0, after = 0;
+  // Content changes delivered by unrelated log and generated-file activity.
+  // Structural events remain conservative, because paths alone cannot identify deleted directories.
+  for (let op = 0; op < 10_000; op++) {
+    if (op % 3 !== 0) continue;
+    const file = `/work/${['debug.log', 'README.md', 'generated/result.json', 'generated/image.svg'][op % 4]}`;
+    if (matcher.matches(file)) before++;
+    if (matcher.matches(file, false)) after++;
+  }
+  assert.equal(before, 3334); assert.equal(after, 0);
+  for (const file of ['src/main.ts', 'src/style.css', 'tsconfig.json', '.babelrc']) assert.ok(matcher.matches(`/work/${file}`, false));
+  for (const file of ['src.v2', 'assets.json/nested']) assert.ok(matcher.matches(`/work/${file}`, true));
+  matcher.updatePaths(['/work/generated/used.svg', '/work/missing-import'], false);
+  assert.ok(matcher.matches('/work/generated/used.svg', false));
+  assert.ok(matcher.matches('/work/missing-import/child', false));
+});
+
+test('create, append and delete churn rejects unrecorded files without losing directories or evidence', async t => {
+  const { sourceEvidenceDelivery } = await import('../out/host/usage/sourceEvidenceDelivery.js');
+  const matcher = fileWatchMatcher('/work', USAGE_FILE_WATCH_FILTER);
+  const accepted = [];
+  let before = 0;
+  const delivery = sourceEvidenceDelivery(matcher, file => accepted.push(file), async file => {
+    if (file === '/work/src.v2') return { isDirectory: () => true };
+    if (file.endsWith('vanished.txt')) throw Object.assign(Error('gone'), { code: 'ENOENT' });
+    return { isDirectory: () => false };
+  });
+  t.after(() => delivery.dispose());
+  for (let i = 0; i < 3333; i++) {
+    const file = `/work/churn/churn-${i}-vanished.txt`;
+    // IDEs can coalesce a create, append and delete into one path event.
+    if (matcher.matches(file)) before++;
+    delivery.accept(file);
+  }
+  delivery.accept('/work/churn/churn-x0.txt'); before++;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(before, 3334); assert.equal(accepted.length, 0);
+  matcher.updatePaths(['/work/old/src.ts', '/work/vendor/missing.svg'], false);
+  delivery.accept('/work/old'); delivery.accept('/work/vendor/missing.svg');
+  assert.equal(accepted.length, 2, 'consumed input invalidation remains synchronous');
+  delivery.accept('/work/src.v2');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(accepted.length, 3, 'moved-in dotted directories remain relevant');
+  t.diagnostic(`Churn fixture: 10,000 operations, ${before} coalesced path events, 0 accepted usage invalidations (before ${before})`);
+});
+
+test('unknown source classification keeps symlinks, raced evidence and permission failures, and stops on dispose', async () => {
+  const { sourceEvidenceDelivery } = await import('../out/host/usage/sourceEvidenceDelivery.js');
+  const matcher = fileWatchMatcher('/work', USAGE_FILE_WATCH_FILTER), accepted = [], pending = new Map();
+  const delivery = sourceEvidenceDelivery(matcher, file => accepted.push(file), file => new Promise((resolve, reject) => pending.set(file, { resolve, reject })));
+  delivery.accept('/work/new-link');
+  pending.get('/work/new-link').resolve({ isDirectory: () => false, isSymbolicLink: () => true });
+  delivery.accept('/work/raced');
+  matcher.updatePaths(['/work/raced/source.ts'], false);
+  pending.get('/work/raced').reject(Object.assign(Error('gone'), { code: 'ENOENT' }));
+  delivery.accept('/work/unreadable');
+  pending.get('/work/unreadable').reject(Object.assign(Error('denied'), { code: 'EACCES' }));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(accepted, ['/work/new-link', '/work/raced', '/work/unreadable']);
+  delivery.accept('/work/late'); delivery.dispose();
+  pending.get('/work/late').resolve({ isDirectory: () => true });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(accepted.length, 3);
+});

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import Module, { createRequire } from 'node:module';
 import path from 'node:path';
+import { conservativeWatchPlan } from './helpers/conservative-watch-plan.mjs';
 
 let subscriptions = [], failure;
 const vscode = {
@@ -32,6 +33,20 @@ try {
 
 const exact = { parent: '/work/a[1]', pattern: '*', recursive: false, caseSensitivity: 'sensitive',
   files: ['/work/a[1]/.npmrc'], structuralPaths: ['/work/a[1]/member'] };
+
+for (const state of ['empty', 'missing']) {
+  test(`VS Code retains the production planner's conservative ${state}-target match`, async t => {
+    subscriptions = []; failure = undefined;
+    const { request, event } = await conservativeWatchPlan(t, state);
+    const seen = [];
+    const watch = vsCodeFileWatcher(request.parent, '*', event => seen.push(event), undefined, request);
+    t.after(() => watch.dispose());
+    assert.equal((await watch.ready).ready, true);
+    subscriptions[0].callbacks.get('create')({ fsPath: event.path });
+    subscriptions[0].callbacks.get('create')({ fsPath: event.path + '-unrelated' });
+    assert.deepEqual(seen, [event]);
+  });
+}
 
 test('VS Code ready means installed subscriptions and exact mode preserves create/delete rename decomposition', async () => {
   subscriptions = []; failure = undefined;
@@ -97,4 +112,17 @@ test('exact replacements reuse installed subscriptions and stop at disposal', as
   watch.dispose();
   assert.equal((await watch.updateExact(exact)).reason, 'disposed');
   assert.ok(subscriptions.every(item => item.disposed));
+});
+
+test('VS Code source filtering rejects unrelated content churn and retains structural directories', async () => {
+  const { USAGE_FILE_WATCH_FILTER } = await import('../out/host/usage/workspaceFiles.js');
+  subscriptions = []; failure = undefined;
+  const seen = [];
+  const watch = vsCodeFileWatcher('/work', '**/*', event => seen.push(event), USAGE_FILE_WATCH_FILTER);
+  const emit = (kind, file) => subscriptions[0].callbacks.get(kind)({ fsPath: `/work/${file}` });
+  for (let i = 0; i < 10_000; i += 3) emit('change', `unrelated-${i}.log`);
+  assert.equal(seen.length, 0);
+  emit('create', 'src.v2'); emit('delete', 'src.v2'); emit('change', 'src/index.ts');
+  assert.equal(seen.length, 3);
+  watch.dispose();
 });

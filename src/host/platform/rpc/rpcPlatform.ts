@@ -246,7 +246,7 @@ export class RpcPlatform implements HostPlatform {
   watchFiles(baseDir: string, glob: string, listener: (filePath: string) => void, filter?: FileWatchFilter): FileWatcher {
     const matcher = filter === undefined ? undefined : fileWatchMatcher(baseDir, filter);
     return this.registerFiles({ baseDir, glob, ...(filter === undefined ? {} : { filter }) },
-      pathWatchListener(baseDir, glob, listener, file => matcher?.matches(file) ?? true),
+      pathWatchListener(baseDir, glob, listener, (file, structural) => matcher?.matches(file, structural) ?? true),
       (paths, replace) => matcher?.updatePaths(paths, replace));
   }
 
