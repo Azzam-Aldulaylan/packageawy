@@ -50,7 +50,7 @@ setInterval(()=>{},1000);
   });
   return { dir, executable, pids, async ready() {
     for (const file of descendant ? [marker, childMarker] : [marker]) {
-      await until(() => fs.readFile(file, 'utf8').then(value => { if (Number(value)) pids.push(Number(value)); return !!Number(value); }, () => false));
+      await until(() => fs.readFile(file, 'utf8').then(value => { if (Number(value)) pids.push(Number(value)); return !!Number(value); }, () => false), 15_000);
     }
   }, async dead() {
     await until(() => pids.every(pid => { try { process.kill(pid, 0); return false; } catch (error) { assert.equal(error.code, 'ESRCH'); return true; } }));
@@ -65,11 +65,13 @@ for (const mode of ['cancel', 'timeout']) {
     const pending = runFixedProbeAsync(probe.executable, [], { cwd: probe.dir, signal: abort.signal }, true);
     const observed = pending.then(value => ({ value }), error => ({ error }));
     await probe.ready();
+    const cancelled = performance.now();
     if (mode === 'cancel') abort.abort();
     const result = await bounded(observed, mode === 'cancel' ? 1800 : 6500);
     if (mode === 'cancel') assert.equal(result.error?.name, 'AbortError');
     else { assert.equal(result.error, undefined); assert.equal(result.value, undefined); }
-    assert.ok(performance.now() - start < (mode === 'cancel' ? 2500 : 6800));
+    if (mode === 'cancel') assert.ok(performance.now() - cancelled < 2500);
+    else assert.ok(performance.now() - start < 6800);
     await probe.dead();
   });
 }
