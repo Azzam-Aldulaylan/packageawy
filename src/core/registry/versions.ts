@@ -25,7 +25,9 @@ import type { VersionInfo } from '../types.js';
 import { resolveWanted, resolveLatest, isPrerelease } from '../version/resolve.js';
 import { isSafeNpmPackageName, isSafeSemverVersion } from '../upgrade/plan.js';
 import type { HttpClient } from './http.js';
-import { FetchError, registryErrorForStatus } from './http.js';
+import { FetchError } from './http.js';
+import { getConditional } from './conditional.js';
+export { getConditional } from './conditional.js';
 import { runPool, DEFAULT_CONCURRENCY } from './pool.js';
 import type { Settled } from './pool.js';
 
@@ -42,7 +44,8 @@ export interface CachedResponse {
  * this with a global store (the platform cache store) rather than workspaceState.
  */
 export interface EtagStore {
-  get(key: string): CachedResponse | undefined;
+  /** Ordering probes inspect ownership without counting a consumed cache hit. */
+  get(key: string, purpose?: 'ordering'): CachedResponse | undefined;
   set(key: string, value: CachedResponse): void;
   /** Drops a cached response, e.g. one whose body turned out to be unreadable. */
   delete(key: string): void;
@@ -68,70 +71,6 @@ export function encodePackageName(name: string): string {
 
 function joinUrl(registry: string, path: string): string {
   return `${registry.replace(/\/+$/, '')}/${path}`;
-}
-
-/**
- * Core-internal JSON GET with conditional-request support.
- *
- * On 304 the registry sends no body, so the cached copy is returned and
- * `wireBytes` stays at whatever the headers cost: the point of the ETag.
- * `recovered` identifies a corrupt cached body replaced by a fresh response.
- */
-export async function getConditional(
-  client: HttpClient,
-  store: EtagStore,
-  url: string,
-  accept: string,
-  signal?: AbortSignal
-): Promise<{ json: Record<string, unknown>; wireBytes: number; notModified: boolean; recovered: boolean }> {
-  const cached = store.get(url);
-  const headers: Record<string, string> = { accept };
-  if (cached !== undefined) headers['if-none-match'] = cached.etag;
-
-  let response = await client.get(url, signal === undefined ? { headers } : { headers, signal });
-  let wireBytes = response.wireBytes;
-  let recovered = false;
-
-  if (response.status === 304) {
-    if (cached === undefined) {
-      throw new FetchError('NETWORK', `304 for ${url} with nothing cached`);
-    }
-    try {
-      return { json: parseJson(cached.body, url), wireBytes, notModified: true, recovered: false };
-    } catch (cause) {
-      if (!(cause instanceof FetchError) || cause.code !== 'PARSE_ERROR') throw cause;
-    }
-    // Old persisted entries may predate validation. Drop the broken body even
-    // if the one unconditional recovery request fails, so it cannot poison retries.
-    store.delete?.(url);
-    const recoveryHeaders = { accept };
-    response = await client.get(url, signal === undefined
-      ? { headers: recoveryHeaders }
-      : { headers: recoveryHeaders, signal });
-    wireBytes += response.wireBytes;
-    recovered = true;
-  }
-
-  if (response.status !== 200) throw registryErrorForStatus(response.status, url);
-
-  const json = parseJson(response.body, url);
-  const etag = response.headers['etag'];
-  if (etag !== undefined) store.set(url, { etag, body: response.body });
-
-  return { json, wireBytes, notModified: false, recovered };
-}
-
-function parseJson(body: string, url: string): Record<string, unknown> {
-  let value: unknown;
-  try {
-    value = JSON.parse(body);
-  } catch {
-    throw new FetchError('PARSE_ERROR', `invalid JSON from ${url}`);
-  }
-  if (typeof value !== 'object' || value === null) {
-    throw new FetchError('PARSE_ERROR', `unexpected JSON shape from ${url}`);
-  }
-  return value as Record<string, unknown>;
 }
 
 export interface LatestDoc {

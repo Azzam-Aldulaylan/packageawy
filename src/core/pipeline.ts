@@ -22,7 +22,7 @@ import { worstSeverity, resolveUpgradeTarget } from './advisories/aggregate.js';
 import { advisoryCoverageByRoot, attributeAdvisories } from './advisories/attribution.js';
 import { attachPatchedVersions, distinctFlaggedPackages } from './advisories/remediation.js';
 import { buildBulkRequestBody, fetchBulkAdvisories } from './advisories/bulk.js';
-import { enrichAdvisoriesWithGitHubIdentifiers, GITHUB_ADVISORIES_API } from './advisories/githubIdentifiers.js';
+import { enrichAdvisoriesWithGitHubIdentifiers } from './advisories/githubIdentifiers.js';
 import { directNodes } from './lockfile/parse.js';
 import { buildDependencyGraph } from './lockfile/build.js';
 import { npmAlias } from './lockfile/identity.js';
@@ -31,10 +31,11 @@ import type { DependencyFinding } from './hygiene/index.js';
 import { isCatalogSpecifier, parseManifest } from './manifest/parse.js';
 import type { PerformanceRecorder } from './performance/measurement.js';
 import { NOOP_PERFORMANCE_RECORDER } from './performance/measurement.js';
+import { instrumentEtagStore, instrumentHttpClient } from './pipelineInstrumentation.js';
 import type { HttpClient } from './registry/http.js';
 import { FetchError } from './registry/http.js';
 import type { EtagStore, VersionRequest } from './registry/versions.js';
-import { ABBREVIATED_ACCEPT, fetchAllVersions, fetchPackument } from './registry/versions.js';
+import { fetchAllVersions, fetchPackument } from './registry/versions.js';
 import type { PackumentDoc } from './registry/versions.js';
 import { DEFAULT_CONCURRENCY, runPool } from './registry/pool.js';
 import { limitMetadataRequests } from './registry/requestLimiter.js';
@@ -145,53 +146,6 @@ function throwIfAborted(signal: AbortSignal | undefined): void {
   if (signal?.aborted === true) {
     throw new FetchError('CANCELLED', 'buildPackageRows was aborted');
   }
-}
-
-function instrumentEtagStore(store: EtagStore, recorder: PerformanceRecorder): EtagStore {
-  if (!recorder.enabled) return store;
-  return {
-    get(key) {
-      const value = store.get(key);
-      if (value !== undefined) recorder.increment('ETag cache hits');
-      return value;
-    },
-    set(key, value) {
-      store.set(key, value);
-    },
-    delete(key) {
-      store.delete(key);
-    },
-  };
-}
-
-function instrumentHttpClient(client: HttpClient, recorder: PerformanceRecorder): HttpClient {
-  if (!recorder.enabled) return client;
-  return {
-    async get(url, options) {
-      const isGitHubAdvisory =
-        url.startsWith(`${GITHUB_ADVISORIES_API}/`) || url.startsWith(`${GITHUB_ADVISORIES_API}?`);
-      recorder.increment(isGitHubAdvisory ? 'GitHub advisory requests' : 'registry requests');
-      if (!isGitHubAdvisory) {
-        const kind = url.endsWith('/latest') ? '/latest'
-          : options?.headers?.accept === ABBREVIATED_ACCEPT ? 'packument'
-          : url.endsWith('/dist-tags') ? 'dist-tags' : 'exact-version';
-        recorder.increment(`${kind} requests`);
-      }
-      const response = await client.get(url, options);
-      recorder.increment(isGitHubAdvisory ? 'GitHub advisory response wire bytes' : 'registry response wire bytes', response.wireBytes);
-      if (response.status === 304) recorder.increment('304 responses');
-      return response;
-    },
-    async post(url, body, options) {
-      recorder.increment('registry requests');
-      recorder.increment('bulk advisory requests');
-      recorder.increment('bulk advisory request bytes', Buffer.byteLength(body));
-      const response = await client.post(url, body, options);
-      recorder.increment('registry response wire bytes', response.wireBytes);
-      if (response.status === 304) recorder.increment('304 responses');
-      return response;
-    },
-  };
 }
 
 export async function buildPackageRows(
