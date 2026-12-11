@@ -10,8 +10,9 @@
 
 import type { Advisory, AdvisoryIdentifier, Severity } from '../types.js';
 import type { HttpClient } from '../registry/http.js';
-import { FetchError, errorForStatus } from '../registry/http.js';
+import { FetchError, errorForStatus, getAtDispatch } from '../registry/http.js';
 import type { EtagStore } from '../registry/versions.js';
+import { prepareCacheRequest } from '../registry/cacheOrdering.js';
 
 export const GITHUB_ADVISORIES_API = 'https://api.github.com/advisories';
 export const GITHUB_API_VERSION = '2022-11-28';
@@ -244,13 +245,19 @@ function parseBatchIdentifiers(
   return identifiers;
 }
 
+interface BatchIdentifiers {
+  values: AdvisoryIdentifier[];
+  request: ReturnType<typeof prepareCacheRequest>;
+}
+
 async function fetchBatchIdentifiers(
   client: HttpClient,
+  store: EtagStore,
   packageNames: readonly string[],
   targetGhsas: ReadonlySet<string>,
   signal?: AbortSignal
-): Promise<Map<string, AdvisoryIdentifier[]>> {
-  const identifiers = new Map<string, AdvisoryIdentifier[]>();
+): Promise<Map<string, BatchIdentifiers>> {
+  const identifiers = new Map<string, BatchIdentifiers>();
   let remainingPages = MAX_GITHUB_IDENTIFIER_BATCH_PAGES;
 
   for (const initialUrl of batchUrls(packageNames)) {
@@ -258,17 +265,18 @@ async function fetchBatchIdentifiers(
     while (url !== null && remainingPages > 0) {
       remainingPages -= 1;
       try {
-        const response = await client.get(url, {
+        const request = prepareCacheRequest(store);
+        const response = await getAtDispatch(client, url, {
           headers: githubHeaders(),
           timeoutMs: GITHUB_IDENTIFIER_TIMEOUT_MS,
           ...(signal === undefined ? {} : { signal }),
-        });
+        }, request.dispatch);
         if (response.status === 403 && response.headers['x-ratelimit-remaining'] === '0') {
           throw new FetchError('RATE_LIMITED', `rate limited: ${url}`, 403);
         }
         if (response.status !== 200) throw errorForStatus(response.status, url);
         for (const [ghsa, values] of parseBatchIdentifiers(response.body, url, targetGhsas)) {
-          identifiers.set(ghsa, values);
+          identifiers.set(ghsa, { values, request });
         }
         if (identifiers.size === targetGhsas.size) return identifiers;
         url = nextBatchPage(response.headers['link']);
@@ -336,13 +344,13 @@ export async function enrichAdvisoriesWithGitHubIdentifiers(
       .map(([name]) => name)
       .sort((left, right) => left.localeCompare(right));
     try {
-      const fetched = await fetchBatchIdentifiers(client, packageNames, missingGhsas, signal);
-      for (const [ghsa, identifiers] of fetched) {
-        identifiersByGhsa.set(ghsa, identifiers);
-        store.set(`${GITHUB_ADVISORIES_API}/${encodeURIComponent(ghsa)}`, {
+      const fetched = await fetchBatchIdentifiers(client, store, packageNames, missingGhsas, signal);
+      for (const [ghsa, { values, request }] of fetched) {
+        identifiersByGhsa.set(ghsa, values);
+        request.set({
           etag: '',
-          body: compactCachedBody(ghsa, identifiers, Date.now()),
-        });
+          body: compactCachedBody(ghsa, values, Date.now()),
+        }, `${GITHUB_ADVISORIES_API}/${encodeURIComponent(ghsa)}`);
       }
     } catch (cause) {
       if (cause instanceof FetchError && cause.code === 'CANCELLED') throw cause;

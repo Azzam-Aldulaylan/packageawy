@@ -1,4 +1,4 @@
-import { FetchError, type HttpClient } from './http.js';
+import { FetchError, getAtDispatch, type HttpClient } from './http.js';
 import type { EtagStore } from './versions.js';
 
 /** One scan's boundary around shared state and potentially uncooperative HTTP.
@@ -22,10 +22,11 @@ export function scanResources(httpClient: HttpClient, etagStore: EtagStore, sign
   return {
     httpClient: {
       get: (url, options) => complete(() => httpClient.get(url, options)),
+      getAtDispatch: (url, options, onDispatch) => complete(() => getAtDispatch(httpClient, url, options, onDispatch)),
       post: (url, body, options) => complete(() => httpClient.post(url, body, options)),
     },
     etagStore: {
-      get(key) { check(); return etagStore.get(key); },
+      get(key, purpose) { check(); return etagStore.get(key, purpose); },
       set(key, value) { check(); etagStore.set(key, value); },
       delete(key) { check(); etagStore.delete(key); },
     },

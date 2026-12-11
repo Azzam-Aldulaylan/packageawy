@@ -78,7 +78,18 @@ export interface HttpRequestOptions {
 
 export interface HttpClient {
   get(url: string, options?: HttpRequestOptions): Promise<HttpResponse>;
+  /** Queuing clients invoke the callback after dequeue, immediately before transport. */
+  getAtDispatch?(url: string, options: HttpRequestOptions | undefined, onDispatch: () => void): Promise<HttpResponse>;
   post(url: string, body: string, options?: HttpRequestOptions): Promise<HttpResponse>;
+}
+
+/** Plain transports dispatch immediately; queueing wrappers preserve this hook. */
+export function getAtDispatch(
+  client: HttpClient, url: string, options: HttpRequestOptions | undefined, onDispatch: () => void
+): Promise<HttpResponse> {
+  if (client.getAtDispatch !== undefined) return client.getAtDispatch(url, options, onDispatch);
+  onDispatch();
+  return client.get(url, options);
 }
 
 function decompress(stream: Readable, encoding: string | undefined): Readable {
