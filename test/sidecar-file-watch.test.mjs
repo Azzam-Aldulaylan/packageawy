@@ -3,6 +3,23 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { RpcPlatform } from '../out/host/platform/rpc/rpcPlatform.js';
 import { FOLDER, fakeClient, init, tick } from './helpers/rpc-client.mjs';
+import { conservativeWatchPlan } from './helpers/conservative-watch-plan.mjs';
+
+for (const state of ['empty', 'missing']) {
+  test(`RPC retains the production planner's conservative ${state}-target match`, async t => {
+    const { request, event } = await conservativeWatchPlan(t, state);
+    const client = fakeClient(), platform = new RpcPlatform(client, init());
+    t.after(() => platform.dispose());
+    const seen = [];
+    const watch = platform.watchExactFiles(request, event => seen.push(event));
+    assert.equal((await watch.ready).ready, true);
+    const { params } = client.requests.find(request => request.method === 'files/watch');
+    assert.deepEqual(params.exact, request, 'Kotlin receives the conservative segment policies unchanged');
+    client.emit('files/didChange', { watchId: params.watchId, eventVersion: 1,
+      events: [event, { kind: 'create', path: event.path + '-unrelated' }] });
+    assert.deepEqual(seen, [event]);
+  });
+}
 
 test('path listeners match each rename identity and deduplicate across a structured batch', t => {
   const client = fakeClient();

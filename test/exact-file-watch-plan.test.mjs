@@ -144,10 +144,10 @@ test('a symlink traversed after leaving the boundary retains its retarget watch'
 });
 
 for (const [p, root] of [[path.posix, '/'], [path.win32, 'C:\\'], [path.win32, '\\\\server\\share\\']]) {
-  test(`required exact inputs at ${root} remain incomplete`, async () => {
+  test(`root itself is refused at ${root} while local immediate files are permitted`, async () => {
     const system = fake(p, {});
     const plan = await planExactFileWatches(input(root, p.join(root, 'package.json')), scope(p.join(root, 'project')), system);
-    assert.deepEqual(plan.requests, []);
+    assert.equal(plan.requests.length, root.startsWith('\\\\') ? 0 : 1);
     assert.equal(plan.complete, false);
     assert.ok(plan.incomplete.every(entry => entry.reason === 'root'));
     assert.ok(!system.probes.includes(root));
@@ -227,8 +227,9 @@ test('symlink targets respect root and node_modules exclusions and bound cycles'
   const system = fake(path.posix, { '/home': directory, '/home/root': '/', '/home/deps': '/home/node_modules', '/home/a': 'b', '/home/b': 'a' });
   const plan = await planExactFileWatches(input('/home/root/.npmrc', '/home/deps/package/config', '/home/a/config'), scope('/home'), system);
   assert.equal(plan.complete, false);
-  for (const reason of ['root', 'node_modules', 'symlink-cycle']) assert.ok(plan.incomplete.some(entry => entry.reason === reason), reason);
-  assert.ok(plan.requests.every(request => request.parent !== '/' && !request.parent.includes('node_modules')));
+  for (const reason of ['node_modules', 'symlink-cycle']) assert.ok(plan.incomplete.some(entry => entry.reason === reason), reason);
+  assert.deepEqual(requestAt(plan, '/').files, ['/.npmrc']);
+  assert.ok(plan.requests.every(request => !request.parent.includes('node_modules')));
   assert.ok(system.probes.length < 20);
 });
 

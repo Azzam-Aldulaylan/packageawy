@@ -62,7 +62,7 @@ test('pre-mutation removal rejections return to review without claiming an incom
 test('completion is correlated and computed by the host from final refreshed evidence', () => {
   assert.match(panel, /reloadSmartCleanupFinalState: \(\) => this\.reloadAndCaptureFinalState\(\)/);
   assert.match(panel, /outcome\?\.status !== 'succeeded'/);
-  assert.match(panel, /lastResultEvidence\(\)/);
+  assert.match(panel, /lastResultEvidence\(true\)/);
   assert.match(upgradeCoordinator, /buildSmartCleanupCompletionReport/);
   assert.match(upgradeCoordinator, /smartCleanup: smartCleanupPresentation/);
   assert.match(completionReport, /vulnerabilitySnapshotMetrics/);

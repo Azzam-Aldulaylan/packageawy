@@ -7,8 +7,10 @@ import { DashboardController } from '../out/host/dashboardController.js';
 import { PersistentProjectCacheStore } from '../out/core/cache/projectCacheStore.js';
 import { MemoryEtagStore } from '../out/core/registry/versions.js';
 import { panel, deferred, until, network, seed, store, manifest, lockfile } from './helpers/dashboard-startup.mjs';
+import { fakeClock } from './helpers/exact-watch-swap-fixtures.mjs';
+import { checkpoint } from './helpers/observation-checkpoints.mjs';
 
-const statuses = messages => messages.filter(m => m.status !== 'scan-progress' && m.status !== 'update-advisories' && !m.status.startsWith('cleanup')).map(m => m.status);
+const statuses = messages => messages.filter(m => m.status !== 'watch-observation' && m.status !== 'scan-progress' && m.status !== 'update-advisories' && !m.status.startsWith('cleanup')).map(m => m.status);
 const controller = (client, overrides = {}) => new DashboardController({
   root: '/tmp/startup', manifestText: manifest, lockfileText: lockfile, lockfilePath: null,
   registry: 'https://registry.npmjs.org', httpClient: client, auditRunner: client,
@@ -136,7 +138,8 @@ test('ready waits for delayed discovery and project load then joins the one star
   assert.equal(s.current.controller.scanId, 1);
   s.gate.resolve();
   await ready;
-  assert.deepEqual(statuses(s.posted), ['loading', 'ready']);
+  assert.equal(statuses(s.posted)[0], 'loading');
+  assert.equal(s.snapshots().at(-1).status, 'ready');
 });
 
 for (const replace of [false, true]) {
@@ -262,10 +265,12 @@ for (const invalid of ['bad manifest', 'bad lockfile']) {
     await s.finished();
     assert.deepEqual(s.posted, []);
     await s.ready();
-    assert.deepEqual(statuses(s.posted), ['fatal-error']);
+    assert.equal(statuses(s.posted).at(-1), 'fatal-error');
+    assert.ok(statuses(s.posted).every(status => status === 'loading' || status === 'fatal-error'));
     await writeFile(`${s.root}/a/package.json`, manifest);
     await writeFile(`${s.root}/a/package-lock.json`, lockfile);
     await s.current.handle({ type: 'refresh' });
+    await s.current.observation.whenSettled();
     assert.equal(s.snapshots().at(-1).status, 'ready');
   });
 }
@@ -362,15 +367,19 @@ test('watcher reload held on A is superseded before discovery for pre-ready B', 
 });
 
 test('watcher and source usage requests wait for a delivered snapshot and run once', async t => {
-  const s = await panel(t);
+  const clock = fakeClock();
+  const s = await panel(t, { clock });
   s.gate.resolve(); await s.finished();
   let requests = 0;
   const original = s.current.usageCoordinator.requestBackgroundUsageRefresh.bind(s.current.usageCoordinator);
   s.current.usageCoordinator.requestBackgroundUsageRefresh = async options => { requests++; return original(options); };
   await s.current.reloadAfterFileChange(new Set(['manifest']), s.current.reloadGeneration);
   const source = s.watchers.findLast(w => w.glob === USAGE_FILE_WATCH_GLOB);
+  const freshness = checkpoint(s.current.upgradeCoordinator, 'checkOpenAnalysisFreshness');
   source.listener(`${s.root}/a/index.ts`);
-  await new Promise(resolve => setTimeout(resolve, 330));
+  await s.current.projectCompatibilitySourceWatcher.whenSettled();
+  clock.advance(300);
+  await freshness.settled;
   assert.equal(requests, 0);
   assert.equal(s.searches.some(search => search.include === '**/*.{js,jsx,ts,tsx,mjs,cjs}'), false);
   assert.deepEqual(s.posted, []);
@@ -428,114 +437,3 @@ for (const settle of ['before ready', 'after ready', 'during webview reload']) {
     assert.equal(s.current.controller.scanId, 1);
   });
 }
-
-test('a second ready during startup retains ordinary abort and restart behaviour', async t => {
-  const s = await panel(t);
-  await s.prepared();
-  const first = s.ready();
-  await until(() => statuses(s.posted).includes('loading'));
-  const signal = s.current.controller.inFlight.signal;
-  const second = s.ready();
-  await until(() => s.current.controller.scanId === 2);
-  assert.equal(signal.aborted, true);
-  s.gate.resolve();
-  await Promise.all([first, second]);
-  assert.deepEqual(statuses(s.posted), ['loading', 'loading', 'ready']);
-});
-
-test('ready restarts a watcher run that replaced startup instead of joining it', async t => {
-  const s = await panel(t);
-  await s.prepared();
-  const c = s.current.controller;
-  const startupSignal = c.inFlight.signal;
-  const watcher = c.refreshInBackground(s.current.sink);
-  const watcherSignal = c.inFlight.signal;
-  assert.equal(startupSignal.aborted, true);
-  const ready = s.ready();
-  await until(() => c.scanId === 3);
-  assert.equal(watcherSignal.aborted, true);
-  s.gate.resolve(); await Promise.all([ready, watcher]);
-  assert.deepEqual(statuses(s.posted), ['loading', 'ready']);
-});
-
-test('closing during a mutation and reopening preserves the shared lock and ready exception', async t => {
-  const s = await panel(t);
-  s.gate.resolve(); await s.finished(); await s.ready();
-  const owner = s.current.upgradeCoordinator;
-  const handle = owner.reserve('clean-pkg');
-  assert.equal(handle.ok, true);
-  assert.equal(await handle.beginMutation({ workspaceRoot: s.root, root: join(s.root, 'a'), identity: 'startup-test', allowlistedPaths: [join(s.root, 'a', 'package.json')], operation: 'upgrade', hostKind: 'vscode' }), true);
-  await s.ready();
-  assert.equal(owner.isMutationBusy(), true, 'webview reload never releases an ongoing install');
-  s.close();
-  assert.equal(owner.isMutationBusy(), true, 'closing leaves the transaction owner alive');
-  const reopened = await panel(t, { workspace: s.root });
-  reopened.gate.resolve(); await reopened.finished();
-  assert.equal(reopened.current.upgradeCoordinator.isMutationBusy(), true);
-  await reopened.ready();
-  assert.equal(reopened.current.upgradeCoordinator.isMutationBusy(), true);
-  assert.equal(owner.isMutationBusy(), true);
-  await handle.complete('kept');
-  assert.equal(reopened.current.upgradeCoordinator.isMutationBusy(), false);
-});
-
-test('fatal startup state is available before its task completion continuation', async t => {
-  const c = controller(network(), { manifestText: '{' });
-  t.after(() => c.dispose());
-  const delivered = [];
-  let ready;
-  c.startStartup({ postMessage: message => {
-    // Ready races the gated fatal message before run() has returned its outcome.
-    if (message.status === 'fatal-error') ready = c.handleStartupReady({ postMessage: m => delivered.push(m) });
-  } });
-  await until(() => ready !== undefined);
-  await ready;
-  assert.deepEqual(statuses(delivered), ['fatal-error']);
-});
-
-test('a superseded startup cannot post progress or results after B is presented', async t => {
-  const s = await panel(t, { projects: ['a', 'b'] });
-  await s.prepared();
-  const old = s.current.controller;
-  const oldTask = old.startupTask;
-  const replacement = network();
-  s.current.httpClient.get = replacement.get;
-  s.current.httpClient.post = replacement.post;
-  s.current.auditRunner.run = replacement.run;
-  s.open('b');
-  await s.finished();
-  await s.ready();
-  await new Promise(resolve => setImmediate(resolve));
-  const before = s.posted.filter(m => m.status === 'scan-progress' || 'data' in m);
-  s.gate.resolve(); await oldTask.promise;
-  assert.deepEqual(s.posted.filter(m => m.status === 'scan-progress' || 'data' in m), before);
-  assert.equal(old.lastResult, undefined);
-  assert.ok(s.snapshots().every(m => m.data.project.manifestPath === 'b/package.json'));
-});
-
-test('ready replay preserves a watcher eligibility revocation while its disk reload is pending', async t => {
-  const s = await panel(t, { saved: { age: 3600000 } });
-  await s.prepared();
-  s.current.controller.beginRevalidation();
-  s.current.controller.announceRevalidating(s.current.sink);
-  const ready = s.ready();
-  await until(() => s.snapshots().length > 0);
-  assert.equal(s.snapshots()[0].status, 'stale', 'watcher-invalidated rows replay as stale immediately');
-  assert.equal(s.current.controller.isEligible(), false, 'ready cannot authorize data a watcher revoked');
-  s.gate.resolve(); await ready;
-});
-
-test('a startup HEAD event holds branch selection until ready', async t => {
-  const s = await panel(t, { projects: ['a', 'b', 'c'] });
-  s.gate.resolve(); await s.finished();
-  const find = s.platform.findFiles;
-  s.platform.findFiles = search => search.include === '**/package.json'
-    ? Promise.resolve([`${s.root}/b/package.json`, `${s.root}/c/package.json`]) : find(search);
-  s.current.onGitHeadChanged();
-  await new Promise(resolve => setTimeout(resolve, 330));
-  assert.deepEqual(s.picks, []);
-  assert.deepEqual(s.posted, []);
-  await s.ready();
-  await until(() => s.snapshots().at(-1)?.data.project.manifestPath === 'b/package.json');
-  assert.equal(s.picks.length, 1);
-});

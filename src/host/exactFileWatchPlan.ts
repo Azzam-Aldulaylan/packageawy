@@ -20,6 +20,9 @@ export interface ExactFileWatchRequest {
 export interface ExactFileWatchPlan {
   requests: readonly ExactFileWatchRequest[];
   identities: readonly { path: string; kind: 'lexical' | 'target' | 'symlink' }[];
+  /** Recorder provenance for content events; naming rules belong to each identity's volume. */
+  inputIdentities?: readonly { input: Pick<ProjectInputDependency, 'path'> & Partial<Pick<ProjectInputDependency, 'reason'>>;
+    paths: readonly { path: string; caseSensitivityBySegment: readonly FileSystemCaseSensitivity[] }[] }[];
   complete: boolean;
   incomplete: readonly { path: string; reason: 'root' | 'node_modules' | 'unreadable' | 'symlink-cycle' }[];
 }
@@ -40,7 +43,7 @@ export interface ExactWatchFileSystem {
 }
 
 const HOST: ExactWatchFileSystem = { path, lstat, readlink, realpath: nativeRealpath };
-type Input = Pick<ProjectInputDependency, 'path'> & Partial<Pick<ProjectInputDependency, 'kind'>>;
+type Input = Pick<ProjectInputDependency, 'path'> & Partial<Pick<ProjectInputDependency, 'kind' | 'reason'>>;
 
 /** Missing suffixes protect the next segment at the nearest existing parent. No live registration. */
 export async function planExactFileWatches(
@@ -73,8 +76,10 @@ export async function planExactFileWatches(
     }
     return result;
   };
-  const add = (parent: string, child: string, content: boolean) => {
-    if (key(parent) === key(p.parse(parent).root)) {
+  const add = (parent: string, child: string, content: boolean, rootInput = false) => {
+    // Only recorded immediate file inputs may use a local filesystem/drive root.
+    // Share roots remain refused until native host cost and readiness are measured.
+    if (key(parent) === key(p.parse(parent).root) && (!rootInput || parent.startsWith('\\\\'))) {
       limit(child, 'root');
       return;
     }
@@ -99,10 +104,14 @@ export async function planExactFileWatches(
   // Every other directory needs replacement protection, inside or outside the boundaries.
   const lifecycleOwned = (file: string) => boundaries.some(boundary => inside(p.resolve(file), boundary));
   const pending = inputs.map(input => ({ file: p.resolve(input.path), kind: input.kind ?? 'file', chain: new Set<string>() }));
-  for (const { file, kind } of [...pending]) {
+  const inputIdentities: { input: Input; paths: string[] }[] = [];
+  for (const [index, { file, kind }] of [...pending].entries()) {
+    const provenance = { input: inputs[index]!, paths: [file] };
+    inputIdentities.push(provenance);
     identify(file, 'lexical');
     try {
       const resolved = await canonical(file);
+      provenance.paths.push(resolved);
       identify(resolved, 'target');
       if (key(resolved) !== key(file)) pending.push({ file: resolved, kind, chain: new Set() });
     } catch (cause) {
@@ -134,9 +143,10 @@ export async function planExactFileWatches(
       const child = p.join(parent, segment);
       const last = offset === segments.length - 1;
       const protectedEntry = !lifecycleOwned(child);
+      const nodeModules = (scope.casePolicy(parent) === 'insensitive' ? segment.toLowerCase() : segment) === 'node_modules';
       if (last) identify(child, 'target');
-      if (protectedEntry) add(parent, child, last && kind === 'file');
-      if ((scope.casePolicy(parent) === 'insensitive' ? segment.toLowerCase() : segment) === 'node_modules') {
+      if (protectedEntry) add(parent, child, last && kind === 'file', last && kind === 'file' && offset === 0 && !nodeModules);
+      if (nodeModules) {
         limit(child, 'node_modules');
         break;
       }
@@ -145,7 +155,7 @@ export async function planExactFileWatches(
         if (stat.isSymbolicLink()) {
           identify(child, 'symlink');
           // Every other link can change resolution through a property-change retarget.
-          if (protectedEntry) add(parent, child, true);
+          if (protectedEntry) add(parent, child, true, last && kind === 'file' && offset === 0);
           let target = links.get(key(child));
           if (target === undefined) {
             target = system.readlink(child);
@@ -178,5 +188,9 @@ export async function planExactFileWatches(
       files: [...request.files.values()], structuralPaths: [...request.structuralPaths.values()],
     })),
     identities: [...identities.values()], complete: incomplete.size === 0, incomplete: [...incomplete.values()],
+    inputIdentities: inputIdentities.map(input => ({ input: { path: input.input.path,
+      ...(input.input.reason === undefined ? {} : { reason: input.input.reason }) },
+      paths: [...new Set(input.paths)].map(file => ({ path: file,
+        caseSensitivityBySegment: exactWatchCaseSensitivities(file, p, scope.casePolicy) })) })),
   };
 }

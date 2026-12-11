@@ -790,6 +790,7 @@ type HostMessagePayload =
    * such failure, unlike the one banner, so each one ends the refreshing
    * indicator. The rows stay stale. Carries nothing else.
    */
+  | { status: 'watch-observation'; complete: boolean; pending?: boolean; showNote?: boolean; lastCheckedAt?: string }
   | { status: 'refresh-failed' }
   | { status: 'upgrade-targets-loading'; package: string; requestId: string }
   | { status: 'upgrade-targets'; package: string; requestId: string; targets: UpgradeTargetOptions }
@@ -1022,6 +1023,7 @@ export const HOST_MESSAGE_STATUSES = {
   'partial-error': true,
   'fatal-error': true,
   'runtime-error': true,
+  'watch-observation': true,
   'refresh-failed': true,
   'upgrade-targets-loading': true,
   'upgrade-targets': true,
@@ -2609,6 +2611,10 @@ function isHostPayload(value: unknown): boolean {
   if (status === 'fatal-error') {
     return hasOnlyKeys(value, ['status', 'error']) && isProtocolError(value['error']);
   }
+  if (status === 'watch-observation') return hasOnlyKeys(value, ['status', 'complete', 'pending', 'showNote', 'lastCheckedAt']) &&
+    typeof value['complete'] === 'boolean' && (value['pending'] === undefined || typeof value['pending'] === 'boolean') &&
+    (value['showNote'] === undefined || typeof value['showNote'] === 'boolean') &&
+    (value['lastCheckedAt'] === undefined || isNonEmptyString(value['lastCheckedAt']));
   if (status === 'refresh-failed') return hasOnlyKeys(value, ['status']);
   if (status === 'runtime-error') {
     return hasOnlyKeys(value, ['status', 'code', 'message']) &&

@@ -252,7 +252,7 @@ test('real source and manifest watchers share replacement ownership and scan onl
   const usage = s.current.usageCoordinator;
   await usage.handleWhereUsed({ package: 'clean-pkg', sessionId: 'dialog', attemptId: 'initial' });
   const sourceWatcher = s.watchers.findLast(w => w.glob === USAGE_FILE_WATCH_GLOB);
-  const manifestWatcher = s.watchers.findLast(w => w.glob === 'package.json');
+  const manifestWatcher = s.watchers.findLast(w => w.request?.files.includes(path.join(s.root, 'a/package.json')));
   let reads = 0;
   const gate = deferred();
   const loadProject = s.current.reloadSource.loadProject;
@@ -260,7 +260,7 @@ test('real source and manifest watchers share replacement ownership and scan onl
   const nextManifest = JSON.stringify({ ...JSON.parse(manifest), scripts: { test: 'clean-pkg' } });
   await writeFile(path.join(s.root, 'a/package.json'), nextManifest);
   sourceWatcher.listener(path.join(s.root, 'a/package.json'));
-  manifestWatcher.listener();
+  manifestWatcher.listener(path.join(s.root, 'a/package.json'));
   sourceWatcher.listener(path.join(s.root, 'a/package.json'));
   const replacement = s.posted.findLast(m => m.status === 'usage-superseded');
   const flush = s.current.fileChangeCoordinator.flush();
@@ -280,7 +280,7 @@ test('a manual reload failure ends the replacement whose queued watcher reload i
   await until(() => s.posted.some(m => m.status === 'cleanup-result'));
   await s.current.usageCoordinator.handleWhereUsed({ package: 'clean-pkg', sessionId: 'dialog', attemptId: 'initial' });
   await writeFile(path.join(s.root, 'a/package.json'), '{');
-  s.watchers.findLast(w => w.glob === 'package.json').listener();
+  s.watchers.findLast(w => w.request?.files.includes(path.join(s.root, 'a/package.json'))).listener(path.join(s.root, 'a/package.json'));
   const replacement = s.posted.findLast(m => m.status === 'usage-superseded');
   await s.refresh();
   const terminal = s.posted.filter(m => m.status === 'usage-error' && m.attemptId === replacement.attemptId);

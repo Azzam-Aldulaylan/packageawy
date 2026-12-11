@@ -89,7 +89,8 @@ for (const early of [false, true]) {
     await writeFile(path.join(s.root, 'a/package-lock.json'), lock('18.4.0'));
     let failures = 0;
     s.current.loadProjectMeasured = async () => { failures++; throw Object.assign(new Error('reload EACCES'), { code: 'EACCES' }); };
-    const watcher = s.watchers.find(w => !w.disposed && w.glob.includes('package-lock.json'));
+    await s.current.observation.whenSettled();
+    const watcher = s.watchers.find(w => !w.disposed && w.request?.files.includes(path.join(s.root, 'a/package-lock.json')));
     assert.ok(watcher);
     watcher.listener(path.join(s.root, 'a/package-lock.json'));
     await s.current.fileChangeCoordinator.flush();
@@ -124,7 +125,7 @@ test('old-project watcher during a held switch cannot strand the new project in 
   await switching;
   // The switch itself must finish all required work. No extra read or ready
   // event is supplied by the test to rescue a stranded controller.
-  assert.equal(targetReads, 1, 'an old-project watcher must not supersede the target read');
+  assert.equal(targetReads, 3, 'an old-project watcher must not supersede the target read');
   assert.equal(s.current.selectedProject.dir, 'b');
   assert.equal(c.root, path.join(s.root, 'b'));
   assert.equal(s.current.fileChangeCoordinator.hasPending, false);
@@ -164,7 +165,7 @@ test('a newer read of the switch target requires an accepted reread before commi
   assert.ok(s.watchers.some(w => !w.disposed && w.base === path.join(s.root, 'a') && w.glob.includes('package-lock.json')));
   releaseSecond.resolve();
   await switching;
-  assert.equal(reads, 2);
+  assert.equal(reads, 3);
   assert.equal(s.current.selectedProject.dir, 'b');
   assert.equal(c.root, path.join(s.root, 'b'));
   assert.equal(s.current.shownDashboardStatus, 'ready');

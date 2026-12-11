@@ -179,6 +179,8 @@ interface UpgradeErrorState {
 
 export function App(): ReactElement {
   const [message, setMessage] = useState<HostToWebviewMessage | undefined>(undefined);
+  const [observationCheckedAt, setObservationCheckedAt] = useState<string | undefined>();
+  const [observationPending, setObservationPending] = useState(false);
   const [unavailableReads, setUnavailableReads] = useState<PendingRead[]>([]);
   const [recovery, setRecovery] = useState<RecoveryPresentation | null>(null);
   const recoveryDiscoveryRequest = useRef<string | null>(null);
@@ -729,6 +731,11 @@ export function App(): ReactElement {
         }
 
         // Sent for each failed load or refresh over stale rows. Ends only the indicator.
+        case 'watch-observation': {
+          setObservationCheckedAt(incoming.showNote ? incoming.lastCheckedAt : undefined);
+          setObservationPending(incoming.pending ?? false);
+          return;
+        }
         case 'refresh-failed': {
           setRefreshStopped(true);
           return;
@@ -1546,6 +1553,7 @@ export function App(): ReactElement {
         case 'ready':
         case 'stale':
         case 'partial-error': {
+          if (incoming.status === 'fatal-error') setObservationPending(false);
           // A new snapshot, including a later stale announcement, shows its own state again.
           setRefreshStopped(false);
           // A dashboard snapshot is not necessarily a change
@@ -2774,6 +2782,7 @@ export function App(): ReactElement {
     (state) => state.phase === 'analyzing' || state.phase === 'applying'
   );
   const actionsDisabled =
+    observationPending ||
     openingUndo !== null ||
     recoveryBlocked ||
     loading ||
@@ -2873,6 +2882,7 @@ export function App(): ReactElement {
         {data !== undefined ? <DependencySearch value={search} onChange={handleSearchChange} /> : null}
       </header>
 
+      {observationCheckedAt ? <StatusBanner tone="info">{`Last checked at ${formatTime(observationCheckedAt)}. Refresh to check again.`}</StatusBanner> : null}
       {recoveryNotice ? <StatusBanner tone="info">{recoveryNotice}</StatusBanner> : null}
       {openingUndo !== null ? <StatusBanner tone="info" live="polite">Opening the backup...</StatusBanner> : null}
       {manageRow === null && !smartCleanupOpen && activeUpgrade === null && activeRemove === null ? <DependencyChangeStatus /> : null}

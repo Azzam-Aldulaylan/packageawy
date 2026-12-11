@@ -96,7 +96,7 @@ class RpcFileWatchTest {
         try {
             val relevant = listOf("/work/app/src", "/work/app/moved/src", "/work/app/src.v2",
                 "/work/app/assets.json/nested", "/work/app/vendor/pkg", "/work/app")
-            relevant.forEach(watch::onPath)
+            relevant.forEach { watch.onEvent(FileWatchEvent("delete", it)) }
             watch.onPath("/work/outside")
             gate.countDown()
             assertEquals(relevant, batches.poll(5, TimeUnit.SECONDS))

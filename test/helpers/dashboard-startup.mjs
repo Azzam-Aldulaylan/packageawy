@@ -1,5 +1,7 @@
+import { fakeClock } from './exact-watch-swap-fixtures.mjs';
+import { panelExactWatch, fixtureWatchPlan } from './panel-exact-watch.mjs';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, rm, stat, readFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, rm, stat, readFile, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DashboardPanel } from '../../out/host/dashboardPanel.js';
@@ -64,8 +66,8 @@ export function seed(controller, { age = 0, incomplete = false } = {}) {
 /** Real discovery, project load, controller and pipeline, with held async boundaries. */
 export async function panel(t, { projects = ['a'], target = 'a', early = true, ttl = 30,
   gate = deferred(), discover = async () => {}, load = async () => {}, saved, invalid, workspace,
-  onMessage = () => {}, configurePlatform = () => {} } = {}) {
-  const root = workspace ?? await mkdtemp(path.join(tmpdir(), 'packageawy-startup-'));
+  onMessage = () => {}, configurePlatform = () => {}, clock, watchPlan = fixtureWatchPlan } = {}) {
+  const root = workspace ?? await realpath(await mkdtemp(path.join(tmpdir(), 'packageawy-startup-')));
   for (const name of projects) {
     await mkdir(path.join(root, name), { recursive: true });
     await writeFile(path.join(root, name, 'package.json'), invalid === name ? '{' : manifest);
@@ -76,7 +78,12 @@ export async function panel(t, { projects = ['a'], target = 'a', early = true, t
   const watchers = [];
   const picks = [], notices = [], searches = [];
   let dispose, receive;
-  const posted = [];
+  const posted = [], messageWaiters = new Set();
+  const waitMessage = (predicate, after = 0) => {
+    const existing = posted.slice(after).find(predicate);
+    if (existing) return Promise.resolve(existing);
+    return new Promise(resolve => messageWaiters.add({ predicate, resolve }));
+  };
   const platform = {
     workspaceFolders: () => [folder], isWorkspaceTrusted: () => true,
     getSetting: (key, fallback) => key === 'cacheTtlMinutes' ? ttl : fallback,
@@ -99,6 +106,7 @@ export async function panel(t, { projects = ['a'], target = 'a', early = true, t
       watchers.push(watcher);
       return watcher;
     },
+    watchExactFiles: panelExactWatch(watchers),
     watchGitHead: async () => undefined,
     showInformationMessage: text => notices.push(text),
     showQuickPick: async items => { picks.push(items); return items[0].value; },
@@ -108,11 +116,18 @@ export async function panel(t, { projects = ['a'], target = 'a', early = true, t
   };
   configurePlatform(platform);
   DashboardPanel.create(platform, {
-    postMessage: message => { posted.push(message); onMessage(message); },
+    postMessage: message => { posted.push(message); onMessage(message);
+      for (const waiter of messageWaiters) if (waiter.predicate(message)) {
+        messageWaiters.delete(waiter); waiter.resolve(message);
+      } },
     onDidReceiveMessage(listener) { receive = listener; }, onDidDispose: listener => { dispose = listener; }, reveal() {},
-  }, { extensionVersion: 'test', integrationTestMode: true, speculativeStartup: early,
+  }, { extensionVersion: 'test', integrationTestMode: true, speculativeStartup: early, clock,
     ...(target == null ? {} : { initialManifestPath: path.join(root, target, 'package.json') }) });
   const current = DashboardPanel.current;
+  const watchClock = clock ?? fakeClock();
+  current.observation.clock = watchClock; current.observation.swapper.clock = watchClock;
+  current.observation.options.swap = { plan: watchPlan };
+  current.observation.swapper.options.plan = watchPlan;
   const client = network(gate);
   current.httpClient.get = client.get;
   current.httpClient.post = client.post;
@@ -128,12 +143,23 @@ export async function panel(t, { projects = ['a'], target = 'a', early = true, t
   let closed = false;
   const close = () => { if (!closed) { closed = true; dispose(); } };
   t.after(async () => { close(); gate.resolve(); await rm(root, { recursive: true, force: true }); });
-  return { current, controllers, posted, client, gate, platform, root, watchers, picks, notices, searches, close, receive,
-    refresh: () => DashboardPanel.refresh(),
-    ready: () => DashboardPanel.dispatchIntegrationTestMessage({ type: 'ready' }),
+  return { current, controllers, posted, waitMessage, client, gate, platform, root, watchers, picks, notices, searches, close, receive,
+    refresh: async () => {
+      const result = await DashboardPanel.refresh();
+      await current.observation.whenSettled(); await current.observation.displaySettled;
+      return result;
+    },
+    ready: async () => {
+      const initial = current.controller === undefined;
+      const generation = current.reloadGeneration;
+      await DashboardPanel.dispatchIntegrationTestMessage({ type: 'ready' });
+      if (initial && current.reloadGeneration === generation) {
+        await current.observation.whenSettled(); await current.observation.displaySettled;
+      }
+    },
     open: name => DashboardPanel.openManifest(path.join(root, name, 'package.json')),
     snapshots: () => posted.filter(message => 'data' in message),
-    async prepared() { await current.startup?.preparation; },
-    async finished() { await current.startup?.preparation; await current.controller?.startupTask?.promise; },
+    async prepared() { await current.startup?.preparation; await current.observation.whenSettled(); },
+    async finished() { await current.startup?.preparation; await current.observation.whenSettled(); await current.controller?.startupTask?.promise; },
   };
 }

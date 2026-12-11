@@ -32,6 +32,7 @@
  */
 
 import * as path from 'node:path';
+import { sourceEvidencePending } from './sourceEvidenceFiles.js';
 import { randomUUID } from 'node:crypto';
 import { bindRequest, currentRequestContext, withoutRequest } from '../requestContext.js';
 import { dashboardProjectId } from '../projectIdentity.js';
@@ -656,6 +657,7 @@ export class UsageAnalysisCoordinator {
       return !this.disposed && !this.options.isDisposed() &&
         current === captured && current.ready && (captured.expiresAt === undefined || Date.now() < captured.expiresAt) &&
         this.options.getSelectedProject()?.id === captured.projectId &&
+        !sourceEvidencePending(this.options.platform, path.join(selected.folder.path, selected.dir)) &&
         this.isCurrent(captured.projectId, captured.identity) &&
         usageSourceIdentitiesMatch(current.identity, captured.identity);
     };
