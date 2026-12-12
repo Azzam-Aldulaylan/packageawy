@@ -3,6 +3,7 @@ package io.github.azzamaldulaylan.packageawy.files
 import io.github.azzamaldulaylan.packageawy.rpc.Params
 import java.nio.file.Path
 import java.util.Locale
+import java.util.concurrent.CompletableFuture
 
 /** Mirrors the planner's per-segment naming policies without filesystem IO in callbacks. */
 class ExactWatch private constructor(
@@ -12,15 +13,23 @@ class ExactWatch private constructor(
     files: List<String>,
     structural: List<String>,
 ) {
-    private data class Identities(val files: Set<String>, val structural: Set<String>)
-    @Volatile private var identities = Identities(files.map(::key).toSet(), structural.map(::key).toSet())
+    private data class Identities(val files: Set<String>, val structural: Set<String>, val paths: Set<Path>, val revision: Long = 0)
+    @Volatile private var identities = Identities(files.map(::key).toSet(), structural.map(::key).toSet(),
+        (files + structural + parent).map { Path.of(it).normalize() }.toSet())
+
+    val revision: Long get() = identities.revision
+    @Volatile var onReplace: ((() -> Unit) -> CompletableFuture<Unit>)? = null
+
+    val refreshPaths: Set<Path> get() = identities.paths
 
     /** The installed parent and case policy stay fixed. Readers see an atomic replacement. */
-    fun replace(next: ExactWatch) {
+    fun replace(next: ExactWatch): CompletableFuture<Unit> {
         if (parent != next.parent || sensitivity != next.sensitivity || sensitivities != next.sensitivities) {
             Params.invalid("Exact watch parent and policy cannot change")
         }
-        identities = next.identities
+        val replacement = next.identities
+        val apply = { identities = replacement.copy(revision = identities.revision + 1) }
+        return onReplace?.invoke(apply) ?: CompletableFuture.completedFuture(apply())
     }
 
     private fun key(raw: String): String {

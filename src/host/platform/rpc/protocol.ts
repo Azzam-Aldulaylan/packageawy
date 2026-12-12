@@ -142,6 +142,9 @@ export const Methods = {
   /** Replace exact identities on an existing parent. Returns the original readiness reply shape. */
   filesWatchExact: 'files/watchExact',
   filesDidChange: 'files/didChange',
+  filesObservationPending: 'files/observationPending',
+  filesRetryObservation: 'files/retryObservation',
+  filesReleaseObservation: 'files/releaseObservation',
   filesUnwatch: 'files/unwatch',
   filesWatchPaths: 'files/watchPaths',
   gitWatchHead: 'git/watchHead',

@@ -29,6 +29,7 @@ import javax.swing.JComponent
 class WebviewPanel(
     parent: Disposable,
     private val onMessage: (JsonElement) -> Unit,
+    private val onVisibility: (Boolean) -> Unit,
     private val onLoaded: () -> Unit,
 ) : Disposable {
     private val browser: JBCefBrowser = JBCefBrowser.createBuilder().setEnableOpenDevToolsMenuItem(true).build()
@@ -77,10 +78,13 @@ class WebviewPanel(
         browser.loadURL(WebviewHtml.INDEX_URL)
     }
 
-    private fun postVisibility() = postMessage(JsonObject().apply {
-        addProperty("type", "packageawy-visibility")
-        addProperty("visible", component.isShowing)
-    })
+    private fun postVisibility() {
+        onVisibility(component.isShowing)
+        postMessage(JsonObject().apply {
+            addProperty("type", "packageawy-visibility")
+            addProperty("visible", component.isShowing)
+        })
+    }
 
     fun postMessage(message: JsonElement) = execute(WebviewHtml.receiveScript(message))
 

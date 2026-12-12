@@ -38,10 +38,10 @@ class RpcFileWatch(
         evidencePaths.addAll(paths)
     }
 
-    @Synchronized fun updateExact(next: ExactWatch) {
+    @Synchronized fun updateExact(next: ExactWatch): java.util.concurrent.CompletableFuture<Unit> {
         if (closed) Params.invalid("Watch disposed")
         val current = exact ?: Params.invalid("Watch is not exact")
-        current.replace(next)
+        return current.replace(next)
     }
 
     fun onPath(raw: String) = onEvent(FileWatchEvent("change", raw))
@@ -75,8 +75,9 @@ class RpcFileWatch(
         return true
     }
 
-    private fun flush() {
+    internal fun flush() {
         val drained = synchronized(this) {
+            scheduled?.cancel(false)
             scheduled = null
             if (closed) return
             pending.toList().also { pending.clear() }

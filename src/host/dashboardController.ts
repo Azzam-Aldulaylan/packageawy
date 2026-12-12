@@ -480,7 +480,15 @@ export class DashboardController {
 
   setObservationComplete(complete: boolean): void { this.observationComplete = complete; }
 
-  setObservationPending(pending: boolean): void { this.observationPending = pending; }
+  setObservationPending(pending: boolean, sink?: MessageSink): void {
+    const released = this.observationPending && !pending;
+    this.observationPending = pending;
+    if (released && sink !== undefined && this.isEligible() && this.lastResult !== undefined) {
+      this.postSnapshot(sink, toHostToWebviewMessage(this.lastResult,
+        { isEmpty: this.lastResult.rows.length === 0, isStale: false }, this.options.projectInfo,
+        this.options.canChangeProject, this.options.buildInfo, this.lastGeneratedAt, this.readOnlyReason()));
+    }
+  }
   displayValidationTime(): string | undefined { return this.displayedValidatedAt; }
   readGeneration(root = this.options.root): number { return this.diskReadGenerations.get(root) ?? 0; }
 

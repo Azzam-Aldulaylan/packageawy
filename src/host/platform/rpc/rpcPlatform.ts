@@ -95,6 +95,24 @@ function callSoon(listener: () => void): Disposable {
 }
 
 export class RpcPlatform implements HostPlatform {
+  onDidChangeObservationPending(listener: (pending: boolean, failure?: number) => void): Disposable {
+    this.observationListeners.add(listener);
+    listener(this.observationPending, this.observationFailure);
+    return { dispose: () => this.observationListeners.delete(listener) };
+  }
+
+  async releaseObservation(generation: number): Promise<boolean> {
+    if (this.observationFailure !== generation || !this.observationPending) return false;
+    this.observationReleasing = generation;
+    try {
+      return await this.connection.sendRequest(Methods.filesReleaseObservation, { generation }) === true;
+    } finally {
+      if (this.observationReleasing === generation) this.observationReleasing = undefined;
+    }
+  }
+
+  retryObservation(): void { this.connection.sendNotification(Methods.filesRetryObservation, {}); }
+
   readFileChunks = readFileChunks;
   readonly hostKind = 'jetbrains';
   readonly workspaceState: KeyValueStore;
@@ -109,6 +127,11 @@ export class RpcPlatform implements HostPlatform {
   private readonly teardown = new Promise<void>((resolve) => { this.resolveTeardown = resolve; });
   private readonly fileWatches = new Map<number, (event: ExactFileWatchEvent, seen: Set<string>, isActive: () => boolean) => void>();
   private readonly fileRegistrations = new Map<number, ReturnType<typeof registerRpcFileWatcher>>();
+  private observationPending = false;
+  private observationGeneration = -1;
+  private observationFailure: number | undefined;
+  private observationReleasing: number | undefined;
+  private readonly observationListeners = new Set<(pending: boolean, failure?: number) => void>();
   private readonly headWatches = new Map<number, () => void>();
   private readonly progress = new Map<number, CancellationTokenSource>();
   private readonly processes = new Map<number, ProcessState>();
@@ -146,6 +169,22 @@ export class RpcPlatform implements HostPlatform {
       for (const entry of [...this.settingListeners]) {
         if (JSON.stringify(previous[entry.key]) !== JSON.stringify(this.settings[entry.key])) entry.listener();
       }
+    });
+    connection.onNotification(Methods.filesObservationPending, (params) => {
+      if (params === null || typeof params !== 'object' || !('pending' in params) || typeof params.pending !== 'boolean') return;
+      const { generation = 0, terminal = false } = params as { generation?: number; terminal?: boolean };
+      if (!Number.isSafeInteger(generation) || generation < 0 || generation < this.observationGeneration || typeof terminal !== 'boolean' ||
+          Object.keys(params).some(key => !['pending', 'generation', 'terminal'].includes(key))) return;
+      const sameGeneration = generation === this.observationGeneration;
+      // Settled generations cannot be reinstated by delayed terminal/pending messages.
+      if (sameGeneration && this.observationFailure !== undefined && !this.observationPending && params.pending) return;
+      const releasing = sameGeneration && this.observationFailure !== undefined &&
+        this.observationReleasing === generation && !params.pending && !terminal;
+      if (this.observationFailure !== undefined && sameGeneration && !terminal && !releasing) return;
+      this.observationGeneration = generation;
+      this.observationPending = params.pending;
+      this.observationFailure = terminal || releasing ? generation : undefined;
+      for (const listener of this.observationListeners) listener(params.pending, this.observationFailure);
     });
     connection.onNotification(Methods.filesDidChange, (params) => {
       const { watchId, events } = parseFileDidChange(params);
@@ -434,6 +473,7 @@ export class RpcPlatform implements HostPlatform {
 
   dispose(): void {
     this.disposed = true;
+    this.observationListeners.clear();
     for (const watch of this.fileRegistrations.values()) watch.dispose();
     this.resolveTeardown();
     for (const state of this.processes.values()) {

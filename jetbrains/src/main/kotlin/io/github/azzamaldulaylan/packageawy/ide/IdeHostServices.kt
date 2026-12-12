@@ -42,11 +42,17 @@ import javax.swing.JList
 class IdeHostServices(
     private val project: Project,
     parent: Disposable,
+    private val observationPending: (ObservationUpdate) -> Unit,
+    private val observationBarrier: () -> CompletableFuture<Unit>,
     private val postToWebview: (JsonElement) -> Unit,
 ) : HostServices {
     private val progress = ProgressTasks(project)
     private val processes = ProcessConsoles(project)
-    private val fileEvents = FileEvents(project, parent)
+    private val fileEvents = FileEvents(project, parent, observationPending, observationBarrier)
+
+    override fun releaseObservation(generation: Long) = fileEvents.releaseObservation(generation)
+
+    override fun retryObservation() = fileEvents.retryObservation()
 
     override fun showMessage(severity: Severity, message: String) {
         val type = when (severity) {
@@ -159,6 +165,10 @@ class IdeHostServices(
 
     override fun watchGitHead(projectPath: String, onChange: () -> Unit): AutoCloseable? =
         fileEvents.watchGitHead(projectPath, onChange)
+
+    fun visibility(showing: Boolean) = fileEvents.visibility(showing)
+
+    fun stopObservation() = fileEvents.close()
 
     fun endAllProgress() = progress.endAll()
 

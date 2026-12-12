@@ -3047,7 +3047,7 @@ export function App(): ReactElement {
               remediationBusy ||
               cleanupState.phase === 'analyzing' ||
               (activeRemove !== null && !embeddedRemovalCanYield);
-            const manageUpgradeDisabled =
+            const manageUpgradeDisabled = observationPending ||
               recoveryBlocked ||
               removalRunning ||
               heldRowGone ||
