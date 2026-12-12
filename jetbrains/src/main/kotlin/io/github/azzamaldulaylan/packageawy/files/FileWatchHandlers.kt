@@ -22,6 +22,18 @@ class FileWatchHandlers(private val connection: JsonRpcConnection, private val h
 
     fun register() {
         connection.onClose(::close)
+        connection.onRequest("files/releaseObservation") { raw, _ ->
+            val p = Params.of(raw)
+            p.only("generation")
+            val value = p.raw("generation")
+            if (value == null || !value.isJsonPrimitive || !value.asJsonPrimitive.isNumber)
+                Params.invalid("generation must be a safe nonnegative integer")
+            val generation = runCatching { value.asBigDecimal.toBigIntegerExact().longValueExact() }.getOrNull()
+                ?: Params.invalid("generation must be a safe nonnegative integer")
+            if (generation < 0 || generation > 9007199254740991L)
+                Params.invalid("generation must be a safe nonnegative integer")
+            host.releaseObservation(generation).thenApply { com.google.gson.JsonPrimitive(it) }
+        }
         connection.onRequest("files/watch") { raw, cancel ->
             val p = Params.of(raw)
             p.only("watchId", "baseDir", "glob", "filter", "exact", "eventVersion")
@@ -91,9 +103,7 @@ class FileWatchHandlers(private val connection: JsonRpcConnection, private val h
             val key = p.id("watchId").toString()
             val exact = ExactWatch.parse(p.optObj("exact") ?: Params.invalid("Missing exact watch"))
             val slot = synchronized(this) { watches[key] } ?: Params.invalid("Unknown watch")
-            slot.watch.updateExact(exact)
-            // Reuse the original readiness boundary, including its failure and teardown outcome.
-            slot.result
+            slot.watch.updateExact(exact).thenCompose { slot.result }
         }
         connection.onNotification("files/unwatch") { raw ->
             val p = Params.of(raw)
@@ -110,6 +120,32 @@ class FileWatchHandlers(private val connection: JsonRpcConnection, private val h
             val paths = watchPaths(p.stringList("paths"))
             synchronized(this) { watches[key] }?.watch?.updateValidatedPaths(paths, replace.asBoolean)
         }
+    }
+
+    fun observationBarrier(): java.util.concurrent.CompletableFuture<Unit> {
+        val result = java.util.concurrent.CompletableFuture<Unit>()
+        try {
+            scheduler.execute {
+                try {
+                    val active = synchronized(this) { check(!closed); watches.values.map { it.watch } }
+                    active.forEach { it.flush() }
+                    synchronized(this) { check(!closed) }
+                    result.complete(Unit)
+                } catch (error: Exception) { result.completeExceptionally(error) }
+            }
+        } catch (error: java.util.concurrent.RejectedExecutionException) { result.completeExceptionally(error) }
+        return result
+    }
+
+    fun observationPending(update: io.github.azzamaldulaylan.packageawy.ide.ObservationUpdate) {
+        try {
+            scheduler.execute {
+                val active = synchronized(this) { if (closed) return@execute else watches.values.map { it.watch } }
+                if (!update.pending || update.terminal) active.forEach { it.flush() }
+                connection.sendNotification("files/observationPending", mapOf(
+                    "pending" to update.pending, "generation" to update.generation, "terminal" to update.terminal))
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) { /* Session closed. */ }
     }
 
     override fun close() {

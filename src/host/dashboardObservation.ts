@@ -24,7 +24,42 @@ export class DashboardObservation implements Disposable {
   private settling: Promise<unknown> = Promise.resolve();
   private readOwner: symbol | undefined;
   showNote = false;
-  pending = false;
+  private reading = false;
+  private refreshPending = false;
+  private refreshFailure: number | undefined;
+  private terminalReadDue = false;
+  private retryRefresh: () => void = () => {};
+  private releaseRefreshHold: (generation: number) => Promise<boolean> = async () => false;
+  private subscription: Disposable | undefined;
+  private refreshSettled: Promise<void> = Promise.resolve();
+  private releaseRefresh: () => void = () => {};
+  get pending(): boolean { return this.reading || this.refreshPending; }
+  set pending(value: boolean) { this.reading = value; }
+
+  subscribe(platform: Pick<HostPlatform, 'onDidChangeObservationPending' | 'retryObservation' | 'releaseObservation'>): void {
+    this.subscription?.dispose();
+    this.retryRefresh = () => platform.retryObservation?.();
+    this.releaseRefreshHold = generation => platform.releaseObservation?.(generation) ?? Promise.resolve(false);
+    this.subscription = platform.onDidChangeObservationPending?.((pending, failure) => this.setRefreshPending(pending, failure));
+  }
+
+  setRefreshPending(pending: boolean, failure?: number): void {
+    if (this.disposed || this.refreshPending === pending && this.refreshFailure === failure) return;
+    const failed = failure !== undefined && this.refreshFailure !== failure;
+    this.refreshFailure = failure;
+    if (this.refreshPending !== pending) {
+      this.refreshPending = pending;
+      if (pending) this.refreshSettled = new Promise(resolve => { this.releaseRefresh = resolve; });
+      else this.releaseRefresh();
+    }
+    if (failed) { this.terminalReadDue = true; this.complete = false; }
+    this.note(this.complete, this.showNote, this.pending);
+    if (failed) this.options.refresh();
+  }
+
+  private note(complete: boolean, show: boolean, pending: boolean): void {
+    this.options.note(complete, show, pending || this.refreshPending);
+  }
   revision = 0;
   readSettled: Promise<ResolvedProject | undefined> = Promise.resolve(undefined);
   displaySettled: Promise<BackgroundRefreshOutcome | void> = Promise.resolve();
@@ -87,7 +122,7 @@ export class DashboardObservation implements Disposable {
   }
 
   async whenSettled(): Promise<void> {
-    while (this.pending && !this.disposed) await this.settling;
+    while (this.pending && !this.disposed) await Promise.all([this.settling, this.refreshSettled]);
   }
 
   /** Repeated supersession cannot extend a single action's wait indefinitely. */
@@ -102,13 +137,16 @@ export class DashboardObservation implements Disposable {
     } finally { if (timer !== undefined) this.clock.clearTimeout(timer); }
     // Its swap deadline was installed first. Let that same run finish settling
     // when both fake-clock deadlines fire before either promise continuation.
-    if (this.pending && this.settling === preparing) await preparing;
+    if (this.reading && this.settling === preparing) await preparing;
   }
 
   private async readRun<T extends object>(candidate: DiscoveredProject, discover: () => Promise<T>,
     publish: (snapshot: T, complete: boolean) => void, isCurrent: () => boolean,
     initial?: (snapshot: T) => void): Promise<T | undefined> {
     if (this.disposed) return undefined;
+    if (this.refreshFailure !== undefined && !this.terminalReadDue) this.retryRefresh();
+    const failure = this.refreshFailure;
+    this.terminalReadDue = false;
     this.cancel();
     const previous = this.selection;
     if (previous !== candidate.id) {
@@ -117,17 +155,19 @@ export class DashboardObservation implements Disposable {
     }
     this.selection = candidate.id;
     this.pending = true;
+    let published = false;
     const apply = (snapshot: T, complete: boolean) => {
       if (this.disposed || !isCurrent()) return;
-      this.complete = complete;
-      publish(snapshot, complete);
+      this.complete = complete && this.refreshFailure === undefined;
+      publish(snapshot, this.complete);
+      published = true;
     };
     let cancelRun = () => {};
     let cancelled = false;
     const owner = { cancel: () => { cancelled = true; cancelRun(); } };
     // Reserve ownership before discovery or a synchronous host callback can reenter.
     this.active = owner;
-    this.options.note(this.complete, this.showNote, true);
+    this.note(this.complete, this.showNote, true);
     if (this.active !== owner) return undefined;
     let first = true;
     const run = this.swapper.swap({ selection: candidate.id,
@@ -145,17 +185,35 @@ export class DashboardObservation implements Disposable {
     if (this.active !== owner || this.disposed || !isCurrent()) return undefined;
     this.active = undefined;
     this.pending = false;
+    if (result.status === 'incomplete') {
+      if (result.reason === 'publish') throw result.cause;
+      if ('snapshot' in result && result.reason !== 'coverage' && result.currentRead) apply(result.snapshot as T, false);
+    }
+    if (failure !== undefined && this.refreshFailure === failure && published &&
+        (result.status === 'complete' || result.status === 'incomplete' && result.reason !== 'read')) {
+      const revision = this.revision;
+      try { await this.releaseRefreshHold(failure); } catch { /* Keep the authoritative hold until RPC confirms release. */ }
+      if (this.disposed || revision !== this.revision || !isCurrent() || this.refreshFailure !== failure) return undefined;
+      this.complete = false;
+      this.showNote = this.worked;
+      this.note(false, this.showNote, this.refreshPending);
+      return result.snapshot;
+    }
+    if (result.status === 'complete' && this.refreshFailure !== undefined) {
+      this.complete = false;
+      this.note(false, this.showNote, true);
+      return result.snapshot;
+    }
     if (result.status === 'complete') {
+      this.complete = true;
       this.retries = 0;
       this.worked = true; this.showNote = false;
-      this.options.note(true, false, false);
+      this.note(true, false, false);
       return result.snapshot;
     }
     if (result.status !== 'incomplete') return undefined;
     try { this.options.log?.(`File observation incomplete: ${result.reason}`); } catch { /* Diagnostics do not own refresh. */ }
     this.complete = false;
-    if (result.reason === 'publish') throw result.cause;
-    if ('snapshot' in result && result.reason !== 'coverage' && result.currentRead) apply(result.snapshot as T, false);
     const delay = OBSERVATION_RETRY_DELAYS_MS[this.retries];
     if (delay !== undefined) {
       this.retries++;
@@ -165,7 +223,7 @@ export class DashboardObservation implements Disposable {
       }, delay);
     }
     this.showNote = this.worked && delay === undefined;
-    this.options.note(false, this.showNote, false);
+    this.note(false, this.showNote, false);
     if (result.reason === 'read') throw result.cause ?? new Error('Could not read project data.');
     if (result.reason !== 'coverage' && !result.currentRead) return undefined;
     if (!('snapshot' in result)) throw result.cause ?? new Error('Could not read project data.');
@@ -186,11 +244,14 @@ export class DashboardObservation implements Disposable {
     this.selection = undefined;
     this.retries = 0;
     this.worked = false; this.showNote = false; this.pending = false;
-    this.options.note(false, false, false);
+    this.note(false, false, false);
   }
 
   dispose(): void {
     this.disposed = true;
+    this.subscription?.dispose();
+    this.subscription = undefined;
+    this.releaseRefresh();
     this.cancel();
     this.swapper.dispose();
   }

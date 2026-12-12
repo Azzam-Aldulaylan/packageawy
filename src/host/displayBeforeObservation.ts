@@ -58,7 +58,7 @@ export function displayBeforeObservation(options: {
       if (revision !== options.observation.revision || !options.current() || options.controller() !== initialController) {
         resolveRead(undefined); return { status: 'superseded' as const };
       }
-      initialController?.setObservationPending(false);
+      initialController?.setObservationPending(options.observation.pending);
       resolveRead(finalProject);
       if (result === undefined) return { status: 'superseded' as const };
       if (finalProject !== undefined) {
@@ -73,7 +73,7 @@ export function displayBeforeObservation(options: {
       if (revision !== options.observation.revision || !options.current() || options.controller() !== initialController) {
         resolveRead(undefined); return { status: 'superseded' as const };
       }
-      initialController?.setObservationPending(false);
+      initialController?.setObservationPending(options.observation.pending);
       if (initialController !== undefined &&
           !initialController.settleProjectLoadFailure(error, initialController.root, generation)) {
         resolveRead(undefined); return { status: 'superseded' as const };

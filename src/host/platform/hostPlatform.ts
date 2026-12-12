@@ -186,8 +186,13 @@ export interface HostPlatform {
   readFile(filePath: string): Promise<Uint8Array>;
   /** Incremental local reads; the iterator closes its file when the caller stops early. */
   readFileChunks(filePath: string): AsyncIterable<Uint8Array>;
-  /** Calls `listener` when a file matching `glob` under `baseDir` is created, changed or deleted. */
+  /** Host catch-up shares the dashboard observation admission state. */
+  onDidChangeObservationPending?(listener: (pending: boolean, failure?: number) => void): Disposable;
+  retryObservation?(): void;
+  /** Release only a terminal hold validated by a current project read. Kotlin acknowledges its generation. */
+  releaseObservation?(generation: number): Promise<boolean>;
   watchExactFiles(request: ExactFileWatchRequest, listener: ExactFileWatchListener): FileWatcher;
+  /** Calls `listener` when a file matching `glob` under `baseDir` is created, changed or deleted. */
   watchFiles(baseDir: string, glob: string, listener: (filePath: string) => void, filter?: FileWatchFilter): FileWatcher;
   /** Undefined when HEAD cannot be observed for `projectPath`. */
   watchGitHead(projectPath: string, onHeadChanged: () => void): Promise<Disposable | undefined>;

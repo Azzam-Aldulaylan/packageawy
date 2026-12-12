@@ -238,7 +238,7 @@ export class DashboardPanel {
     isRefreshing: () => this.controller?.scanRunning() ?? false,
     note: (complete, show, pending) => {
       this.controller?.setObservationComplete(complete);
-      this.controller?.setObservationPending(pending);
+      this.controller?.setObservationPending(pending, this.sink);
       if (!complete) this.usageCoordinator.invalidateProjectSource(this.selectedProject?.id);
       this.postObservationStatus(show, pending);
     },
@@ -409,7 +409,7 @@ export class DashboardPanel {
       this.advisorySettingRefreshPending = true;
       fireAndForget(this.flushAdvisorySettingRefresh(), this.onBackgroundError('advisory-setting-refresh'));
     });
-
+    this.observation.subscribe(platform);
     this.channel.onDidReceiveMessage((raw: unknown) => {
       if (!isWebviewToHostMessage(raw)) return;
       // handle() catches and reports its own failures. This only sees what escapes that.

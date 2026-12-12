@@ -36,6 +36,9 @@ interface SuccessfulProcess : AutoCloseable {
 
 /** The IDE side of every client handler. The plugin implements it on the IntelliJ Platform. Tests use fakes. */
 interface HostServices {
+    fun retryObservation() {}
+    fun releaseObservation(generation: Long): java.util.concurrent.CompletableFuture<Boolean> =
+        java.util.concurrent.CompletableFuture.completedFuture(false)
     fun showMessage(severity: Severity, message: String)
 
     /** Completes with the chosen action, or null when dismissed. */

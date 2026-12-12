@@ -104,7 +104,15 @@ class ClientHandlers(
         return id
     }
 
+    fun observationBarrier() = fileWatches.observationBarrier()
+
+    fun observationPending(pending: io.github.azzamaldulaylan.packageawy.ide.ObservationUpdate) = fileWatches.observationPending(pending)
+
     fun register() {
+        connection.onNotification("files/retryObservation") { raw ->
+            Params.of(raw).only()
+            host.retryObservation()
+        }
         request("storage/update") { p ->
             val store = when (val scope = p.string("scope")) {
                 "workspace" -> workspaceState

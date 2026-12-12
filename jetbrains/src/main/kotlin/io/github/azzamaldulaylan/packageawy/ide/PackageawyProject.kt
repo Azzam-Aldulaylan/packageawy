@@ -61,6 +61,8 @@ class PackageawyProject(private val project: Project) : Disposable {
     private val lock = Any()
     private val workspaceState = StatePaths.open(StatePaths.workspace(project.locationHash))
     private var panel: WebviewPanel? = null
+    private var dashboardShowing = false
+    private var observationHost: IdeHostServices? = null
     private val startup = SidecarStartup<Session>(lock, ::cleanUp)
     private val session: Session? get() = startup.session
     private var restartPending = false
@@ -72,7 +74,12 @@ class PackageawyProject(private val project: Project) : Disposable {
         if (!JBCefApp.isSupported()) {
             return JBLabel("Packageawy needs JCEF, which this IDE runtime does not provide.", SwingConstants.CENTER)
         }
-        val webview = WebviewPanel(contentScope, ::fromWebview) { startSidecar() }
+        val webview = WebviewPanel(contentScope, ::fromWebview, { showing ->
+            ApplicationManager.getApplication().invokeLater {
+                dashboardShowing = showing
+                observationHost?.visibility(showing)
+            }
+        }) { startSidecar() }
         panel = webview
         val bus = ApplicationManager.getApplication().messageBus.connect(contentScope)
         bus.subscribe(LafManagerListener.TOPIC, LafManagerListener { applyTheme() })
@@ -183,9 +190,10 @@ class PackageawyProject(private val project: Project) : Disposable {
             val scope = Disposer.newDisposable(this, "Packageawy sidecar")
             var host: IdeHostServices? = null
             try {
-                val services = IdeHostServices(project, scope) { message -> panel?.postMessage(message) }
+                lateinit var handlers: ClientHandlers
+                val services = IdeHostServices(project, scope, { pending -> handlers.observationPending(pending) }, { handlers.observationBarrier() }) { message -> panel?.postMessage(message) }
                 host = services
-                val handlers = ClientHandlers(
+                handlers = ClientHandlers(
                     sidecar.connection, services, workspaceState, GlobalState.getInstance().file,
                     AppExecutorUtil.getAppExecutorService(), LOG::warn,
                 )
@@ -221,6 +229,12 @@ class PackageawyProject(private val project: Project) : Disposable {
         },
         ready = { current ->
             current.ready = true
+            ApplicationManager.getApplication().invokeLater {
+                if (!current.cleaned.get() && !project.isDisposed) {
+                    observationHost = current.host
+                    current.host.visibility(dashboardShowing)
+                }
+            }
             val manifest = requestedManifest
             requestedManifest = null
             val queued = ArrayList(current.pending).also { current.pending.clear() }
@@ -299,6 +313,10 @@ class PackageawyProject(private val project: Project) : Disposable {
         if (!closed.cleaned.compareAndSet(false, true)) return
         closed.stopping = true
         try {
+            closed.host.stopObservation()
+            ApplicationManager.getApplication().invokeLater {
+                if (observationHost === closed.host) observationHost = null
+            }
             closed.handlers.close()
             closed.host.endAllProgress()
         } finally {
