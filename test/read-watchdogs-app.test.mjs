@@ -755,3 +755,21 @@ test('real App accepts sequenced read liveness only for its current identity and
   s.advance(14_000); assert.equal(notice(s), undefined);
   s.advance(1000); assertUnavailable(s, 'usage');
 });
+
+for (const delivery of ['dropped', 'delayed']) test(`pending ready rejects its original reply after a ${delivery} reconciliation passes 15 seconds`, async t => {
+  const s = await connected(t, { loading: true });
+  s.drops.add('operation-status');
+  const request = attempt(s, 'ready');
+  s.view.visibility('hidden'); s.advance(1_000); s.view.visibility('visible');
+  await until(() => s.held.some(m => m.status === 'operation-status' && m.operationId === request.request.id));
+  s.advance(15_000);
+  assertUnavailable(s, 'dashboard');
+  assert.equal(s.view.find('Dashboard'), undefined);
+  assert.equal(s.view.elements().some(e => e.props?.tone === 'error' && e.props.children === 'Not available right now'), true);
+  if (delivery === 'delayed') for (const message of s.held.filter(m => m.status === 'operation-status')) s.view.event(message);
+  for (const message of s.held.filter(m => m.delivery.context.id === request.request.id)) s.view.event(message);
+  assertUnavailable(s, 'dashboard');
+  assert.equal(s.view.find('Dashboard'), undefined);
+  assert.equal(s.view.sent.filter(m => m.type === 'ready').length, 1);
+  noCancelSince(s, 0);
+});

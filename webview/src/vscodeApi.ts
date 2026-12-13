@@ -1,3 +1,4 @@
+import type { RequestTrace } from '../../src/host/requestTrace.js';
 /**
  * The host bridge VS Code injects into the webview's global scope.
  *
@@ -26,9 +27,13 @@ declare global {
 }
 
 const bridge = acquireVsCodeApi();
+const trace = (event: RequestTrace) => {
+  try { bridge.postMessage({ type: 'request-trace', trace: event }); } catch { /* Diagnostics own no request work. */ }
+};
 let started: ((family: string) => void) | undefined;
 let unavailable: ((read: PendingRead) => void) | undefined;
 export const pendingRequests = createPendingRequests({
+  trace,
   monotonic: () => performance.now(), wall: () => Date.now(),
   query: operationId => {
     const request = requestIdentity.next();
@@ -43,6 +48,7 @@ export const pendingRequests = createPendingRequests({
   unavailable: read => unavailable?.(read),
 });
 export const requestIdentity = createRequestIdentity({
+  trace,
   prepared: sent => {
     if (isOperationRequest(sent.message) || sent.message.type === 'upgrade' || sent.message.type === 'bulk-upgrade') {
       pendingRequests.retireWhere(read => read.context.family === 'enrichment');
@@ -77,7 +83,11 @@ export function watchReadRequests(handler: (read: PendingRead) => void, onStarte
   };
 }
 export const vscode: VsCodeApi = {
-  postMessage: message => bridge.postMessage(requestIdentity.prepare(message)),
+  postMessage: message => {
+    const prepared = requestIdentity.prepare(message);
+    trace({ id: prepared.request.id, stage: 'webview-send', reason: 'send' });
+    bridge.postMessage(prepared);
+  },
   getState: () => bridge.getState(),
   setState: state => bridge.setState(state),
 };

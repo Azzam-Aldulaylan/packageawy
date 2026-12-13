@@ -1,3 +1,5 @@
+import { waitForUser } from '../../requestContext.js';
+import { randomUUID } from 'node:crypto';
 import { registerRpcFileWatcher } from './rpcFileWatcher.js';
 import { pathWatchListener } from './pathWatchListener.js';
 import { exactFileWatchMatcher } from '../exactFileWatchMatcher.js';
@@ -95,6 +97,7 @@ function callSoon(listener: () => void): Disposable {
 }
 
 export class RpcPlatform implements HostPlatform {
+  private readonly openPrompts = new Map<string, () => void>();
   onDidChangeObservationPending(listener: (pending: boolean, failure?: number) => void): Disposable {
     this.observationListeners.add(listener);
     listener(this.observationPending, this.observationFailure);
@@ -147,6 +150,12 @@ export class RpcPlatform implements HostPlatform {
     init: InitializeParams,
     private readonly writeLog: Log = () => undefined
   ) {
+    connection.onNotification(Methods.promptOpened, params => {
+      if (params === null || typeof params !== 'object' || !('promptId' in params) || typeof params.promptId !== 'string') return;
+      const opened = this.openPrompts.get(params.promptId);
+      this.openPrompts.delete(params.promptId);
+      opened?.();
+    });
     connection.onClose?.(() => {
       for (const watch of this.fileRegistrations.values()) watch.disconnect();
       this.dispose();
@@ -383,6 +392,7 @@ export class RpcPlatform implements HostPlatform {
 
   async showModalWarning(message: string, detail: string, actions: readonly string[]): Promise<string | undefined> {
     const params: ShowModalParams = { message, detail, actions: [...actions] };
+    // This modal API has no open confirmation, so normal display deadlines apply.
     const choice = await this.connection.sendRequest<unknown>(Methods.showModal, params);
     // Only an action we offered counts as a choice.
     return typeof choice === 'string' && actions.includes(choice) ? choice : undefined;
@@ -408,11 +418,17 @@ export class RpcPlatform implements HostPlatform {
       },
     };
     let index: unknown;
+    const promptId = randomUUID();
     try {
-      index = await this.connection.sendRequest<unknown>(Methods.showQuickPick, params, token);
+      index = await waitForUser('picker', opened => {
+        this.openPrompts.set(promptId, opened);
+        return this.connection.sendRequest<unknown>(Methods.showQuickPick, { ...params, promptId }, token);
+      });
     } catch (error) {
       if (isCancelled(error)) return undefined;
       throw error;
+    } finally {
+      this.openPrompts.delete(promptId);
     }
     if (token?.isCancellationRequested) return undefined;
     if (typeof index !== 'number' || !Number.isInteger(index)) return undefined;

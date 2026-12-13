@@ -65,8 +65,12 @@ class FileEvents internal constructor(
         work = { sample, done -> runObservationProbe(workers, ::enqueue, sample, done) },
         pending = { value, generation -> pending(ObservationUpdate(value, generation)) }, probe = probe,
         terminal = { generation -> pending(ObservationUpdate(true, generation, true)) },
-        deliver = { changes, done ->
-            dispatch(changes, exactOnly = true)
+        recipients = { event -> fileWatches.filter { it.exact != null && it.matcher.matches(event) }.toSet() },
+        deliverTo = { targets, done ->
+            for ((recipient, changes) in targets) {
+                val watch = recipient as FileWatch
+                if (watch in fileWatches) changes.forEach(watch.listener)
+            }
             barrier().whenComplete { _, error -> enqueue { done(error == null) } }
         },
     )

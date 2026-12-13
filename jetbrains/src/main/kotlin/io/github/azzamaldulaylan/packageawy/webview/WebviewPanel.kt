@@ -123,6 +123,7 @@ class WebviewPanel(
             "postMessage" -> if (payload != null && !payload.isJsonNull) {
                 val action = payload.takeIf { it.isJsonObject }?.asJsonObject?.get("type")
                 if (action?.isJsonPrimitive == true && action.asJsonPrimitive.isString && action.asString == "ready") postVisibility()
+                bridgeRequestTrace(payload)?.let { LOG.info(it) }
                 onMessage(payload)
             }
             "setState" -> state = payload?.takeIf { !it.isJsonNull }

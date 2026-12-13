@@ -20,6 +20,8 @@ class FakeHost : HostServices {
     var modalAnswer: String? = null
     var pickAnswer: Int? = null
     var holdQuickPick = false
+    var confirmQuickPick = true
+    var quickPickOpened: (() -> Unit)? = null
     var failProcessStart = false
     var holdProcess = false
     var immediateProcessExit: Int? = null
@@ -38,8 +40,10 @@ class FakeHost : HostServices {
         return CompletableFuture.completedFuture(modalAnswer)
     }
 
-    override fun showQuickPick(items: List<QuickPickEntry>, settings: QuickPickSettings, cancel: CancelSignal): CompletableFuture<Int?> {
+    override fun showQuickPick(items: List<QuickPickEntry>, settings: QuickPickSettings, cancel: CancelSignal, onOpened: () -> Unit): CompletableFuture<Int?> {
         events.add("pick:${items.joinToString("|") { it.label }}:${settings.title}")
+        quickPickOpened = onOpened
+        if (confirmQuickPick) onOpened()
         val result = CompletableFuture<Int?>()
         if (holdQuickPick) {
             cancel.onCancel { result.complete(null).also { events.add("pick-cancelled") } }

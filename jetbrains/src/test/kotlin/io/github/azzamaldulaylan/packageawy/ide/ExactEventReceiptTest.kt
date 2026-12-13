@@ -40,7 +40,8 @@ class ExactEventReceiptTest {
                 handle
             },
             snapshot = { revision to setOf(path) }, probe = probe,
-            deliver = { next, done ->
+            deliver = { targets, done ->
+                val next = targets.values.flatten()
                 events.addAll(next)
                 if (next.isNotEmpty()) { rereads.add(signature); deliveredAt.add(now) }
                 if (delay) acknowledge = done else done(true)

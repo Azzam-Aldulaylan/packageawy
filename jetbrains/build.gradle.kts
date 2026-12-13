@@ -1,4 +1,5 @@
 import org.jetbrains.intellij.platform.gradle.IntelliJPlatformType
+import org.jetbrains.intellij.platform.gradle.TestFrameworkType
 import org.jetbrains.intellij.platform.gradle.tasks.PrepareSandboxTask
 import org.jetbrains.intellij.platform.gradle.tasks.VerifyPluginTask
 
@@ -122,6 +123,7 @@ dependencies {
             providers.gradleProperty("platformVersion"),
         )
         bundledPlugin("JavaScript")
+        testFramework(TestFrameworkType.Platform)
     }
     testImplementation("org.junit.jupiter:junit-jupiter:6.1.3")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
@@ -224,6 +226,7 @@ tasks {
 
     test {
         useJUnitPlatform()
+        systemProperty("java.awt.headless", "true")
         systemProperty("packageawy.stubSidecar", stubSidecar.asFile.absolutePath)
     }
 

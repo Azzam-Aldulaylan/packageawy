@@ -94,3 +94,15 @@ test('a manual status answer after its wall deadline is ignored even before the 
   assert.equal(f.pending.receive({ ...f.reply(request, 'operation-status'), outcome: 'settled' }), false);
   assert.deepEqual(f.unavailable, ['query']);
 });
+
+test('a confirmed prompt wait still expires after host silence and a lost reconciliation', () => {
+  for (const resume of [false, true]) {
+    const f = fixture(), request = f.request('prompt', 'refresh');
+    f.pending.receive({ ...f.reply(request, 'request-liveness'), sequence: 1, waitingForUser: true });
+    if (resume) {
+      f.pending.visibility('host', false); f.advance(720_000); f.pending.visibility('host', true);
+      f.advance(15_000);
+    } else f.advance(45_000);
+    assert.deepEqual(f.unavailable, ['prompt']);
+  }
+});

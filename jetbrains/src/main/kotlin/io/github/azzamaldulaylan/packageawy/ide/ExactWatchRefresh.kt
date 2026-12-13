@@ -21,6 +21,10 @@ internal class ExactWatchRefresh(
     deliver: (List<FileWatchEvent>, (Boolean) -> Unit) -> Unit = { _, done -> done(true) },
     private val terminal: (Long) -> Unit = {},
     private val work: (() -> ProbeObservation, (ProbeObservation?) -> Unit) -> RefreshPass,
+    recipients: (FileWatchEvent) -> Set<Any> = { setOf(Unit) },
+    deliverTo: (Map<Any, List<FileWatchEvent>>, (Boolean) -> Unit) -> Unit = { targets, done ->
+        deliver(targets.values.flatten().distinct(), done)
+    },
 ) : AutoCloseable {
     private val identities = mutableMapOf<Any, Pair<Set<Path>, Long>>()
     private var baseline = emptyMap<Path, EntrySignature>()
@@ -45,7 +49,7 @@ internal class ExactWatchRefresh(
     private var nativeDeliveries = 0
     private var nativeStarted = 0L
     private var nativeEpoch = 0L
-    private val delivery = ExactEventDelivery(work, { revision to entries() }, probe, deliver, now, ::failTerminal, deadline)
+    private val delivery = ExactEventDelivery(work, { revision to entries() }, probe, deliverTo, now, ::failTerminal, deadline, recipients)
     private val timer = schedule(INTERVAL_MS, ::tick)
 
     fun publish(owner: Any, paths: Set<Path>, version: Long = 0) {
@@ -74,7 +78,7 @@ internal class ExactWatchRefresh(
         hold()
     }
 
-    /** Only Kotlin releases the hold; the host supplies evidence for this exact terminal generation. */
+    /** Only Kotlin releases the hold. The host supplies evidence for this exact terminal generation. */
     fun releaseValidated(expectedGeneration: Long): Boolean {
         if (closed || !held || !failed || generation != expectedGeneration) return false
         // Invalidate unfinished work so a late failure cannot reinstate the released generation.

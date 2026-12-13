@@ -1,3 +1,4 @@
+import { safeTraceId } from './requestTrace.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import type { AttemptOutcome, ChangeAdmission, HostToWebviewMessage, HostDeliveryMessage, OperationOutcome, OperationStatusFacts, RequestContext, WebviewToHostMessage } from './webviewProtocol.js';
@@ -14,8 +15,11 @@ export interface OperationRecord {
   started: boolean;
   retireEpoch?: () => void;
 }
-interface AttemptRecord { action: WebviewToHostMessage['type']; root: string; epoch: string; outcome: AttemptOutcome }
-interface ActiveRequest { owner: RequestDelivery; tracked: boolean; context: RequestContext; operation?: OperationRecord; answered: boolean; stopLiveness?: () => void; usageAttempt?: string }
+interface AttemptRecord { waitingForUser?: boolean; action: WebviewToHostMessage['type']; root: string; epoch: string; outcome: AttemptOutcome }
+interface ActiveRequest { owner: RequestDelivery; tracked: boolean; context: RequestContext; operation?: OperationRecord; answered: boolean; waiting: number; waitStarted: number; waitStartedMonotonic: number; waited: number; waitedMonotonic: number; waitTimer?: ReturnType<typeof setTimeout>; stopLiveness?: () => void; usageAttempt?: string; waitListeners?: Set<() => void> }
+
+// Ten minutes gives a person ample time to choose a project and bounds a stuck prompt.
+export const USER_WAIT_LIMIT_MS = 10 * 60_000;
 
 /** Async chains keep their own identity, including progress callbacks and detached continuations. */
 const requests = new AsyncLocalStorage<ActiveRequest>();
@@ -81,9 +85,15 @@ export class RequestHistory {
     if (attempt !== undefined) attempt.outcome = 'answered';
   }
 
+  waiting(id: string, value: boolean): void {
+    const attempt = this.attempts.get(id);
+    if (attempt !== undefined) attempt.waitingForUser = value;
+  }
+
   facts(id: string, kind: 'change' | 'read-only', admission: ChangeAdmission): OperationStatusFacts {
     const record = kind === 'change' ? this.operations.get(id) : this.attempts.get(id);
-    return { operationId: id, operationKind: kind, outcome: record?.outcome ?? 'unknown', admission };
+    return { operationId: id, operationKind: kind, outcome: record?.outcome ?? 'unknown', admission,
+      ...(kind === 'read-only' && record?.outcome === 'running' && this.attempts.get(id)?.waitingForUser === true ? { waitingForUser: true } : {}) };
   }
 
   cache(id: string, message: HostToWebviewMessage): void {
@@ -115,6 +125,95 @@ export class RequestHistory {
 export const requestHistory = new RequestHistory();
 
 export function currentRequestContext(): RequestContext | undefined { return requests.getStore()?.context; }
+export function traceRequest(stage: string, reason: string, log?: (line: string) => void): void {
+  const active = requests.getStore();
+  if (active !== undefined) active.owner.trace(active.context, stage, reason, log);
+}
+
+function beginUserWait(active: ActiveRequest): () => void {
+  if (Math.max(active.waited, active.waitedMonotonic) >= USER_WAIT_LIMIT_MS) return () => {};
+  if (active.waiting++ === 0) {
+    active.waitStarted = Date.now();
+    active.waitStartedMonotonic = performance.now();
+    active.waitTimer = setTimeout(() => finishUserWait(active), USER_WAIT_LIMIT_MS - Math.max(active.waited, active.waitedMonotonic));
+    active.waitTimer.unref();
+    active.owner.waiting(active.context.id, true);
+    for (const listener of active.waitListeners ?? []) listener();
+  }
+  let ended = false;
+  return () => {
+    if (ended) return;
+    ended = true;
+    if (active.waiting === 1) finishUserWait(active);
+    else if (active.waiting > 1) active.waiting--;
+  };
+}
+
+function finishUserWait(active: ActiveRequest): void {
+  if (active.waiting === 0) return;
+  active.waiting = 0;
+  clearTimeout(active.waitTimer);
+  active.waited = Math.min(USER_WAIT_LIMIT_MS, active.waited + Math.max(0, Date.now() - active.waitStarted));
+  active.waitedMonotonic = Math.min(USER_WAIT_LIMIT_MS, active.waitedMonotonic + Math.max(0, performance.now() - active.waitStartedMonotonic));
+  active.owner.waiting(active.context.id, false);
+  for (const listener of active.waitListeners ?? []) listener();
+}
+
+/** Only an IDE confirmation pauses display deadlines. Expiry owns no cancellation. */
+export async function waitForUser<T>(reason: 'picker' | 'prompt', run: (opened: () => void) => PromiseLike<T>, log?: (line: string) => void): Promise<T> {
+  const active = requests.getStore();
+  let end: (() => void) | undefined;
+  let started = 0, settled = false;
+  const opened = () => {
+    if (active === undefined || end !== undefined || settled) return;
+    started = performance.now();
+    active.owner.trace(active.context, 'wait-enter', reason, log);
+    end = beginUserWait(active);
+  };
+  try { return await run(opened); }
+  finally {
+    settled = true;
+    end?.();
+    if (active !== undefined && end !== undefined) active.owner.trace(active.context, 'wait-leave', `${reason} ms=${Math.round(performance.now() - started)}`, log);
+  }
+}
+
+const sharedRequests = new WeakMap<Promise<unknown>, ActiveRequest>();
+export function shareRequest<T>(promise: Promise<T>): Promise<T> {
+  const active = requests.getStore();
+  if (active !== undefined) sharedRequests.set(promise, active);
+  return promise;
+}
+
+/** Joining controller creation follows only its confirmed prompt waits. */
+export async function joinRequest<T>(promise: Promise<T>): Promise<T> {
+  const active = requests.getStore(), source = sharedRequests.get(promise);
+  if (active === undefined || source === undefined || source === active) return promise;
+  let end: (() => void) | undefined;
+  let started = 0;
+  const follow = () => {
+    if (source.waiting > 0 && end === undefined) {
+      started = performance.now();
+      active.owner.trace(active.context, 'wait-enter', 'shared-prompt');
+      end = beginUserWait(active);
+    } else if (source.waiting === 0 && end !== undefined) {
+      end(); end = undefined;
+      active.owner.trace(active.context, 'wait-leave', `shared-prompt ms=${Math.round(performance.now() - started)}`);
+    }
+  };
+  source.waitListeners ??= new Set();
+  source.waitListeners.add(follow);
+  follow();
+  try { return await promise; }
+  finally {
+    source.waitListeners.delete(follow);
+    if (end !== undefined) {
+      end();
+      active.owner.trace(active.context, 'wait-leave', `shared-prompt ms=${Math.round(performance.now() - started)}`);
+    }
+  }
+}
+
 export function currentOperation(): OperationRecord | undefined { return requests.getStore()?.operation; }
 export function settleOperation(outcome: OperationOutcome, record = currentOperation()): void {
   if (record !== undefined) recordHistories.get(record)?.settle(record, outcome);
@@ -135,12 +234,12 @@ export function bindRequest<Args extends unknown[], Result>(run: (...args: Args)
 export function withoutRequest<T>(run: () => T): T { return requests.exit(run); }
 
 export class RequestDelivery {
-  private readonly liveReads = new Map<string, { family: RequestContext['family']; requestId: string | undefined; attemptId: string | undefined; stop(): void }>();
+  private readonly liveReads = new Map<string, { family: RequestContext['family']; requestId: string | undefined; attemptId: string | undefined; stop(): void; pulse(): void }>();
   private disposed = false;
 
   /** Small control messages only: never capture, clone or inspect a result payload. */
   watchRead(context: RequestContext, options: {
-    supersedeFamily?: boolean; requestId?: string | undefined; attemptId?: string | undefined;
+    supersedeFamily?: boolean; requestId?: string | undefined; attemptId?: string | undefined; active?: ActiveRequest;
   } = {}): () => void {
     const lifetime = READ_LIFETIMES_MS[context.family];
     if (this.disposed || lifetime === undefined || this.emit === undefined) return () => {};
@@ -151,13 +250,34 @@ export class RequestDelivery {
     let sequence = 0;
     const started = Date.now(), startedMonotonic = performance.now();
     const stop = () => { clearInterval(timer); this.liveReads.delete(context.id); };
-    const timer = setInterval(() => {
-      if (Date.now() - started >= lifetime || performance.now() - startedMonotonic >= lifetime) { stop(); return; }
-      this.emit?.({ status: 'request-liveness', sequence: ++sequence, delivery: { kind: 'reply', context } });
-    }, 15_000);
+    const pulse = () => {
+      const active = options.active;
+      if (active !== undefined && active.waiting > 0 && (
+        Date.now() - active.waitStarted + active.waited >= USER_WAIT_LIMIT_MS ||
+        performance.now() - active.waitStartedMonotonic + active.waitedMonotonic >= USER_WAIT_LIMIT_MS)) {
+        finishUserWait(active);
+        return;
+      }
+      const waiting = active !== undefined && active.waiting > 0;
+      if (!waiting && (Date.now() - started - (active?.waited ?? 0) >= lifetime ||
+          performance.now() - startedMonotonic - (active?.waitedMonotonic ?? 0) >= lifetime)) { stop(); return; }
+      this.emit?.({ status: 'request-liveness', sequence: ++sequence,
+        // Host and webview always ship together. Omit false to keep the original heartbeat shape.
+        ...(waiting ? { waitingForUser: true } : {}), delivery: { kind: 'reply', context } });
+    };
+    const timer = setInterval(pulse, 15_000);
     timer.unref();
-    this.liveReads.set(context.id, { family: context.family, requestId: options.requestId, attemptId: options.attemptId, stop });
+    this.liveReads.set(context.id, { family: context.family, requestId: options.requestId, attemptId: options.attemptId, stop, pulse });
     return stop;
+  }
+
+  waiting(id: string, value: boolean): void {
+    this.history.waiting(id, value);
+    this.liveReads.get(id)?.pulse();
+  }
+
+  trace(context: RequestContext, stage: string, reason: string, log = this.log): void {
+    try { log?.(`request id=${safeTraceId(context.id)} type=${context.action} stage=${stage} reason=${reason}`); } catch { /* Logging owns no request work. */ }
   }
 
   /** Queued host-owned B1 generations use the same bounded history and heartbeat. */
@@ -190,7 +310,7 @@ export class RequestDelivery {
     return () => { session.retired = true; };
   }
   constructor(private readonly projectId: () => string, private readonly admission: () => ChangeAdmission, private readonly history = requestHistory,
-    private readonly emit?: (message: HostToWebviewMessage) => void) {}
+    private readonly emit?: (message: HostToWebviewMessage) => void, private readonly log?: (line: string) => void) {}
 
   context(message: WebviewToHostMessage): RequestContext {
     return { id: message.request?.id ?? randomUUID(), epoch: message.type === 'ready' ? this.epoch : message.request?.epoch ?? this.epoch,
@@ -204,7 +324,7 @@ export class RequestDelivery {
   async run(context: RequestContext, run: () => Promise<void>, message?: WebviewToHostMessage, tracked = true): Promise<void> {
     const operation = this.history.operation(context.id);
     const usageAttempt = message !== undefined && 'attemptId' in message ? message.attemptId : undefined;
-    const active: ActiveRequest = { owner: this, tracked, context, answered: false,
+    const active: ActiveRequest = { owner: this, tracked, context, answered: false, waiting: 0, waitStarted: 0, waitStartedMonotonic: 0, waited: 0, waitedMonotonic: 0,
       ...(operation === undefined ? {} : { operation }),
       ...(usageAttempt === undefined ? {} : { usageAttempt }),
     };
@@ -227,7 +347,7 @@ export class RequestDelivery {
     if (tracked && context.action === 'change-project') {
       for (const read of this.liveReads.values()) read.stop();
     }
-    if (tracked) active.stopLiveness = this.watchRead(context, { requestId, attemptId: usageAttempt });
+    if (tracked) active.stopLiveness = this.watchRead(context, { requestId, attemptId: usageAttempt, active });
     try { await requests.run(active, run); }
     finally { active.stopLiveness?.(); }
   }

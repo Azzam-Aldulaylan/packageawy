@@ -47,3 +47,28 @@ test('a dismissed operation cannot reopen and pending attempts survive completed
   assert.equal(identity.receive(response), true);
   identity.dismiss(pending.request.id); assert.equal(identity.receive(response), false);
 });
+
+test('a refresh settles its selected project after an early snapshot with the original wire context', () => {
+  const identity = createRequestIdentity(), ready = identity.prepare({ type: 'ready' });
+  identity.receive(reply(ready, 'epoch'));
+  const refresh = identity.prepare({ type: 'refresh' });
+  const snapshot = { ...reply(refresh, 'epoch', 'stale'), data: { project: { id: 'selected' } } };
+  assert.equal(identity.receive(snapshot), true);
+  assert.equal(identity.receive({ ...snapshot, status: 'empty' }), true);
+  identity.receive({ status: 'ready', data: { project: { id: 'another' } } });
+  assert.equal(identity.receive({ ...snapshot, status: 'empty' }), false);
+});
+
+test('a snapshot with a mismatched session epoch leaves the accepted project and request unchanged', () => {
+  const identity = createRequestIdentity(), ready = identity.prepare({ type: 'ready' });
+  identity.receive(reply(ready, 'epoch'));
+  const refresh = identity.prepare({ type: 'refresh' });
+  const snapshot = { ...reply(refresh, 'epoch', 'stale'), data: { project: { id: 'A' } } };
+  assert.equal(identity.receive(snapshot), true);
+  assert.equal(identity.receive({ ...snapshot, status: 'empty', sessionEpoch: 'other', data: { project: { id: 'B' } } }), false);
+  assert.equal(identity.projectId(), 'A');
+  assert.equal(identity.lookup(refresh.request.id).displayProjectId, 'A');
+  assert.equal(identity.lookup(refresh.request.id).answered, false);
+  assert.equal(identity.epoch(), 'epoch');
+  assert.equal(identity.receive({ ...snapshot, status: 'empty' }), true);
+});
