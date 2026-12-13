@@ -1,5 +1,6 @@
 package io.github.azzamaldulaylan.packageawy.files
 
+import io.github.azzamaldulaylan.packageawy.testPath
 import io.github.azzamaldulaylan.packageawy.host.FakeHost
 import io.github.azzamaldulaylan.packageawy.rpc.JsonRpcConnection
 import org.junit.jupiter.api.Assertions.*
@@ -35,20 +36,20 @@ class FileWatchTeardownTest {
         handlers.register()
         fun watch(id: Int, glob: String) = connection.handleBody(JsonRpcConnection.GSON.toJson(mapOf(
             "jsonrpc" to "2.0", "id" to id, "method" to "files/watch",
-            "params" to mapOf("watchId" to id, "baseDir" to "/work/app", "glob" to glob),
+            "params" to mapOf("watchId" to id, "baseDir" to testPath("/work/app"), "glob" to glob),
         )))
         try {
             watch(1, "package.json")
             assertEquals("watch:package.json", host.events.poll(5, TimeUnit.SECONDS))
             assertTrue(wrote.await(5, TimeUnit.SECONDS))
             block.set(true)
-            host.fileListeners.single()(FileWatchEvent("change", "/work/app/package.json"))
+            host.fileListeners.single()(FileWatchEvent("change", testPath("/work/app/package.json")))
             assertTrue(sending.await(5, TimeUnit.SECONDS))
             host.fileWatchReady = CompletableFuture()
             watch(2, ".npmrc")
             assertEquals("watch:.npmrc", host.events.poll(5, TimeUnit.SECONDS))
             assertEquals("unwatch:.npmrc", host.events.poll(5, TimeUnit.SECONDS))
-            assertEquals(listOf("/work/app|package.json"), host.openWatches.toList())
+            assertEquals(listOf("${testPath("/work/app")}|package.json"), host.openWatches.toList())
             closer.submit { handlers.close() }.get(1, TimeUnit.SECONDS)
             assertTrue(host.openWatches.isEmpty())
         } finally {

@@ -87,8 +87,9 @@ async function dispatchAfterRevalidation(api, message, completed) {
       (event) => event.message.error?.code === 'REVALIDATING'
     );
     if (!revalidating || attempt === 3) return { result: undefined, observed };
+    // Revalidation can finish without another presentation of identical data.
     await waitFor(
-      () => terminalEvents(api.dashboard.snapshot(), revalidating.sequence).at(-1),
+      () => api.dashboard.snapshot().hasCurrentResult,
       'Dashboard did not finish revalidating before the action retry'
     );
   }

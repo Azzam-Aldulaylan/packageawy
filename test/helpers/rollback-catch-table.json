@@ -370,6 +370,16 @@
     "fsMode": "Graceful default / explicit strict"
   },
   {
+    "id": "projectResolution.ts#2",
+    "file": "src/host/projectResolution.ts",
+    "line": 143,
+    "func": "findLockfile",
+    "mode": "propagate",
+    "allowed": "Filesystem errno",
+    "decision": "An unavailable candidate is omitted like a failed search entry. Non-errno failures propagate.",
+    "fsMode": "Read-only lockfile discovery"
+  },
+  {
     "id": "upgradeAssistantCoordinator.ts#2",
     "file": "src/host/upgradeAssistantCoordinator.ts",
     "line": 756,

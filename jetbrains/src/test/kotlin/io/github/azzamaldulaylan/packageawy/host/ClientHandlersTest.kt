@@ -1,5 +1,6 @@
 package io.github.azzamaldulaylan.packageawy.host
 
+import io.github.azzamaldulaylan.packageawy.testPath
 import com.google.gson.JsonElement
 import com.google.gson.JsonPrimitive
 import io.github.azzamaldulaylan.packageawy.ConnectedPair
@@ -135,11 +136,11 @@ class ClientHandlersTest {
     fun `file watch forwards changes with its id and unwatch disposes`() {
         call("files/watch", mapOf("watchId" to "w7", "baseDir" to dir.toString(), "glob" to "*.json"))
         assertEquals("watch:*.json", nextEvent())
-        host.fileListeners.single().invoke(FileWatchEvent("change", "/x/package.json"))
+        host.fileListeners.single().invoke(FileWatchEvent("change", testPath("/x/package.json")))
         val (method, params) = notifications.poll(5, TimeUnit.SECONDS)!!
         assertEquals("files/didChange", method)
         assertEquals("w7", params!!.asJsonObject["watchId"].asString)
-        assertEquals("/x/package.json", params.asJsonObject["paths"].asJsonArray.single().asString)
+        assertEquals(testPath("/x/package.json"), params.asJsonObject["paths"].asJsonArray.single().asString)
         sidecar.sendNotification("files/unwatch", mapOf("watchId" to "w7"))
         assertEquals("unwatch:*.json", nextEvent())
     }
@@ -148,7 +149,7 @@ class ClientHandlersTest {
     fun `integer ids are accepted and echoed as integers`() {
         call("files/watch", mapOf("watchId" to 12, "baseDir" to dir.toString(), "glob" to "*.json"))
         nextEvent()
-        host.fileListeners.single().invoke(FileWatchEvent("change", "/x/a.json"))
+        host.fileListeners.single().invoke(FileWatchEvent("change", testPath("/x/a.json")))
         val (_, params) = notifications.poll(5, TimeUnit.SECONDS)!!
         assertTrue(params!!.asJsonObject["watchId"].asJsonPrimitive.isNumber)
         assertEquals(12, params.asJsonObject["watchId"].asInt)
@@ -390,7 +391,7 @@ class ClientHandlersTest {
 
     @Test
     fun `notifications reach the host`() {
-        // A real absolute path, since "/a/b.json" has no drive letter and is not absolute on Windows.
+        // This request needs a native absolute path on every OS.
         val file = dir.resolve("b.json").toString()
         sidecar.sendNotification("progress/start", mapOf("progressId" to "p", "title" to "Scanning"))
         sidecar.sendNotification("progress/report", mapOf("progressId" to "p", "message" to "half", "increment" to 50))

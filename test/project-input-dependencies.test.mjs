@@ -93,9 +93,7 @@ async function member(t, options = {}) {
 test('load records the bounded lockfile search, selected reads and registry sources privately', async t => {
   const { root, project, inputs, searches } = await member(t);
   const searched = inputs.filter(entry => entry.operation === 'search');
-  assert.equal(searches.length, 1);
-  assert.equal(searches[0].dir, '');
-  assert.match(searches[0].include, /yarn.lock,bun.lock,bun.lockb/);
+  assert.equal(searches.length, 0, 'loading probes ancestor candidates without searching the folder');
   assert.deepEqual(searched.map(entry => entry.path), ['packages/app', 'packages', ''].flatMap(dir => names.map(name => path.join(root, dir, name))));
   assert.equal(searched.filter(entry => entry.status === 'present').length, 1);
   assert.equal(project.mutationTarget.target.root, root);

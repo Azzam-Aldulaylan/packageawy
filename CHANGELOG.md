@@ -10,9 +10,9 @@ All notable changes to Packageawy are listed here. The format follows [Keep a Ch
 
 ### Fixed
 
-- Refresh no longer shows "Not available right now" while the project picker is open. Packageawy waits up to 10 minutes for your choice.
+- Refresh allows more time to choose a project without showing "Not available right now".
 - Refresh shows the project you picked, also when an earlier result arrives first.
-- When registry checks overlap, the newest registry reply is kept, so the dashboard does not fall back to older version data.
+- Overlapping registry checks prevent older requests from replacing newer cached version data.
 
 ## [1.0.5] - 2026-12-10
 

@@ -5,6 +5,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { panel, deferred, json } from './helpers/dashboard-startup.mjs';
 import { fakeClock } from './helpers/exact-watch-swap-fixtures.mjs';
 import { appHarness } from './helpers/app-harness.mjs';
+import { DashboardPanel } from '../out/host/dashboardPanel.js';
 
 async function fixture(t, options) {
   const s = await panel(t, { early: false, clock: fakeClock(), ...options });
@@ -108,6 +109,32 @@ test('a byte-identical save after a completed scan invalidates and publishes a f
   assert.ok(s.posted.length > messages);
   assert.ok(s.c.readGeneration() > generation);
   assert.equal(s.c.isEligible(), true);
+});
+
+test('integration state records deferred config events when identical stale presentations are suppressed', async t => {
+  const s = await fixture(t);
+  let held = true;
+  s.current.upgradeCoordinator.isMutationBusy = () => held;
+  const before = DashboardPanel.integrationTestSnapshot();
+  assert.equal(before.hasCurrentResult, true);
+  s.emit(); await s.drain();
+  const stale = s.snapshots().length;
+  const first = DashboardPanel.integrationTestSnapshot();
+  assert.ok(first.sourceEventGeneration > before.sourceEventGeneration);
+  assert.equal(first.hasCurrentResult, false);
+  await writeFile(s.file, 'registry=https://changed.example/');
+  s.emit(); await s.drain();
+  const second = DashboardPanel.integrationTestSnapshot();
+  assert.ok(second.sourceEventGeneration > first.sourceEventGeneration);
+  assert.equal(second.hasCurrentResult, false);
+  assert.equal(s.snapshots().length, stale);
+  assert.equal(s.current.fileChangeCoordinator.hasDeferred, true);
+  assert.equal(s.getScans(), 0);
+  held = false;
+  await s.drain();
+  assert.equal(s.getScans(), 1);
+  assert.equal(DashboardPanel.integrationTestSnapshot().hasCurrentResult, true);
+  assert.equal(s.c.upgradeSource.registry, 'https://changed.example/');
 });
 
 test('identical bytes during an in-flight scan take the normal reload path', async t => {

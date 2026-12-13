@@ -1,5 +1,6 @@
 package io.github.azzamaldulaylan.packageawy.files
 
+import io.github.azzamaldulaylan.packageawy.testPath
 import io.github.azzamaldulaylan.packageawy.ConnectedPair
 import io.github.azzamaldulaylan.packageawy.host.FakeHost
 import io.github.azzamaldulaylan.packageawy.host.HostServices
@@ -14,7 +15,7 @@ import java.util.concurrent.TimeUnit
 
 class FileWatchHandlersTest {
     private fun params(extra: Map<String, Any> = emptyMap()) =
-        mapOf("watchId" to 1, "baseDir" to "/work/app", "glob" to "package.json", "eventVersion" to 1) + extra
+        mapOf("watchId" to 1, "baseDir" to testPath("/work/app"), "glob" to "package.json", "eventVersion" to 1) + extra
 
     @Test
     fun `disposal before attachment rejects an already prepared registration`() {
@@ -91,12 +92,12 @@ class FileWatchHandlersTest {
             assertFalse(result.isDone)
             host.fileWatchReady!!.complete(Unit)
             assertTrue(result.get(5, TimeUnit.SECONDS)!!.asJsonObject["ready"].asBoolean)
-            host.fileListeners.single()(FileWatchEvent("rename", "/work/moved", "/work/app"))
+            host.fileListeners.single()(FileWatchEvent("rename", testPath("/work/moved"), testPath("/work/app")))
             val message = notification.get(5, TimeUnit.SECONDS)!!.asJsonObject
             val event = message["events"].asJsonArray.single().asJsonObject
             assertEquals("rename", event["kind"].asString)
-            assertEquals("/work/app", event["oldPath"].asString)
-            assertEquals("/work/moved", event["path"].asString)
+            assertEquals(testPath("/work/app"), event["oldPath"].asString)
+            assertEquals(testPath("/work/moved"), event["path"].asString)
         } finally { handlers.close(); pair.close() }
     }
 

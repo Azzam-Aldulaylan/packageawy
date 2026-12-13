@@ -268,3 +268,22 @@ test('discovery retains traversal spellings across symlink dot segments', async 
   assert.equal((await f.commit()).rounds, 2);
   f.swapper.dispose();
 });
+
+test('retargeting a home link requests a reload and replaces its physical config watch', async () => {
+  const entries = { '/work': directory, '/users': directory, '/users/me': '/homes/first',
+    '/homes': directory, '/homes/first': directory, '/homes/second': directory };
+  const watchScope = { ...scope, homeDir: '/users/me' };
+  const system = fake(path.posix, entries);
+  system.realpath = async name => name.replace('/users/me', entries['/users/me']);
+  const f = fixture({ plan: undefined, fileSystem: system });
+  f.values = ['/users/me/.npmrc'];
+  await f.commit({ scope: watchScope });
+  assert.ok(f.live.some(watch => watch.request.files.includes('/homes/first/.npmrc')));
+  entries['/users/me'] = '/homes/second';
+  f.emit({ kind: 'change', path: '/users/me' });
+  assert.equal(f.refreshes.length, 1);
+  await f.commit({ scope: watchScope, context: 'same-project' });
+  assert.ok(f.live.some(watch => watch.request.files.includes('/homes/second/.npmrc')));
+  assert.ok(!f.live.some(watch => watch.request.files.includes('/homes/first/.npmrc')));
+  f.swapper.dispose();
+});

@@ -1,12 +1,14 @@
 package io.github.azzamaldulaylan.packageawy.ide
 
+import io.github.azzamaldulaylan.packageawy.testPath
+import io.github.azzamaldulaylan.packageawy.testPathJson
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 import java.nio.file.Path
 
 class ExactWatchRefreshTest {
-    private val a = Path.of("/work/app/package.json")
-    private val b = Path.of("/home/user/.npmrc")
+    private val a = Path.of(testPath("/work/app/package.json"))
+    private val b = Path.of(testPath("/home/user/.npmrc"))
     private val initial = EntrySignature(true, "file", 10, 1L, 2L, Pair(3L, 4L))
 
     private inner class Fixture {
@@ -247,8 +249,8 @@ class ExactWatchRefreshTest {
 
     @Test
     fun `symlink retarget and target edits probe both entries without reading content`() {
-        val old = Path.of("/targets/old")
-        val next = Path.of("/elsewhere/new")
+        val old = Path.of(testPath("/targets/old"))
+        val next = Path.of(testPath("/elsewhere/new"))
         val f = Fixture()
         f.stats[a] = initial.copy(type = "symlink", target = old)
         f.stats[old] = initial; f.stats[next] = initial
@@ -495,9 +497,9 @@ class ExactWatchRefreshTest {
     fun `real exact identity replacement with unchanged paths still needs another pass`() {
         fun exact(structural: Boolean) = io.github.azzamaldulaylan.packageawy.files.ExactWatch.parse(
             io.github.azzamaldulaylan.packageawy.rpc.Params.of(com.google.gson.JsonParser.parseString("""
-                {"parent":"/work/app","pattern":"*","recursive":false,"caseSensitivity":"sensitive",
-                 "files":${if (structural) "[]" else "[\"/work/app/package.json\"]"},
-                 "structuralPaths":${if (structural) "[\"/work/app/package.json\"]" else "[]"}}
+                {"parent":${testPathJson("/work/app")},"pattern":"*","recursive":false,"caseSensitivity":"sensitive",
+                 "files":${if (structural) "[]" else "[${testPathJson("/work/app/package.json")}]"},
+                 "structuralPaths":${if (structural) "[${testPathJson("/work/app/package.json")}]" else "[]"}}
             """)))
         val watch = exact(false)
         val f = Fixture()
@@ -691,4 +693,53 @@ class ExactWatchRefreshTest {
             }
         }
     }
+    @Test
+    fun `unrelated sibling churn causes no fence refresh or delivery`() {
+        val f = Fixture()
+        val home = b.parent
+        val directory = EntrySignature(true, "directory", 10, 1L, 2L, "home")
+        f.stats[home] = directory
+        f.watch(paths = setOf(b, home))
+        f.loop.visibility(true)
+        f.finish()
+        val notifications = f.updates.toList()
+        val passes = f.passes.toList()
+        repeat(3) { index ->
+            f.stats[home] = directory.copy(size = 20L + index, mtime = 10L + index, ctime = 20L + index)
+            f.advance()
+            assertEquals(notifications, f.updates)
+            assertEquals(passes, f.passes)
+            assertTrue(f.delivered.isEmpty())
+        }
+        f.stats[home] = directory.copy(identity = "replacement")
+        f.advance()
+        assertTrue(f.pending.last())
+        f.finish()
+        assertEquals(home.toString(), f.delivered.single().path)
+        f.loop.close()
+    }
+
+    @Test
+    fun `home link retargeting fences and delivers its lexical identity`() {
+        val f = Fixture()
+        val home = Path.of(testPath("/users/me"))
+        val first = Path.of(testPath("/homes/first"))
+        val second = Path.of(testPath("/homes/second"))
+        val directory = EntrySignature(true, "directory", 1, 1L, 2L, "first")
+        f.stats[first] = directory
+        f.stats[second] = directory.copy(identity = "second")
+        f.stats[home] = directory.copy(type = "symlink", identity = "link", target = first)
+        f.watch(paths = setOf(home, b))
+        f.loop.visibility(true)
+        f.finish()
+        f.stats[home] = f.stats.getValue(home).copy(target = second)
+        f.advance()
+        assertTrue(f.pending.last())
+        f.finish()
+        assertEquals(home.toString(), f.delivered.single().path)
+        assertEquals("create", f.delivered.single().kind)
+        assertFalse(f.pending.last())
+        f.loop.close()
+    }
+
 }

@@ -57,7 +57,7 @@ export async function runEditorTests(options, {
           await killProcessTree(child.pid);
         }
       } catch (error) {
-        if (error.code !== 'ESRCH' && child.exitCode === null && child.signalCode === null) throw error;
+        if (error.code !== 'ESRCH') throw error;
       } finally {
         let exitTimer;
         try {

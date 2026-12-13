@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { DashboardObservation, OBSERVATION_RETRY_DELAYS_MS, OBSERVATION_ACTION_WAIT_MS } from '../out/host/dashboardObservation.js';
+import { EXACT_WATCH_SWAP_TIMEOUT_MS } from '../out/host/exactFileWatchSwap.js';
 import { FileChangeCoordinator } from '../out/core/cache/fileChangeCoordinator.js';
 import { exactFileWatchMatcher } from '../out/host/platform/exactFileWatchMatcher.js';
 import { observeProjectInput } from '../out/host/projectInputDependencies.js';
@@ -133,6 +134,43 @@ test('unstable reads without delivered events cannot promote an incomplete fallb
   assert.equal(await f.read(), undefined);
   assert.equal(f.published.length, previous);
   assert.equal(f.observation.complete, false);
+});
+
+test('three healthy two second reads publish after the action wait has ended', async t => {
+  const f = fixture(); t.after(() => f.dispose());
+  f.onRead = () => new Promise(resolve => f.clock.setTimeout(resolve, 2_000));
+  const reading = f.read();
+  let actionDone = false;
+  const action = f.observation.waitForActions().then(() => { actionDone = true; });
+  f.clock.advance(2_000); await until(() => f.reads === 2);
+  f.clock.advance(2_000); await until(() => f.reads === 3);
+  f.clock.advance(OBSERVATION_ACTION_WAIT_MS - 4_000 - 1);
+  await Promise.resolve(); assert.equal(actionDone, false);
+  f.clock.advance(1); await action;
+  assert.equal(f.observation.pending, true);
+  assert.equal(f.published.length, 0);
+  f.clock.advance(1_000); await reading;
+  assert.equal(f.reads, 3);
+  assert.equal(f.published.length, 1);
+  assert.equal(f.published[0].complete, true);
+  assert.equal(f.observation.pending, false);
+  assert.equal(f.clock.size, 0);
+});
+
+test('a stuck preparation stops at its deadline after the action has returned', async t => {
+  const f = fixture(); t.after(() => f.dispose());
+  f.onRead = () => new Promise(() => {});
+  const reading = f.read();
+  const action = f.observation.waitForActions();
+  f.clock.advance(OBSERVATION_ACTION_WAIT_MS); await action;
+  assert.equal(f.observation.pending, true);
+  f.clock.advance(EXACT_WATCH_SWAP_TIMEOUT_MS - OBSERVATION_ACTION_WAIT_MS - 1);
+  await Promise.resolve(); assert.equal(f.observation.pending, true);
+  f.clock.advance(1);
+  assert.equal(await reading, undefined);
+  assert.equal(f.observation.pending, false);
+  assert.equal(f.observation.complete, false);
+  assert.equal(f.published.length, 0);
 });
 
 test('successive swaps cannot extend an action wait past its own five second budget', async t => {

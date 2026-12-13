@@ -82,7 +82,7 @@ export async function observeProjectInput<T>(
   }
 }
 
-/** The host search already probes these bounded candidates. Do not add filesystem reads. */
+/** Record the bounded candidates before checking which lockfiles exist. */
 export async function observeLockfileSearch(files: readonly string[], work: () => Promise<string[]>): Promise<string[]> {
   const entries = files.map(file => active.getStore()?.begin(file, 'lockfile', 'search'));
   try {
