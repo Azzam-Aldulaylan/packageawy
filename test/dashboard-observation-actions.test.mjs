@@ -41,14 +41,20 @@ for (const early of [true, false]) test(`first display is independent of slow wa
   assert.equal(settled, false);
   assert.equal(admitted, false);
   assert.equal(s.snapshots().length, 1, 'display already exists before readiness or the deadline');
-  clock.advance(1); await wait; await ready; await action;
+  clock.advance(1); await action;
+  assert.equal(settled, false, 'the action returns while preparation is still pending');
+  assert.equal(admitted, false);
+  assert.ok(s.posted.some(m => m.status === 'upgrade-error' && m.requestId === 'held'));
+  assert.equal(s.current.observation.pending, true);
+  readiness.resolve({ ready: true, stage: 'subscriptions-installed' });
+  await wait; await ready;
   await until(() => s.snapshots().at(-1).status === 'ready');
-  assert.equal(s.current.observation.complete, false);
+  assert.equal(s.current.observation.complete, true);
   assert.equal(c.isEligible(), true);
-  assert.equal(admitted, true, 'a queued action resumes after the same timed-out swap settles');
+  assert.equal(admitted, false, 'an expired action is not dispatched after preparation finishes');
   assert.equal(c.scanId, 1, 'an identical current reread retains the initial scan');
   assert.equal(s.current.observation.showNote, false);
-  t.diagnostic(`first display before any virtual time advance, action setup deadline ${OBSERVATION_ACTION_WAIT_MS} ms`);
+  t.diagnostic(`first display before any virtual time advance, action wait ${OBSERVATION_ACTION_WAIT_MS} ms`);
   readiness.resolve({ ready: true, stage: 'subscriptions-installed' });
 });
 

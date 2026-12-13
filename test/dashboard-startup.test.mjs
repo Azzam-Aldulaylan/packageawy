@@ -130,7 +130,7 @@ test('ready waits for delayed discovery and project load then joins the one star
   const ready = s.ready();
   assert.deepEqual(s.posted, []);
   discovery.resolve();
-  await until(() => s.searches.some(search => search.include.includes('package-lock.json')));
+  await until(() => s.loads > 0);
   assert.deepEqual(s.posted, []);
   disk.resolve();
   await until(() => statuses(s.posted).includes('loading'));
@@ -338,7 +338,7 @@ for (const boundary of ['discovery', 'load']) {
     const held = deferred();
     const s = await panel(t, { discover: boundary === 'discovery' ? () => held.promise : undefined,
       load: boundary === 'load' ? () => held.promise : undefined });
-    if (boundary === 'load') await until(() => s.searches.some(search => search.include.includes('package-lock.json')));
+    if (boundary === 'load') await until(() => s.loads > 0);
     s.close(); held.resolve(); await s.prepared();
     assert.equal(s.current.controller, undefined);
     assert.equal(s.client.requests.length, 0);

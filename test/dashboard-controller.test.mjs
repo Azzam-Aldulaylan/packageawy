@@ -392,17 +392,8 @@ test('a completed core-incomplete scan remains ineligible for upgrade until a co
   assert.equal(controller.needsBackgroundRefresh(), true, 'core-incomplete results remain eligible for retry regardless of TTL');
 });
 
-test('two overlapping background-triggered runs each announce their own stale start, but only the winner posts a final result', async () => {
-  // Unlike handleRefresh (which clears lastResult first, so its own
-  // announcement is always skipped), two background-triggered runs close
-  // together both find `lastResult` already populated and each post their
-  // own `stale` announcement carrying it: a harmless, idempotent duplicate
-  // (identical data both times, since the older run hasn't completed yet to
-  // change it) rather than a reordering or data-integrity issue.
-  // Signal-generation index (see generationalClient), not call
-  // order, is what delayMs/versions key off: the priming handleReady() below
-  // is generation 0, "older" is generation 1, "newer" is generation 2,
-  // only "older" (generation 1) is held open.
+test('overlapping background runs share an identical stale presentation and only the winner posts a result', async () => {
+  // The older background scan remains pending while the newer scan finishes.
   const client = generationalClient({ versions: ['1.0.0', '1.0.1', '1.0.2'], delayMs: { 1: 60 } });
   const controller = makeController(client, { ttlMinutesProvider: () => 30 });
   await controller.handleReady(recordingSink()); // generation 0: primes lastResult with version 1.0.0
@@ -416,9 +407,9 @@ test('two overlapping background-triggered runs each announce their own stale st
   await new Promise((resolve) => setTimeout(resolve, 100));
 
   const staleAnnouncements = sink.posted.filter((m) => m.status === 'stale');
-  assert.equal(staleAnnouncements.length, 2, 'both runs announce their own start');
+  assert.equal(staleAnnouncements.length, 1, 'identical stale data is sent once');
   for (const announcement of staleAnnouncements) {
-    assert.equal(latestOf(announcement), '1.0.0', 'both announcements carry the identical, still-current prior snapshot from priming');
+    assert.equal(latestOf(announcement), '1.0.0', 'the stale presentation carries the prior snapshot');
   }
 
   const completed = sink.posted.filter((m) => m.status !== 'stale');
@@ -2137,4 +2128,50 @@ test('ready during a structural scan cannot restore cached-row eligibility befor
     release(); await refresh;
   }
   assert.equal(controller.isEligible(), true);
+});
+
+test('identical presentations are suppressed while observation status transitions remain visible', async () => {
+  const controller = makeController(staticClient('1.0.1'), { ttlMinutesProvider: () => 30,
+    auditRunner: { async run() { return { stdout: '{"vulnerabilities":{}}', exitCode: 0 }; } } });
+  const sink = recordingSink();
+  await controller.handleReady(sink);
+  // Let offered-version enrichment finish before comparing full presentations.
+  await controller.enrichUpdateVersions([], sink);
+  controller.finishObservationDisplay(sink);
+  const count = sink.posted.length;
+  const ready = sink.posted.at(-1);
+  controller.finishObservationDisplay(sink);
+  controller.setObservationPending(true, sink);
+  controller.setObservationPending(false, sink);
+  assert.equal(sink.posted.length, count);
+  controller.setObservationPending(true, sink);
+  controller.announceRevalidating(sink);
+  assert.equal(sink.posted.at(-1).status, 'stale');
+  controller.announceRevalidating(sink);
+  assert.equal(sink.posted.length, count + 1);
+  controller.setObservationPending(false, sink);
+  assert.equal(sink.posted.length, count + 2);
+  assert.equal(sink.posted.at(-1).status, 'ready');
+  assert.equal(sink.posted.at(-1).data.generatedAt, ready.data.generatedAt);
+  const anotherView = recordingSink();
+  await controller.handleReady(anotherView);
+  assert.equal(anotherView.posted.at(-1).status, 'ready');
+});
+
+test('a read-only reason change is presented even when the scan timestamp is unchanged', async () => {
+  const controller = makeController(staticClient('1.0.1'), { ttlMinutesProvider: () => 30 });
+  const sink = recordingSink();
+  await controller.handleReady(sink);
+  controller.finishObservationDisplay(sink);
+  const initial = sink.posted.at(-1);
+  for (const manager of ['yarn', 'bun']) {
+    const count = sink.posted.length;
+    controller.options.otherPackageManager = manager;
+    controller.finishObservationDisplay(sink);
+    assert.equal(sink.posted.length, count + 1);
+    assert.equal(sink.posted.at(-1).data.generatedAt, initial.data.generatedAt);
+    assert.match(sink.posted.at(-1).data.readOnlyReason, new RegExp(manager, 'i'));
+    controller.finishObservationDisplay(sink);
+    assert.equal(sink.posted.length, count + 1);
+  }
 });

@@ -45,7 +45,7 @@ class FileEvents internal constructor(
     private val workers = observationWorkers()
     private val refresh = ExactWatchRefresh(
         schedule = { interval, tick ->
-            val timer = events.scheduleAtFixedRate(tick, interval, interval, TimeUnit.MILLISECONDS)
+            val timer = events.scheduleAtFixedRate(tick, pollOffsets.next(interval), interval, TimeUnit.MILLISECONDS)
             AutoCloseable { timer.cancel(false) }
         },
         refresh = { parents, entries, done ->
@@ -53,8 +53,9 @@ class FileEvents internal constructor(
             object : RefreshPass {
                 override val stopped get() = pass.stopped
                 override val uncertainParents get() = pass.uncertainParents
+                private val cancelled = java.util.concurrent.atomic.AtomicBoolean()
                 override fun close() {
-                    try { workers.execute { pass.close() } } catch (_: java.util.concurrent.RejectedExecutionException) { /* Worker bound reached. */ }
+                    if (cancelled.compareAndSet(false, true)) workers.cancel { pass.close() }
                 }
             }
         },
@@ -248,6 +249,10 @@ class FileEvents internal constructor(
         events.awaitTermination(timeout, TimeUnit.SECONDS)
 
     internal fun awaitWorkersStopped(timeout: Long): Boolean = workers.awaitStopped(timeout, TimeUnit.SECONDS)
+
+    private companion object {
+        val pollOffsets = ObservationPollOffsets()
+    }
 
     private fun normalize(event: VFileEvent): FileWatchEvent = when (event) {
         is VFileMoveEvent -> FileWatchEvent("move", event.newPath, event.oldPath)

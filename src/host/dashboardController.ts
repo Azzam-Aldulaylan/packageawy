@@ -63,6 +63,8 @@ import type { UpdateAdvisoryContext } from './webviewProtocol.js';
 import { updatesSettled } from './registrySignIn.js';
 
 export interface MessageSink {
+  /** Shared by forwarding sinks for the same webview. */
+  presentationKey?: object;
   postMessage(message: HostToWebviewMessage): void;
 }
 
@@ -214,6 +216,7 @@ interface ScanSource {
 }
 
 export class DashboardController {
+  private readonly presentations = new WeakMap<object, string>();
   private options: DashboardControllerOptions;
   private lastResult: ScanSnapshot | undefined;
   /** Fingerprint captured from the exact controller inputs that produced `lastResult`. */
@@ -797,6 +800,7 @@ export class DashboardController {
     const task: StartupTask = { promise: Promise.resolve(undefined), running: true, scanId: this.scanId };
     this.startupTask = task;
     const startupSink: MessageSink = {
+      presentationKey: sink.presentationKey ?? sink,
       postMessage: message => {
         if (this.disposed) return;
         // Record fatal state at the point it is produced. Ready can arrive
@@ -815,10 +819,14 @@ export class DashboardController {
   }
 
   async handleStartupReady(sink: MessageSink): Promise<BackgroundRefreshOutcome | undefined> {
+    this.resetPresentation(sink);
     const task = this.startupTask;
     this.startupTask = undefined;
     // Startup began before ready. Its remaining replies belong to this waiting request.
-    if (task?.running && task.scanId === this.scanId) task.reply = { postMessage: bindRequest(message => sink.postMessage(message)) };
+    if (task?.running && task.scanId === this.scanId) task.reply = {
+      presentationKey: sink.presentationKey ?? sink,
+      postMessage: bindRequest(message => sink.postMessage(message)),
+    };
     // A watcher or another refresh may have replaced startup's run. Only
     // the specifically identified startup task gets the join exception.
     return this.presentReady(sink, task?.scanId === this.scanId ? task : undefined);
@@ -836,6 +844,8 @@ export class DashboardController {
    * remains structurally gated until a complete run succeeds.
    */
   async handleReady(sink: MessageSink): Promise<BackgroundRefreshOutcome | undefined> {
+    // A mounted webview needs its own reply even when the cached rows match.
+    this.resetPresentation(sink);
     return this.presentReady(sink);
   }
 
@@ -994,13 +1004,22 @@ export class DashboardController {
       sourceGeneration: this.revalidationGeneration, settingsGeneration: this.settingsGeneration };
   }
 
+  /** A status without rows can change how the same snapshot is displayed. */
+  resetPresentation(sink: MessageSink): void {
+    this.presentations.delete(sink.presentationKey ?? sink);
+  }
+
   private postSnapshot(sink: MessageSink, message: HostToWebviewMessage): void {
     if (this.observationPending && 'data' in message) message = { ...message, status: 'stale' };
     if ('data' in message && this.updateContext !== undefined) {
       message = { ...message, data: { ...message.data, updateAdvisoryContext: this.updateContext,
         updateAdvisories: this.publicAdvisoryCheckEnabled() ? this.updateAdvisories.results() : [] } };
     }
+    const key = sink.presentationKey ?? sink;
+    const presentation = JSON.stringify(message);
+    if (this.presentations.get(key) === presentation) return;
     sink.postMessage(message);
+    this.presentations.set(key, presentation);
   }
 
   private enrichOfferedVersions(sink: MessageSink): void {
@@ -1062,7 +1081,8 @@ export class DashboardController {
       !sourceWasCurrent || generationAtStart !== this.revalidationGeneration ||
       scanGeneration !== this.options.scanGeneration?.();
     const destination = sink;
-    sink = { postMessage: message => { if (!superseded()) destination.postMessage(message); } };
+    sink = { presentationKey: destination.presentationKey ?? destination,
+      postMessage: message => { if (!superseded()) destination.postMessage(message); } };
 
     // Announce that a revalidation is now actively running: a no-op if
     // there's nothing to carry (a cold start already posted its own

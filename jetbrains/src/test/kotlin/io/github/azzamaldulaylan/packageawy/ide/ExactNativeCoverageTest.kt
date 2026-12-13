@@ -1,13 +1,14 @@
 package io.github.azzamaldulaylan.packageawy.ide
 
+import io.github.azzamaldulaylan.packageawy.testPath
 import io.github.azzamaldulaylan.packageawy.files.FileWatchEvent
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 import java.nio.file.Path
 
 class ExactNativeCoverageTest {
-    private val path = Path.of("/outside/.npmrc")
-    private val other = Path.of("/work/package.json")
+    private val path = Path.of(testPath("/outside/.npmrc"))
+    private val other = Path.of(testPath("/work/package.json"))
     private val initial = EntrySignature(true, "file", 10, 1L, 2L, "original")
     private val replacement = initial.copy(identity = "replacement", ctime = 3L)
     private val native = FileWatchEvent("change", path.toString())

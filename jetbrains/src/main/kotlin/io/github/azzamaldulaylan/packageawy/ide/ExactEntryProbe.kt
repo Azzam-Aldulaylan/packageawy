@@ -18,6 +18,11 @@ internal data class EntrySignature(
     val uncertain: Boolean = false,
 )
 
+private fun directoryMetadataOnly(before: EntrySignature?, after: EntrySignature): Boolean =
+    !after.uncertain && before?.uncertain == false && before.exists && after.exists &&
+        before.type == "directory" && after.type == "directory" &&
+        before.identity != null && before.identity == after.identity
+
 /** Metadata only. A missing provider field never counts as evidence of no change. */
 internal fun statEntry(path: Path): EntrySignature = try {
     val basic = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
@@ -55,8 +60,7 @@ internal data class ProbeObservation(
             val uncertain = after.uncertain || uncached
             if (!uncached && (before == null || before == after)) continue
             // Directory metadata alone also changes when an unrelated child changes.
-            if (!uncertain && before?.type == "directory" && after.type == "directory" &&
-                before.identity == after.identity) continue
+            if (!uncertain && directoryMetadataOnly(before, after)) continue
             val kind = when {
                 !after.exists && !after.uncertain -> "delete"
                 before?.exists == false && !before.uncertain -> "create"
@@ -99,7 +103,8 @@ internal class ExactEntryProbe(private val stat: (Path) -> EntrySignature = ::st
         }
         entries.forEach { inspect(it, it) }
         val changed = current.filter { (path, signature) ->
-            catchUp || signature.uncertain || previous[path] != signature
+            catchUp || signature.uncertain ||
+                previous[path] != signature && !directoryMetadataOnly(previous[path], signature)
         }.keys
         val parents = (changed + (previous.keys - current.keys)).mapNotNull { it.parent }.toSet()
         return ProbeObservation(current, previous, origins, parents)

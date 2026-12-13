@@ -5,8 +5,9 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { panel, deferred } from './helpers/dashboard-startup.mjs';
 import { checkpoint } from './helpers/observation-checkpoints.mjs';
 import { fakeClock } from './helpers/exact-watch-swap-fixtures.mjs';
+import { EXACT_WATCH_SWAP_TIMEOUT_MS } from '../out/host/exactFileWatchSwap.js';
 import { watchSourceEvidenceFiles, sourceEvidencePending } from '../out/host/usage/sourceEvidenceFiles.js';
-import { OBSERVATION_ACTION_WAIT_MS, OBSERVATION_RETRY_DELAYS_MS } from '../out/host/dashboardObservation.js';
+import { OBSERVATION_RETRY_DELAYS_MS } from '../out/host/dashboardObservation.js';
 
 for (const relevant of [true, false]) test(`pending new-directory classification fences removal before confirmation, relevant=${relevant}`, async t => {
   const clock = fakeClock();
@@ -54,14 +55,14 @@ for (const early of [true, false]) test(`startup discovery released after deadli
   s.gate.resolve();
   const initial = early ? s.current.startup.preparation : s.current.ensureController();
   await entries[0].promise;
-  clock.advance(OBSERVATION_ACTION_WAIT_MS); await initial;
+  clock.advance(EXACT_WATCH_SWAP_TIMEOUT_MS); await initial;
   assert.equal(s.current.controller, undefined);
   assert.equal(s.current.observation.pending, false);
   const retry = checkpoint(s.current, 'reloadAfterFileChange');
   clock.advance(OBSERVATION_RETRY_DELAYS_MS[0]); clock.advance(300);
   assert.equal(await Promise.race([entries[1].promise.then(() => true), retry.settled.then(() => false)]), true,
     'a retry must retain a discovery owner when no controller exists');
-  clock.advance(OBSERVATION_ACTION_WAIT_MS); await retry.settled;
+  clock.advance(EXACT_WATCH_SWAP_TIMEOUT_MS); await retry.settled;
   assert.equal(s.current.controller, undefined);
   block = false;
   await writeFile(path.join(s.root, 'a/package-lock.json'), JSON.stringify({ lockfileVersion: 3, packages: {

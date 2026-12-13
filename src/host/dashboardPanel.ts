@@ -117,6 +117,8 @@ export interface DashboardPanelIntegrationTestSnapshot {
   panelCreatedAt: number | null;
   selectedManifestPath: string | null;
   packageManager: 'npm' | 'pnpm' | null;
+  sourceEventGeneration: number;
+  hasCurrentResult: boolean;
   messages: readonly DashboardPanelIntegrationTestEvent[];
 }
 
@@ -301,6 +303,10 @@ export class DashboardPanel {
         });
         if (message === undefined) return;
         if (this.disposed || !this.deliveryReady) return;
+        if ((!('data' in message) && DASHBOARD_VIEW_STATUSES.has(message.status)) ||
+            message.status === 'runtime-error' || message.status === 'refresh-failed') {
+          this.controller?.resetPresentation?.(this.sink);
+        }
         const cancelsRecoveryPaint = this.recoverySnapshotDelivered &&
           DASHBOARD_VIEW_STATUSES.has(message.status) && !('data' in message);
         if (DASHBOARD_VIEW_STATUSES.has(message.status)) {
@@ -514,6 +520,8 @@ export class DashboardPanel {
         panelCreatedAt: null,
         selectedManifestPath: null,
         packageManager: null,
+        sourceEventGeneration: 0,
+        hasCurrentResult: false,
         messages: [],
       };
     }
@@ -527,6 +535,8 @@ export class DashboardPanel {
       panelCreatedAt: current.createdAt,
       selectedManifestPath: current.selectedProject?.manifestPath ?? null,
       packageManager: current.selectedPackageManager,
+      sourceEventGeneration: current.smartCleanupSourceGeneration,
+      hasCurrentResult: current.controller?.lastResultEvidence(true) != null,
       messages: current.integrationTestMessages.map((event) => ({ ...event })),
     };
   }

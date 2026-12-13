@@ -52,7 +52,7 @@ export interface ExactWatchSwapRequest<T> {
 }
 
 export interface ExactWatchSwapOptions {
-  /** Callers may bound action waiting more tightly than the standalone default. */
+  /** Whole preparation deadline, independent of how long an action waits. */
   timeoutMs?: number;
   /** HostPlatform.watchExactFiles fits directly. Async factories also get late-completion cleanup. */
   watch(request: ExactFileWatchRequest, listener: ExactFileWatchListener): FileWatcher | Promise<FileWatcher>;

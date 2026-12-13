@@ -1,5 +1,6 @@
 package io.github.azzamaldulaylan.packageawy.ide
 
+import io.github.azzamaldulaylan.packageawy.testPath
 import com.google.gson.Gson
 import io.github.azzamaldulaylan.packageawy.files.ExactWatch
 import io.github.azzamaldulaylan.packageawy.files.FileWatchEvent
@@ -10,7 +11,7 @@ import org.junit.jupiter.api.Test
 import java.nio.file.Path
 
 class ExactSubscriptionDeliveryTest {
-    private val path = Path.of("/outside/.npmrc")
+    private val path = Path.of(testPath("/outside/.npmrc"))
     private val initial = EntrySignature(true, "file", 10, 1L, 2L, "original")
     private val replacement = initial.copy(identity = "replacement", ctime = 3L)
     private val native = FileWatchEvent("change", path.toString())

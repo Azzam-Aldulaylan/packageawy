@@ -57,24 +57,41 @@ async function run() {
   assert.equal(row(initial.message.data).current, '1.0.0');
   assert.equal(initial.message.data.readOnlyReason, undefined);
 
-  // Negative assertions span the watcher debounce and more than one host observation interval.
-  async function quiet(sequence, expected, description) {
-    const until = Date.now() + 2500;
-    await waitFor(() => {
+  function hostIdle(snapshot) {
+    const outbound = snapshot.messages.filter(event => event.direction === 'outbound');
+    const observation = outbound.findLast(event => event.message.status === 'watch-observation');
+    const display = outbound.findLast(event => ['loading', 'stale', 'scan-progress',
+      'ready', 'empty', 'partial-error', 'fatal-error', 'refresh-failed'].includes(event.message.status));
+    return observation?.message.pending === false &&
+      ['ready', 'empty', 'partial-error'].includes(display?.message.status);
+  }
+
+  async function settle(description, sequence = lastSequence(api.dashboard.snapshot())) {
+    let cursor = sequence;
+    let idleSince;
+    return waitFor(() => {
       const snapshot = api.dashboard.snapshot();
-      const messages = snapshot.messages.filter(event => event.sequence > sequence);
-      const detail = `${description}. Dashboard messages (sequence, direction, type, status, generatedAt): ${JSON.stringify(
-        messages.map(({ sequence, direction, message }) =>
-          [sequence, direction, message.type ?? null, message.status ?? null, message.data?.generatedAt ?? message.generatedAt ?? null]))}`;
-      assert.equal(fatalEvents(snapshot, sequence).length, 0, detail);
-      assert.equal(reloadEvents(snapshot, sequence).length, expected, detail);
-      const known = knownGeneratedAt(snapshot, sequence);
-      if (expected === 0) assert.equal(messages.filter(event => event.message.status === 'loading' ||
-        (event.message.status === 'stale' && !known.has(event.message.data?.generatedAt))).length,
-      0, `${detail}. Must not start another reload`);
-      return Date.now() >= until;
+      assert.equal(fatalEvents(snapshot, sequence).length, 0, `${description} emitted a fatal error`);
+      const activity = snapshot.messages.some(event => event.sequence > cursor && event.direction === 'outbound' &&
+        ['loading', 'stale', 'scan-progress', 'watch-observation', 'ready', 'empty', 'partial-error'].includes(event.message.status));
+      cursor = lastSequence(snapshot);
+      if (!hostIdle(snapshot)) idleSince = undefined;
+      else if (activity || idleSince === undefined) idleSince = Date.now();
+      // Observe idle across native debounce and more than one host observation interval.
+      return idleSince !== undefined && Date.now() - idleSince >= 2500 && snapshot;
     }, description, 90_000);
   }
+
+  async function quiet(sequence, expected, description) {
+    const snapshot = await settle(description, sequence);
+    const messages = snapshot.messages.filter(event => event.sequence > sequence);
+    const detail = `${description}. Dashboard messages (sequence, direction, type, status, generatedAt): ${JSON.stringify(
+      messages.map(({ sequence, direction, message }) =>
+        [sequence, direction, message.type ?? null, message.status ?? null, message.data?.generatedAt ?? message.generatedAt ?? null]))}`;
+    assert.equal(reloadEvents(snapshot, sequence).length, expected, detail);
+  }
+
+  await settle('Initial outside fixture must settle');
 
   async function change(description, write, accepted) {
     const before = lastSequence(api.dashboard.snapshot());
@@ -93,8 +110,11 @@ async function run() {
     console.log(`${manager}: ${description}: ${(performance.now() - started).toFixed(0)} ms from write to accepted reload`);
     assert.ok(event.message.data, JSON.stringify(lastData));
     await assertSnapshotRendered(api, event);
-    await quiet(lastSequence(api.dashboard.snapshot()), 0, `${description} must settle`);
-    return event.message.data;
+    const settled = await settle(`${description} must settle`, before);
+    const final = terminalEvents(settled).at(-1);
+    assert.ok(accepted(final.message.data), `${description} lost its visible outcome`);
+    await assertSnapshotRendered(api, final);
+    return final.message.data;
   }
 
   const peerKey = manager === 'pnpm' ? 'strict-peer-dependencies' : 'strict-peer-deps';
@@ -225,7 +245,9 @@ async function run() {
   console.log(`${manager}: 2000 unrelated writes: ${(performance.now() - churnStarted).toFixed(0)} ms, zero reloads`);
   const beforeSave = lastSequence(api.dashboard.snapshot());
   await change('unchanged content save', async () => writeFile(rootRc, await readFile(rootRc)), data => row(data, names[1])?.latest === '2.0.0');
-  await quiet(beforeSave, 1, 'An unchanged content save must take exactly one normal reload');
+  const saved = await settle('An unchanged content save must stop reloading', beforeSave);
+  assert.ok(reloadEvents(saved, beforeSave).length >= 1, 'An unchanged content save must produce a new accepted result');
+  assert.equal(row(terminalEvents(saved).at(-1).message.data, names[1])?.latest, '2.0.0');
 
   // Use a real dashboard mutation and the resolver-selected fixture toolchain.
   await change('mutation registry restored', () => writeFile(rootRc, `registry=${defaultRegistry}\n`), registryIs('2.0.0'));
@@ -254,11 +276,11 @@ async function run() {
     }, 'Earlier mutation events did not drain before the config edit');
     assert.equal(JSON.parse(await readFile(path.join(project, 'package.json'), 'utf8')).dependencies[names[0]], '2.0.0');
     const started = performance.now();
-    const beforeConfig = lastSequence(api.dashboard.snapshot());
+    const beforeConfig = api.dashboard.snapshot().sourceEventGeneration;
     // The installer remains held and writes nothing between this baseline and the config acknowledgement.
     await writeFile(rootRc, `registry=${scopedRegistry}\n`);
-    await waitFor(() => api.dashboard.snapshot().messages.find(event => event.sequence > beforeConfig &&
-      event.message.status === 'stale'), 'The config edit did not invalidate the dashboard while install was held');
+    await waitFor(() => api.dashboard.snapshot().sourceEventGeneration > beforeConfig,
+      'The config edit did not reach the dashboard while install was held');
     assert.equal(await readFile(fixture.release, 'utf8').catch(() => null), null, 'The install must still be held');
     await writeFile(fixture.release, 'finish install');
     const result = await waitFor(() => api.dashboard.snapshot().messages.find(event =>

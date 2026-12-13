@@ -1,5 +1,6 @@
 package io.github.azzamaldulaylan.packageawy.files
 
+import io.github.azzamaldulaylan.packageawy.testPath
 import io.github.azzamaldulaylan.packageawy.rpc.JsonRpcConnection
 import io.github.azzamaldulaylan.packageawy.rpc.Params
 import org.junit.jupiter.api.Assertions.*
@@ -61,21 +62,21 @@ class FileWatchRegistrationTest {
     }
 
     private fun exact(): ExactWatch = ExactWatch.parse(Params.of(JsonRpcConnection.toJson(mapOf(
-        "parent" to "/work/app", "pattern" to "*", "recursive" to false,
-        "caseSensitivity" to "sensitive", "files" to listOf("/work/app/.npmrc"),
-        "structuralPaths" to listOf("/work/app", "/work/app/member"),
+        "parent" to testPath("/work/app"), "pattern" to "*", "recursive" to false,
+        "caseSensitivity" to "sensitive", "files" to listOf(testPath("/work/app/.npmrc")),
+        "structuralPaths" to listOf(testPath("/work/app"), testPath("/work/app/member")),
     ))))
 
     @Test
     fun `parent folder rename passes the filename matcher with both identities`() {
-        val matcher = WatchMatcher("/work/app", "package.json")
-        val event = FileWatchEvent("rename", "/work/moved", "/work/app")
+        val matcher = WatchMatcher(testPath("/work/app"), "package.json")
+        val event = FileWatchEvent("rename", testPath("/work/moved"), testPath("/work/app"))
         assertTrue(matcher.matches(event))
-        assertTrue(WatchMatcher("/work/app", "*", true, exact()).matches(event))
-        assertFalse(matcher.matches(FileWatchEvent("change", "/work/app")))
-        assertFalse(matcher.matches(FileWatchEvent("change", "/work/app/other.json")))
-        assertTrue(WatchMatcher("/work/app", "*", true).matches(FileWatchEvent("create", "/work/app/member")))
-        assertFalse(WatchMatcher("/work/app", "*", true).matches(FileWatchEvent("create", "/work/app/member/deep")))
+        assertTrue(WatchMatcher(testPath("/work/app"), "*", true, exact()).matches(event))
+        assertFalse(matcher.matches(FileWatchEvent("change", testPath("/work/app"))))
+        assertFalse(matcher.matches(FileWatchEvent("change", testPath("/work/app/other.json"))))
+        assertTrue(WatchMatcher(testPath("/work/app"), "*", true).matches(FileWatchEvent("create", testPath("/work/app/member"))))
+        assertFalse(WatchMatcher(testPath("/work/app"), "*", true).matches(FileWatchEvent("create", testPath("/work/app/member/deep"))))
     }
 
     @Test
@@ -84,15 +85,15 @@ class FileWatchRegistrationTest {
         val gate = CountDownLatch(1)
         scheduler.execute { gate.await() }
         val events = LinkedBlockingQueue<List<FileWatchEvent>>()
-        val watch = RpcFileWatch("/work/app", null, emptySet(), emptyList(), scheduler, exact()) { events.add(it) }
+        val watch = RpcFileWatch(testPath("/work/app"), null, emptySet(), emptyList(), scheduler, exact()) { events.add(it) }
         try {
-            val expected = listOf(FileWatchEvent("change", "/work/app/.npmrc"),
-                FileWatchEvent("create", "/work/app/member"), FileWatchEvent("delete", "/work/app/member"),
-                FileWatchEvent("move", "/outside/moved", "/work/app/member"),
-                FileWatchEvent("rename", "/work/app/member", "/outside/old"))
+            val expected = listOf(FileWatchEvent("change", testPath("/work/app/.npmrc")),
+                FileWatchEvent("create", testPath("/work/app/member")), FileWatchEvent("delete", testPath("/work/app/member")),
+                FileWatchEvent("move", testPath("/outside/moved"), testPath("/work/app/member")),
+                FileWatchEvent("rename", testPath("/work/app/member"), testPath("/outside/old")))
             expected.forEach(watch::onEvent)
-            watch.onEvent(FileWatchEvent("change", "/work/app/member"))
-            watch.onEvent(FileWatchEvent("create", "/work/app/sibling"))
+            watch.onEvent(FileWatchEvent("change", testPath("/work/app/member")))
+            watch.onEvent(FileWatchEvent("create", testPath("/work/app/sibling")))
             gate.countDown()
             assertEquals(expected, events.poll(5, TimeUnit.SECONDS))
             watch.close()
@@ -109,39 +110,39 @@ class FileWatchRegistrationTest {
     @Test
     fun `per-segment policies preserve insensitive ancestors and sensitive children`() {
         val watch = ExactWatch.parse(Params.of(JsonRpcConnection.toJson(mapOf(
-            "parent" to "/Work/App", "pattern" to "*", "recursive" to false,
+            "parent" to testPath("/Work/App"), "pattern" to "*", "recursive" to false,
             "caseSensitivity" to "sensitive", "caseSensitivityBySegment" to listOf("sensitive", "insensitive", "insensitive", "sensitive"),
-            "files" to listOf("/WORK/APP/.npmrc"), "structuralPaths" to listOf("/Work/App/Member"),
+            "files" to listOf(testPath("/WORK/APP/.npmrc")), "structuralPaths" to listOf(testPath("/Work/App/Member")),
         ))))
-        assertTrue(watch.matches(FileWatchEvent("change", "/work/app/.npmrc")))
-        assertFalse(watch.matches(FileWatchEvent("change", "/work/app/.NPMRC")))
-        assertTrue(watch.matches(FileWatchEvent("rename", "/elsewhere", "/work/app/Member")))
-        assertFalse(watch.matches(FileWatchEvent("rename", "/elsewhere", "/work/app/member")))
-        assertTrue(WatchMatcher("/Work/App", "*", true, watch).matches(FileWatchEvent("change", "/work/app/.npmrc")))
+        assertTrue(watch.matches(FileWatchEvent("change", testPath("/work/app/.npmrc"))))
+        assertFalse(watch.matches(FileWatchEvent("change", testPath("/work/app/.NPMRC"))))
+        assertTrue(watch.matches(FileWatchEvent("rename", testPath("/elsewhere"), testPath("/work/app/Member"))))
+        assertFalse(watch.matches(FileWatchEvent("rename", testPath("/elsewhere"), testPath("/work/app/member"))))
+        assertTrue(WatchMatcher(testPath("/Work/App"), "*", true, watch).matches(FileWatchEvent("change", testPath("/work/app/.npmrc"))))
     }
 
     @Test
     fun `conservative unknown children survive both Kotlin matchers with sensitive ancestors`() {
         val exact = ExactWatch.parse(Params.of(JsonRpcConnection.toJson(mapOf(
-            "parent" to "/Work/Empty", "pattern" to "*", "recursive" to false,
+            "parent" to testPath("/Work/Empty"), "pattern" to "*", "recursive" to false,
             "caseSensitivity" to "insensitive",
             "caseSensitivityBySegment" to listOf("sensitive", "sensitive", "sensitive", "insensitive"),
-            "files" to listOf("/Work/Empty/npmrc"), "structuralPaths" to listOf("/Work/Empty/missing"),
+            "files" to listOf(testPath("/Work/Empty/npmrc")), "structuralPaths" to listOf(testPath("/Work/Empty/missing")),
         ))))
-        val matcher = WatchMatcher("/Work/Empty", "*", true, exact)
+        val matcher = WatchMatcher(testPath("/Work/Empty"), "*", true, exact)
         val scheduler = Executors.newSingleThreadScheduledExecutor()
         val gate = CountDownLatch(1)
         scheduler.execute { gate.await() }
         val batches = LinkedBlockingQueue<List<FileWatchEvent>>()
-        val watch = RpcFileWatch("/Work/Empty", null, emptySet(), emptyList(), scheduler, exact) { batches.add(it) }
+        val watch = RpcFileWatch(testPath("/Work/Empty"), null, emptySet(), emptyList(), scheduler, exact) { batches.add(it) }
         try {
-            val expected = listOf(FileWatchEvent("create", "/Work/Empty/NPMRC"),
-                FileWatchEvent("create", "/Work/Empty/MISSING"),
-                FileWatchEvent("rename", "/away", "/Work/Empty/MISSING"))
-            val rejected = listOf(FileWatchEvent("create", "/work/Empty/NPMRC"),
-                FileWatchEvent("create", "/Work/empty/NPMRC"),
-                FileWatchEvent("create", "/Work/Empty/NPMRC-other"),
-                FileWatchEvent("change", "/Work/Empty/MISSING"))
+            val expected = listOf(FileWatchEvent("create", testPath("/Work/Empty/NPMRC")),
+                FileWatchEvent("create", testPath("/Work/Empty/MISSING")),
+                FileWatchEvent("rename", testPath("/away"), testPath("/Work/Empty/MISSING")))
+            val rejected = listOf(FileWatchEvent("create", testPath("/work/Empty/NPMRC")),
+                FileWatchEvent("create", testPath("/Work/empty/NPMRC")),
+                FileWatchEvent("create", testPath("/Work/Empty/NPMRC-other")),
+                FileWatchEvent("change", testPath("/Work/Empty/MISSING")))
             expected.forEach { assertTrue(exact.matches(it)); assertTrue(matcher.matches(it)); watch.onEvent(it) }
             rejected.forEach { assertFalse(exact.matches(it)); assertFalse(matcher.matches(it)); watch.onEvent(it) }
             gate.countDown()
@@ -151,15 +152,15 @@ class FileWatchRegistrationTest {
 
     @Test
     fun `malformed exact fields and invalid event pairs are rejected`() {
-        val base = mapOf("parent" to "/work/app", "pattern" to "*", "recursive" to false,
+        val base = mapOf("parent" to testPath("/work/app"), "pattern" to "*", "recursive" to false,
             "caseSensitivity" to "sensitive", "files" to emptyList<String>(), "structuralPaths" to emptyList<String>())
         for (change in listOf(mapOf("recursive" to true), mapOf("pattern" to "**/*"), mapOf("extra" to true),
-            mapOf("caseSensitivity" to "auto"), mapOf("files" to listOf("/elsewhere/file")),
+            mapOf("caseSensitivity" to "auto"), mapOf("files" to listOf(testPath("/elsewhere/file"))),
             mapOf("caseSensitivityBySegment" to listOf("sensitive")))) {
             assertThrows(RuntimeException::class.java) { ExactWatch.parse(Params.of(JsonRpcConnection.toJson(base + change))) }
         }
-        assertThrows(IllegalArgumentException::class.java) { FileWatchEvent("rename", "/work/app") }
-        assertThrows(IllegalArgumentException::class.java) { FileWatchEvent("change", "/work/app", "/work/old") }
-        assertThrows(IllegalArgumentException::class.java) { FileWatchEvent("unknown", "/work/app") }
+        assertThrows(IllegalArgumentException::class.java) { FileWatchEvent("rename", testPath("/work/app")) }
+        assertThrows(IllegalArgumentException::class.java) { FileWatchEvent("change", testPath("/work/app"), testPath("/work/old")) }
+        assertThrows(IllegalArgumentException::class.java) { FileWatchEvent("unknown", testPath("/work/app")) }
     }
 }

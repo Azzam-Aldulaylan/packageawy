@@ -19,7 +19,7 @@ import type { ProjectInputReason } from './projectInputDependencies.js';
  * has no opinion on selection, only discovery and loading.
  */
 
-import { readFile } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import * as path from 'node:path';
 
@@ -100,7 +100,6 @@ export interface DiscoveredProject extends DiscoveredProjectCandidate {
 }
 
 const EXCLUDE_GLOB = `**/{${DEFAULT_EXCLUDED_DIRS.join(',')}}/**`;
-const LOCKFILE_GLOB = `**/{${PACKAGE_LOCK},${SHRINKWRAP},${PNPM_LOCK},${YARN_LOCK},${BUN_LOCK},${BUN_LOCKB}}`;
 
 async function readIfExists(absolutePath: string, strict = false, reason: ProjectInputReason = 'registry'): Promise<string | undefined> {
   try {
@@ -132,15 +131,19 @@ function relativeToFolder(folder: WorkspaceFolder, absolutePath: string): string
  * up via nearestLockfileDir rather than a lookup at `dir`.
  */
 async function findLockfile(
-  platform: HostPlatform,
   folder: WorkspaceFolder,
   projectDir: string,
   preferredPackageManager: PackageManagerKind
 ): Promise<{ lockfile: { dir: string; name: string } | null; other: 'yarn' | 'bun' | null }> {
   const candidates = lockfileWatchDirs(projectDir).flatMap(dir =>
     [PACKAGE_LOCK, SHRINKWRAP, PNPM_LOCK, YARN_LOCK, BUN_LOCK, BUN_LOCKB].map(name => path.join(folder.path, dir, name)));
-  const files = await observeLockfileSearch(candidates, () =>
-    platform.findFiles({ folder, dir: '', include: LOCKFILE_GLOB, exclude: EXCLUDE_GLOB }));
+  const files = await observeLockfileSearch(candidates, async () => {
+    const present = await Promise.all(candidates.map(async file => {
+      try { return (await stat(file)).isFile(); }
+      catch (cause) { if (!isExpectedFsError(cause, 'missingPath')) throw cause; return false; }
+    }));
+    return candidates.filter((_file, index) => present[index]);
+  });
 
   const namesByDir = new Map<string, string[]>();
   const allNamesByDir = new Map<string, string[]>();
@@ -274,7 +277,6 @@ async function readProject(
 
   const endLockfileDiscovery = performance.start('lockfile discovery');
   const { lockfile, other: otherLockfileManager } = await findLockfile(
-    platform,
     candidate.folder,
     candidate.dir,
     preferredPackageManager

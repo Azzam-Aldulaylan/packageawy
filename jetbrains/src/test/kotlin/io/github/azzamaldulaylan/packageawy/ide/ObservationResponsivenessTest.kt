@@ -1,5 +1,6 @@
 package io.github.azzamaldulaylan.packageawy.ide
 
+import io.github.azzamaldulaylan.packageawy.testPath
 import io.github.azzamaldulaylan.packageawy.files.FileWatchEvent
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
@@ -9,7 +10,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 class ObservationResponsivenessTest {
-    private val path = Path.of("/work/app/package.json")
+    private val path = Path.of(testPath("/work/app/package.json"))
     private val initial = EntrySignature(true, "file", 1, 2L, 3L, "file")
 
     private inner class Fixture : AutoCloseable {
@@ -125,12 +126,12 @@ class ObservationResponsivenessTest {
     }
 
     @Test
-    fun `a native notification still dispatches when its own metadata sample never returns`() {
+    fun `a native notification still dispatches when its metadata sample waits behind a stuck call`() {
         val f = Fixture().apply { blockEveryRead = true }
         try {
             f.start()
             f.control { f.loop.observed(listOf(FileWatchEvent("change", path.toString()))) }
-            assertTrue(f.nativeEntered.await(2, TimeUnit.SECONDS))
+            assertEquals(1L, f.nativeEntered.count, "A project cannot start a second blocked sample")
             f.control { assertTrue(f.pending.all { it }); assertTrue(f.delivered.isEmpty()) }
             f.control { f.now.set(ExactEventDelivery.RECEIPT_LIMIT_MS); f.tick() }
             assertEquals(path.toString(), f.delivered.poll(1, TimeUnit.SECONDS)?.path)
@@ -145,7 +146,7 @@ class ObservationResponsivenessTest {
     @Test
     fun `replacement rejects an older metadata result before starting VFS work`() {
         val f = Fixture()
-        val next = Path.of("/outside/.npmrc")
+        val next = Path.of(testPath("/outside/.npmrc"))
         try {
             f.start()
             f.control { f.loop.publish("watch", setOf(next), 1) }
@@ -161,16 +162,26 @@ class ObservationResponsivenessTest {
     }
 
     @Test
-    fun `blocked workers have a fixed bound and cannot accumulate queued work`() {
-        val workers = observationWorkers()
+    fun `blocked calls retain a fixed shared bound across project sessions`() {
+        val scheduler = ObservationScheduler()
+        val sessions = List(5) { ObservationWorkers(scheduler) }
         val entered = CountDownLatch(4)
         val release = CountDownLatch(1)
+        val extra = CountDownLatch(1)
         try {
-            repeat(4) { workers.execute { entered.countDown(); release.await() } }
+            sessions.take(4).forEach { it.execute { entered.countDown(); release.await() } }
             assertTrue(entered.await(2, TimeUnit.SECONDS))
-            assertThrows(RejectedExecutionException::class.java) { workers.execute {} }
-            assertFalse(workers.awaitStopped(0, TimeUnit.SECONDS))
-        } finally { release.countDown(); workers.close(); assertTrue(workers.awaitStopped(2, TimeUnit.SECONDS)) }
+            sessions.last().execute { extra.countDown() }
+            assertEquals(1L, extra.count)
+            assertFalse(sessions.first().awaitStopped(0, TimeUnit.SECONDS))
+            sessions.last().close()
+            release.countDown()
+            sessions.forEach { assertTrue(it.awaitStopped(2, TimeUnit.SECONDS)) }
+            assertEquals(1L, extra.count)
+        } finally {
+            release.countDown()
+            sessions.forEach { it.close(); assertTrue(it.awaitStopped(2, TimeUnit.SECONDS)) }
+        }
     }
 
     private fun ObservationWorkers.awaitQuiescence() = awaitStopped(2, TimeUnit.SECONDS)

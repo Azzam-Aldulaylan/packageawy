@@ -1,5 +1,6 @@
 package io.github.azzamaldulaylan.packageawy.files
 
+import io.github.azzamaldulaylan.packageawy.testPath
 import com.google.gson.JsonElement
 import io.github.azzamaldulaylan.packageawy.ConnectedPair
 import io.github.azzamaldulaylan.packageawy.host.FakeHost
@@ -12,11 +13,11 @@ import java.util.concurrent.TimeUnit
 
 class ExactWatchUpdateTest {
     private fun exact(file: String) = mapOf(
-        "parent" to "/work/app", "pattern" to "*", "recursive" to false, "caseSensitivity" to "sensitive",
-        "files" to listOf(file), "structuralPaths" to listOf("/work/app"),
+        "parent" to testPath("/work/app"), "pattern" to "*", "recursive" to false, "caseSensitivity" to "sensitive",
+        "files" to listOf(file), "structuralPaths" to listOf(testPath("/work/app")),
     )
-    private fun params() = mapOf("watchId" to 1, "baseDir" to "/work/app", "glob" to "*",
-        "exact" to exact("/work/app/a"), "eventVersion" to 1)
+    private fun params() = mapOf("watchId" to 1, "baseDir" to testPath("/work/app"), "glob" to "*",
+        "exact" to exact(testPath("/work/app/a")), "eventVersion" to 1)
 
     @Test
     fun `replacement reuses parent readiness and both matching layers without another registration`() {
@@ -37,19 +38,19 @@ class ExactWatchUpdateTest {
         pair.start()
         try {
             pair.b.sendRequest("files/watch", params()).get(5, TimeUnit.SECONDS)
-            val update = mapOf("watchId" to 1, "exact" to exact("/work/app/b"))
+            val update = mapOf("watchId" to 1, "exact" to exact(testPath("/work/app/b")))
             assertTrue(pair.b.sendRequest("files/watchExact", update).get(5, TimeUnit.SECONDS)!!.asJsonObject["ready"].asBoolean)
             assertEquals(1, fake.fileListeners.size)
             assertEquals(1, fake.openWatches.size)
-            assertFalse(matcher.matches(FileWatchEvent("change", "/work/app/a")))
-            val renamed = FileWatchEvent("rename", "/elsewhere/b", "/work/app/b")
+            assertFalse(matcher.matches(FileWatchEvent("change", testPath("/work/app/a"))))
+            val renamed = FileWatchEvent("rename", testPath("/elsewhere/b"), testPath("/work/app/b"))
             assertTrue(matcher.matches(renamed))
-            fake.fileListeners.single()(FileWatchEvent("change", "/work/app/a"))
+            fake.fileListeners.single()(FileWatchEvent("change", testPath("/work/app/a")))
             fake.fileListeners.single()(renamed)
             val events = received.poll(5, TimeUnit.SECONDS)!!.asJsonObject["events"].asJsonArray
             assertEquals(1, events.size())
-            assertEquals("/work/app/b", events.single().asJsonObject["oldPath"].asString)
-            assertTrue(matcher.matches(FileWatchEvent("delete", "/work/app")))
+            assertEquals(testPath("/work/app/b"), events.single().asJsonObject["oldPath"].asString)
+            assertTrue(matcher.matches(FileWatchEvent("delete", testPath("/work/app"))))
         } finally { handlers.close(); pair.close() }
     }
 
@@ -65,7 +66,7 @@ class ExactWatchUpdateTest {
             try {
                 val first = pair.b.sendRequest("files/watch", params())
                 assertEquals("watch:*", host.events.poll(5, TimeUnit.SECONDS))
-                val update = pair.b.sendRequest("files/watchExact", mapOf("watchId" to 1, "exact" to exact("/work/app/b")))
+                val update = pair.b.sendRequest("files/watchExact", mapOf("watchId" to 1, "exact" to exact(testPath("/work/app/b"))))
                 pair.b.sendRequest("test/barrier", emptyMap<String, Any>()).get(5, TimeUnit.SECONDS)
                 assertFalse(update.isDone)
                 when (mode) {
@@ -100,15 +101,15 @@ class ExactWatchUpdateTest {
         pair.start()
         try {
             pair.b.sendRequest("files/watch", params()).get(5, TimeUnit.SECONDS)
-            val original = exact("/work/app/a")
+            val original = exact(testPath("/work/app/a"))
             for (invalid in listOf(
-                original + ("parent" to "/elsewhere"), original + ("caseSensitivity" to "insensitive"),
-                original + ("files" to listOf("/work/app/b", "relative")), original + ("extra" to true),
+                original + ("parent" to testPath("/elsewhere")), original + ("caseSensitivity" to "insensitive"),
+                original + ("files" to listOf(testPath("/work/app/b"), "relative")), original + ("extra" to true),
             )) {
                 assertThrows(Exception::class.java) {
                     pair.b.sendRequest("files/watchExact", mapOf("watchId" to 1, "exact" to invalid)).get(5, TimeUnit.SECONDS)
                 }
-                host.fileListeners.single()(FileWatchEvent("change", "/work/app/a"))
+                host.fileListeners.single()(FileWatchEvent("change", testPath("/work/app/a")))
                 assertNotNull(received.poll(5, TimeUnit.SECONDS))
                 assertEquals(1, host.openWatches.size)
             }

@@ -44,6 +44,11 @@ function fixture(t, manager = 'npm', options = {}) {
     if (file === options.pnpmfile) return Promise.resolve('');
     return content.has(file) ? Promise.resolve(content.get(file)) : Promise.reject(missing());
   });
+  patch(t, io, 'stat', file => {
+    calls.push(['lockfile', file]);
+    if (file === options.failLockfile) throw options.error;
+    return content.has(file) ? Promise.resolve(stat) : Promise.reject(missing());
+  });
   patch(t, io, 'lstat', file => {
     calls.push(['probe', file]);
     if (file === options.failProbe) throw options.error;
@@ -65,6 +70,9 @@ function fixture(t, manager = 'npm', options = {}) {
   return { calls, load: (strict = false) => loadProject(platform, candidate, undefined, environment, strict) };
 }
 
+const lockfileOrder = [project, path.join(root, 'packages'), root].flatMap(dir =>
+  ['package-lock.json', 'npm-shrinkwrap.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lock', 'bun.lockb']
+    .map(name => ['lockfile', path.join(dir, name)]));
 const structuralOrder = [
   ['probe', root], ['probe', path.join(root, 'packages')], ['probe', project],
   ['canonical', root], ['canonical', project],
@@ -74,6 +82,22 @@ const pnpmMembershipOrder = [project, path.join(root, 'packages'), root].flatMap
   ['probe', path.join(dir, 'pnpm-workspace.yml')], ['read', path.join(dir, 'pnpm-workspace.yaml')],
 ]);
 const pnpmfileOrder = [root, project].flatMap(dir => ['.pnpmfile.cjs', '.pnpmfile.mjs'].map(name => ['read', path.join(dir, name)]));
+
+for (const name of ['yarn.lock', 'bun.lock', 'bun.lockb', 'package-lock.json', 'pnpm-lock.yaml']) {
+  for (const strict of [false, true]) {
+    for (const code of ['EIO', 'EACCES']) {
+      test(`${name} ${code} probe rejects ${strict ? 'strict' : 'ordinary'} loading and records unreadable evidence`, async t => {
+        const failed = path.join(root, name);
+        const error = Object.assign(new Error('lockfile probe failed'), { code });
+        const f = fixture(t, 'npm', { failLockfile: failed, error });
+        const recorder = new ProjectInputRecorder();
+        await assert.rejects(recorder.run(() => f.load(strict)), cause => cause === error);
+        assert.equal(recorder.snapshot().find(entry => entry.path === failed).status, 'unreadable');
+        assert.equal(f.calls.some(([operation]) => operation === 'probe'), false);
+      });
+    }
+  }
+}
 
 for (const manager of ['npm', 'pnpm']) {
   test(`${manager} member load invokes discovery I/O in the expected order`, async t => {
@@ -91,7 +115,7 @@ for (const manager of ['npm', 'pnpm']) {
     assert.equal(result.mutationTarget.ok, true);
     assert.equal(result.registry, 'https://member.example/');
     assert.deepEqual(f.calls, [
-      ['read', path.join(project, 'package.json')], ['search', root], ...structuralOrder, ...safetyOrder,
+      ['read', path.join(project, 'package.json')], ...lockfileOrder, ...structuralOrder, ...safetyOrder,
       ['read', path.join(root, manager === 'npm' ? 'package-lock.json' : 'pnpm-lock.yaml')], ...registryOrder,
     ]);
   });
@@ -103,7 +127,7 @@ test('pnpmfile refusal stops safety discovery I/O before manifest and config rea
   const result = await f.load();
   assert.equal(result.mutationTarget.refusal.code, 'PNPMFILE');
   assert.deepEqual(f.calls, [
-    ['read', path.join(project, 'package.json')], ['search', root], ...structuralOrder, ...pnpmMembershipOrder,
+    ['read', path.join(project, 'package.json')], ...lockfileOrder, ...structuralOrder, ...pnpmMembershipOrder,
     ['probe', path.join(root, 'pnpm-lock.yaml')], ...pnpmfileOrder,
     ['read', path.join(root, 'pnpm-lock.yaml')], ...registryOrder,
   ]);
@@ -135,7 +159,11 @@ for (const strict of [false, true]) {
   test(`unreadable first structural probe is recorded before ${strict ? 'strict rejection' : 'graceful refusal'}`, async t => {
     const error = Object.assign(new Error('denied'), { code: 'EACCES' });
     const recorder = new ProjectInputRecorder();
-    patch(t, io, 'lstat', file => {
+    patch(t, io, 'stat', file => {
+    calls.push(['lockfile', file]);
+    return content.has(file) ? Promise.resolve(stat) : Promise.reject(missing());
+  });
+  patch(t, io, 'lstat', file => {
       assert.equal(file, root);
       assert.deepEqual(recorder.snapshot(), [{ path: root, kind: 'structural', reason: 'structure', operation: 'probe', status: 'pending' }]);
       throw error;

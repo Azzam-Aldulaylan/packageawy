@@ -96,7 +96,6 @@ export async function panel(t, { projects = ['a'], target = 'a', early = true, t
         return projects.map(name => path.join(root, name, 'package.json'));
       }
       if (search.include.includes('package-lock.json')) {
-        await load(search);
         return projects.map(name => path.join(root, name, 'package-lock.json'));
       }
       return [];
@@ -124,6 +123,13 @@ export async function panel(t, { projects = ['a'], target = 'a', early = true, t
   }, { extensionVersion: 'test', integrationTestMode: true, speculativeStartup: early, clock,
     ...(target == null ? {} : { initialManifestPath: path.join(root, target, 'package.json') }) });
   const current = DashboardPanel.current;
+  const observeRead = current.observation.read.bind(current.observation);
+  let loads = 0;
+  current.observation.read = (candidate, discover, ...args) => observeRead(candidate, async () => {
+    loads++;
+    await load();
+    return discover();
+  }, ...args);
   const watchClock = clock ?? fakeClock();
   current.observation.clock = watchClock; current.observation.swapper.clock = watchClock;
   current.observation.options.swap = { plan: watchPlan };
@@ -144,6 +150,7 @@ export async function panel(t, { projects = ['a'], target = 'a', early = true, t
   const close = () => { if (!closed) { closed = true; dispose(); } };
   t.after(async () => { close(); gate.resolve(); await rm(root, { recursive: true, force: true }); });
   return { current, controllers, posted, waitMessage, client, gate, platform, root, watchers, picks, notices, searches, close, receive,
+    get loads() { return loads; },
     refresh: async () => {
       const result = await DashboardPanel.refresh();
       await current.observation.whenSettled(); await current.observation.displaySettled;

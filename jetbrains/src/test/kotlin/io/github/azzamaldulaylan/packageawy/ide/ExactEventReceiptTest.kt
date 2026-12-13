@@ -1,12 +1,13 @@
 package io.github.azzamaldulaylan.packageawy.ide
 
+import io.github.azzamaldulaylan.packageawy.testPath
 import io.github.azzamaldulaylan.packageawy.files.FileWatchEvent
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 import java.nio.file.Path
 
 class ExactEventReceiptTest {
-    private val path = Path.of("/work/package.json")
+    private val path = Path.of(testPath("/work/package.json"))
     private val present = EntrySignature(true, "file", 1, 2L, 3L, "identity")
     private val absent = EntrySignature(false)
 

@@ -1,5 +1,6 @@
 package io.github.azzamaldulaylan.packageawy.files
 
+import io.github.azzamaldulaylan.packageawy.testPath
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 import java.util.concurrent.CountDownLatch
@@ -18,19 +19,19 @@ class RpcFileWatchTest {
         val closed = CountDownLatch(1)
         val deliveries = java.util.concurrent.atomic.AtomicInteger()
         scheduler.execute { queued.await() }
-        val watch = RpcFileWatch("/work/app", null, emptySet(), emptyList(), scheduler) {
+        val watch = RpcFileWatch(testPath("/work/app"), null, emptySet(), emptyList(), scheduler) {
             deliveries.incrementAndGet()
             sending.countDown()
             check(release.await(5, TimeUnit.SECONDS))
         }
         watch.attach(AutoCloseable { closed.countDown() })
         try {
-            repeat(600) { watch.onPath("/work/app/$it") }
+            repeat(600) { watch.onPath(testPath("/work/app/$it")) }
             queued.countDown()
             assertTrue(sending.await(5, TimeUnit.SECONDS))
             closer.submit { watch.close() }.get(1, TimeUnit.SECONDS)
             assertEquals(0L, closed.count)
-            watch.onPath("/work/app/late")
+            watch.onPath(testPath("/work/app/late"))
             release.countDown()
             scheduler.submit {}.get(5, TimeUnit.SECONDS)
             assertEquals(1, deliveries.get())
@@ -44,14 +45,14 @@ class RpcFileWatchTest {
     fun `invalid replacement validates every identity before retiring evidence`() {
         val scheduler = Executors.newSingleThreadScheduledExecutor()
         val batches = LinkedBlockingQueue<List<FileWatchEvent>>()
-        val watch = RpcFileWatch("/work/app", emptyList(), setOf("vendor"),
-            listOf("/work/app/vendor/asset"), scheduler) { batches.add(it) }
+        val watch = RpcFileWatch(testPath("/work/app"), emptyList(), setOf("vendor"),
+            listOf(testPath("/work/app/vendor/asset")), scheduler) { batches.add(it) }
         try {
             for (invalid in listOf("/work/app/bad\u0000path", "relative")) {
                 assertThrows(RuntimeException::class.java) {
-                    watch.updatePaths(listOf("/work/app/valid", invalid), true)
+                    watch.updatePaths(listOf(testPath("/work/app/valid"), invalid), true)
                 }
-                val event = FileWatchEvent("change", "/work/app/vendor/asset")
+                val event = FileWatchEvent("change", testPath("/work/app/vendor/asset"))
                 watch.onEvent(event)
                 assertEquals(listOf(event), batches.poll(5, TimeUnit.SECONDS))
             }
@@ -64,19 +65,19 @@ class RpcFileWatchTest {
         val gate = CountDownLatch(1)
         scheduler.execute { gate.await() }
         val batches = LinkedBlockingQueue<List<String>>()
-        val watch = RpcFileWatch("/work/app", listOf(Glob("**/*.ts")), setOf("vendor"),
+        val watch = RpcFileWatch(testPath("/work/app"), listOf(Glob("**/*.ts")), setOf("vendor"),
             emptyList(), scheduler) { batches.add(it.flatMap { event -> event.paths }) }
         try {
-            watch.updatePaths(listOf("/work/app/vendor/locales.ts"), false)
-            val relevant = listOf("/work/app/vendor/locales.ts/nested/new.txt", "/work/app/vendor")
+            watch.updatePaths(listOf(testPath("/work/app/vendor/locales.ts")), false)
+            val relevant = listOf(testPath("/work/app/vendor/locales.ts/nested/new.txt"), testPath("/work/app/vendor"))
             relevant.forEach(watch::onPath)
             gate.countDown()
             assertEquals(relevant, batches.poll(5, TimeUnit.SECONDS))
             watch.updatePaths(emptyList(), true)
-            watch.onPath("/work/app/vendor/locales.ts/nested/new.txt")
-            watch.onPath("/work/app/vendor/locales.ts-other/new.txt")
-            watch.onPath("/work/app/after.ts")
-            assertEquals(listOf("/work/app/after.ts"), batches.poll(5, TimeUnit.SECONDS))
+            watch.onPath(testPath("/work/app/vendor/locales.ts/nested/new.txt"))
+            watch.onPath(testPath("/work/app/vendor/locales.ts-other/new.txt"))
+            watch.onPath(testPath("/work/app/after.ts"))
+            assertEquals(listOf(testPath("/work/app/after.ts")), batches.poll(5, TimeUnit.SECONDS))
             assertTrue(batches.isEmpty())
         } finally {
             gate.countDown()
@@ -91,13 +92,13 @@ class RpcFileWatchTest {
         val gate = CountDownLatch(1)
         scheduler.execute { gate.await() }
         val batches = LinkedBlockingQueue<List<String>>()
-        val watch = RpcFileWatch("/work/app", listOf(Glob("**/*.ts")), setOf("vendor"),
-            listOf("/work/app/vendor/pkg/asset.svg"), scheduler) { batches.add(it.flatMap { event -> event.paths }) }
+        val watch = RpcFileWatch(testPath("/work/app"), listOf(Glob("**/*.ts")), setOf("vendor"),
+            listOf(testPath("/work/app/vendor/pkg/asset.svg")), scheduler) { batches.add(it.flatMap { event -> event.paths }) }
         try {
-            val relevant = listOf("/work/app/src", "/work/app/moved/src", "/work/app/src.v2",
-                "/work/app/assets.json/nested", "/work/app/vendor/pkg", "/work/app")
+            val relevant = listOf(testPath("/work/app/src"), testPath("/work/app/moved/src"), testPath("/work/app/src.v2"),
+                testPath("/work/app/assets.json/nested"), testPath("/work/app/vendor/pkg"), testPath("/work/app"))
             relevant.forEach { watch.onEvent(FileWatchEvent("delete", it)) }
-            watch.onPath("/work/outside")
+            watch.onPath(testPath("/work/outside"))
             gate.countDown()
             assertEquals(relevant, batches.poll(5, TimeUnit.SECONDS))
         } finally {
@@ -113,24 +114,24 @@ class RpcFileWatchTest {
         val gate = CountDownLatch(1)
         scheduler.execute { gate.await() }
         val batches = LinkedBlockingQueue<List<String>>()
-        val watch = RpcFileWatch("/work/app", listOf(Glob("**/*.ts"), Glob(".babelrc")),
-            setOf("node_modules", "vendor", "dist"), listOf("/work/app/vendor/asset.svg"), scheduler) { batches.add(it.flatMap { event -> event.paths }) }
+        val watch = RpcFileWatch(testPath("/work/app"), listOf(Glob("**/*.ts"), Glob(".babelrc")),
+            setOf("node_modules", "vendor", "dist"), listOf(testPath("/work/app/vendor/asset.svg")), scheduler) { batches.add(it.flatMap { event -> event.paths }) }
         try {
             repeat(1000) {
                 listOf("dist/debug.log", "dist/README.md", "dist/generated/output.json", "node_modules/pkg/index.ts",
-                    "src/main.ts", ".babelrc", "vendor/asset.svg").forEach { watch.onPath("/work/app/$it") }
+                    "src/main.ts", ".babelrc", "vendor/asset.svg").forEach { watch.onPath(testPath("/work/app/$it")) }
             }
-            watch.updatePaths(listOf("/work/app/vendor/missing"), false)
-            watch.onPath("/work/app/vendor/missing")
-            watch.onPath("/outside/main.ts")
+            watch.updatePaths(listOf(testPath("/work/app/vendor/missing")), false)
+            watch.onPath(testPath("/work/app/vendor/missing"))
+            watch.onPath(testPath("/outside/main.ts"))
             gate.countDown()
-            assertEquals(listOf("/work/app/src/main.ts", "/work/app/.babelrc", "/work/app/vendor/asset.svg",
-                "/work/app/vendor/missing"), batches.poll(5, TimeUnit.SECONDS))
+            assertEquals(listOf(testPath("/work/app/src/main.ts"), testPath("/work/app/.babelrc"), testPath("/work/app/vendor/asset.svg"),
+                testPath("/work/app/vendor/missing")), batches.poll(5, TimeUnit.SECONDS))
             watch.updatePaths(emptyList(), true)
-            watch.onPath("/work/app/vendor/missing")
-            watch.onPath("/work/app/vendor/asset.svg")
-            watch.onPath("/work/app/src/after.ts")
-            assertEquals(listOf("/work/app/src/after.ts"), batches.poll(5, TimeUnit.SECONDS))
+            watch.onPath(testPath("/work/app/vendor/missing"))
+            watch.onPath(testPath("/work/app/vendor/asset.svg"))
+            watch.onPath(testPath("/work/app/src/after.ts"))
+            assertEquals(listOf(testPath("/work/app/src/after.ts")), batches.poll(5, TimeUnit.SECONDS))
             assertTrue(batches.isEmpty())
         } finally {
             gate.countDown()
@@ -145,9 +146,9 @@ class RpcFileWatchTest {
         val gate = CountDownLatch(1)
         scheduler.execute { gate.await() }
         val batches = LinkedBlockingQueue<List<String>>()
-        val watch = RpcFileWatch("/work/app", null, emptySet(), emptyList(), scheduler) { batches.add(it.flatMap { event -> event.paths }) }
+        val watch = RpcFileWatch(testPath("/work/app"), null, emptySet(), emptyList(), scheduler) { batches.add(it.flatMap { event -> event.paths }) }
         try {
-            repeat(600) { watch.onPath("/work/app/$it.ts") }
+            repeat(600) { watch.onPath(testPath("/work/app/$it.ts")) }
             gate.countDown()
             val received = (1..3).map { batches.poll(5, TimeUnit.SECONDS)!! }
             assertEquals(listOf(256, 256, 88), received.map { it.size })
@@ -156,9 +157,9 @@ class RpcFileWatchTest {
             scheduler.execute { blocked.await() }
             var closed = false
             watch.attach(AutoCloseable { closed = true })
-            watch.onPath("/work/app/late.ts")
+            watch.onPath(testPath("/work/app/late.ts"))
             watch.close()
-            watch.onPath("/work/app/after-close.ts")
+            watch.onPath(testPath("/work/app/after-close.ts"))
             blocked.countDown()
             scheduler.submit {}.get(5, TimeUnit.SECONDS)
             assertTrue(closed)

@@ -278,7 +278,7 @@ test('a symlink above the opened boundary uses its physical boundary without req
   await files(root, { 'real/project/config/.npmrc': '' });
   await symlink(path.join(root, 'real'), path.join(root, 'alias'), 'junction');
   const folder = path.join(root, 'alias/project');
-  const plan = await planExactFileWatches(input(path.join(folder, 'config/.npmrc')), scope(folder));
+  const plan = await planExactFileWatches(input(path.join(folder, 'config/.npmrc')), scope(folder, path.join(root, 'home')));
   assert.equal(plan.complete, true);
   assert.ok(plan.requests.every(request => request.parent.startsWith(path.join(root, 'real/project'))));
 });
@@ -332,14 +332,15 @@ test('canonical spelling and differently cased lexical inputs share one insensit
   assert.ok(plan.identities.some(identity => identity.kind === 'target' && identity.path.includes('Users')));
 });
 
-test('an aliased home uses its physical boundary without protecting replacement of either home spelling', async t => {
+test('an aliased home protects the link and leaves its physical boundary lifecycle owned', async t => {
   const root = await tempDir(t);
   await files(root, { 'real-home/.npmrc': '', 'project/package.json': '{}' });
   await symlink(path.join(root, 'real-home'), path.join(root, 'home'), 'junction');
   const plan = await planExactFileWatches(input(path.join(root, 'home/.npmrc')), scope(path.join(root, 'project'), path.join(root, 'home')));
   assert.equal(plan.complete, true);
-  assert.deepEqual(plan.requests.map(request => request.parent), [path.join(root, 'real-home')]);
-  assert.deepEqual(plan.requests[0].structuralPaths, [path.join(root, 'real-home/.npmrc')]);
+  assert.deepEqual(plan.requests.map(request => request.parent), [root, path.join(root, 'real-home')]);
+  assert.deepEqual(requestAt(plan, root).files, [path.join(root, 'home')]);
+  assert.deepEqual(requestAt(plan, path.join(root, 'real-home')).structuralPaths, [path.join(root, 'real-home/.npmrc')]);
 });
 
 test('physical target requests carry their own volume case policy', async () => {
@@ -352,4 +353,33 @@ test('physical target requests carry their own volume case policy', async () => 
   assert.deepEqual(plan.incomplete, [{ path: 'D:\\settings', reason: 'root' }]);
   assert.equal(requestAt(plan, 'C:\\Users\\dev').caseSensitivity, 'insensitive');
   assert.equal(requestAt(plan, 'D:\\settings').caseSensitivity, 'sensitive');
+});
+
+for (const home of ['/users/me', '/users/me/profile']) {
+  test(`home reached through ${home} protects retargeting its traversed link`, async () => {
+    const entries = { '/work': directory, '/users': directory, '/users/me': '/homes/first',
+      '/homes': directory, '/homes/first': directory, '/homes/second': directory,
+      '/homes/first/profile': directory, '/homes/second/profile': directory };
+    const system = fake(path.posix, entries);
+    system.realpath = async name => name.replace('/users/me', entries['/users/me']);
+    const watchScope = scope('/work', home);
+    const before = await planExactFileWatches(input(`${home}/.npmrc`), watchScope, system);
+    assert.equal(before.complete, true);
+    const request = requestAt(before, '/users');
+    assert.deepEqual(request.files, ['/users/me']);
+    assert.equal(exactFileWatchMatcher(request, path.posix)({ kind: 'change', path: '/users/me' }), true);
+    entries['/users/me'] = '/homes/second';
+    const after = await planExactFileWatches(input(`${home}/.npmrc`), watchScope, system);
+    assert.equal(after.complete, true);
+    assert.ok(after.requests.some(request => request.files.includes(home.replace('/users/me', '/homes/second') + '/.npmrc')));
+    assert.ok(!after.requests.some(request => request.files.includes(home.replace('/users/me', '/homes/first') + '/.npmrc')));
+  });
+}
+
+test('a home symlink requiring a filesystem root watch reports incomplete coverage', async () => {
+  const plan = await planExactFileWatches(input('/me/.npmrc'), scope('/work', '/me'), fake(path.posix, {
+    '/work': directory, '/me': '/homes/first', '/homes': directory, '/homes/first': directory,
+  }));
+  assert.equal(plan.complete, false);
+  assert.ok(plan.incomplete.some(entry => entry.path === '/me' && entry.reason === 'root'));
 });

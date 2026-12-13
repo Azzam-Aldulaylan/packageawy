@@ -62,10 +62,13 @@ test('show catch up holds existing action admission until refresh and event reva
 test('no change catch up releases the hold without reads scans or invalidations', async t => {
   const s = await fixture(t), c = s.current.controller;
   const scanId = c.scanId, generation = c.readGeneration(), snapshots = s.snapshots().length;
+  const notifications = s.posted.filter(message => message.status === 'watch-observation').length;
   s.pending(true); s.pending(false);
   await s.current.observation.whenSettled();
+  assert.deepEqual(s.posted.filter(message => message.status === 'watch-observation')
+    .slice(notifications).map(message => message.pending), [true, false]);
   assert.equal(c.scanId, scanId); assert.equal(c.readGeneration(), generation);
-  assert.equal(s.snapshots().length, snapshots + 1); assert.equal(c.isEligible(), true);
+  assert.equal(s.snapshots().length, snapshots); assert.equal(c.isEligible(), true);
 });
 
 test('a read finishing while hidden does not release the host catch up hold', async t => {

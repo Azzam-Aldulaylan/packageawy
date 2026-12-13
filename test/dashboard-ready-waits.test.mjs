@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { EXACT_WATCH_SWAP_TIMEOUT_MS } from '../out/host/exactFileWatchSwap.js';
 import { panel, until, deferred } from './helpers/dashboard-startup.mjs';
 import { fakeClock } from './helpers/exact-watch-swap-fixtures.mjs';
 
 const wireReady = (s, id) => s.current.handleRequest({ type: 'ready', request: { id, epoch: 'awaiting-ready' } });
 
-test('the five second watch deadline settles initial ready and a fresh ready dispatches independently', async t => {
+test('the preparation deadline settles initial ready and a fresh ready dispatches independently', async t => {
   const clock = fakeClock(), never = new Promise(() => {});
   const s = await panel(t, { early: false, clock, configurePlatform(platform) {
     const watch = platform.watchExactFiles;
@@ -17,7 +18,7 @@ test('the five second watch deadline settles initial ready and a fresh ready dis
   await until(() => s.watchers.length > 0 && s.current.controller !== undefined);
   const observation = s.current.observation.whenSettled(), read = s.current.observation.readSettled;
   assert.equal(finished, false);
-  clock.advance(5_000);
+  clock.advance(EXACT_WATCH_SWAP_TIMEOUT_MS);
   await observation;
   assert.ok(await read);
   await initial;

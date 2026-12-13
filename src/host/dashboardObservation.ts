@@ -85,7 +85,7 @@ export class DashboardObservation implements Disposable {
     const options = this.options;
     return new ExactFileWatchSwap({
       plan: options.swap?.plan ?? observedWatchPlan,
-      timeoutMs: OBSERVATION_ACTION_WAIT_MS, ...options.swap, clock: this.clock,
+      ...options.swap, clock: this.clock,
       watch: (request, listener) => options.platform.watchExactFiles(request, listener),
       onAcceptedEvent: ({ selection, preparing, inputs }) => {
         // Both panel eviction sites consume this classification. Unknown provenance
@@ -128,16 +128,12 @@ export class DashboardObservation implements Disposable {
   /** Repeated supersession cannot extend a single action's wait indefinitely. */
   async waitForActions(): Promise<void> {
     if (!this.pending) return;
-    const preparing = this.settling;
     let timer: unknown;
     try {
       await Promise.race([this.whenSettled(), new Promise<void>(resolve => {
         timer = this.clock.setTimeout(resolve, OBSERVATION_ACTION_WAIT_MS);
       })]);
     } finally { if (timer !== undefined) this.clock.clearTimeout(timer); }
-    // Its swap deadline was installed first. Let that same run finish settling
-    // when both fake-clock deadlines fire before either promise continuation.
-    if (this.reading && this.settling === preparing) await preparing;
   }
 
   private async readRun<T extends object>(candidate: DiscoveredProject, discover: () => Promise<T>,
