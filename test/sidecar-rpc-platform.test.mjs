@@ -225,7 +225,9 @@ test('showQuickPick sends labels only and maps the index back to the value', asy
   ];
   const options = { title: 'Pick', placeholder: 'Project', matchOnDescription: true, matchOnDetail: false };
   assert.deepEqual(await platform.showQuickPick(items, options), { secret: 'b' });
+  assert.equal(typeof client.requests[0].params.promptId, 'string');
   assert.deepEqual(client.requests[0].params, {
+    promptId: client.requests[0].params.promptId,
     items: [
       { label: 'app', description: 'root' },
       { label: 'lib', detail: 'packages/lib' },

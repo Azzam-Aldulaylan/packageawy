@@ -4,6 +4,16 @@ All notable changes to Packageawy are listed here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Added
+
+- The dashboard updates by itself when selected outside files change: `~/.npmrc`, the `.npmrc` next to the lockfile, workspace `package.json` and `pnpm-workspace.yaml` files above the project, lockfiles between the project and the opened folder, and pnpmfiles. This works in VS Code and JetBrains IDEs.
+
+### Fixed
+
+- Refresh no longer shows "Not available right now" while the project picker is open. Packageawy waits up to 10 minutes for your choice.
+- Refresh shows the project you picked, also when an earlier result arrives first.
+- When registry checks overlap, the newest registry reply is kept, so the dashboard does not fall back to older version data.
+
 ## [1.0.5] - 2026-12-10
 
 ### Changed

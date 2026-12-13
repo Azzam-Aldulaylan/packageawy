@@ -17,7 +17,7 @@ const bundle = await build({
 /** Executes the real App and its effects. Child props stay inspectable as React elements. */
 export function appHarness(t, options = {}) {
   let cursor = 0, dirty = false, tree, reloads = 0;
-  const slots = [], effects = [], sent = [], listeners = new Map();
+  const slots = [], effects = [], sent = [], traces = [], listeners = new Map();
   const addListener = (name, listener) => {
     if (!listeners.has(name)) listeners.set(name, new Set());
     listeners.get(name).add(listener);
@@ -77,7 +77,8 @@ export function appHarness(t, options = {}) {
     console: { ...console, warn: (...args) => warnings.push(args) },
     acquireVsCodeApi: () => ({ postMessage(message) {
       options.postMessage?.(message);
-      sent.push(message);
+      if (message.type === 'request-trace') traces.push(message.trace);
+      else sent.push(message);
     }, getState() {}, setState() {} }),
   });
   vm.runInContext(bundle.outputFiles[0].text, context);
@@ -105,7 +106,7 @@ export function appHarness(t, options = {}) {
     return [node, ...collect(node.props?.children)];
   }
   return {
-    sent, warnings, window, render, unmount, elements: () => collect(tree),
+    sent, traces, warnings, window, render, unmount, elements: () => collect(tree),
     visibility(state) { document.visibilityState = state; dispatch('visibilitychange'); },
     get tree() { return tree; }, get reloads() { return reloads; },
     find: name => collect(tree).find(element => element.type?.name === name),

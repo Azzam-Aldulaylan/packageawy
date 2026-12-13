@@ -45,7 +45,7 @@ interface HostServices {
     fun showModal(message: String, detail: String, actions: List<String>): CompletableFuture<String?>
 
     /** Completes with the chosen index, or null when dismissed or cancelled. */
-    fun showQuickPick(items: List<QuickPickEntry>, settings: QuickPickSettings, cancel: CancelSignal): CompletableFuture<Int?>
+    fun showQuickPick(items: List<QuickPickEntry>, settings: QuickPickSettings, cancel: CancelSignal, onOpened: () -> Unit): CompletableFuture<Int?>
 
     /** The stop handle serves explicit termination. Sidecar teardown releases ownership without stopping an ongoing install. */
     fun startProcess(request: ProcessStart, onExit: (exitCode: Int?) -> Unit): AutoCloseable

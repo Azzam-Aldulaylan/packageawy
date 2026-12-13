@@ -74,7 +74,7 @@ class IdeHostServices(
         return result
     }
 
-    override fun showQuickPick(items: List<QuickPickEntry>, settings: QuickPickSettings, cancel: CancelSignal): CompletableFuture<Int?> {
+    override fun showQuickPick(items: List<QuickPickEntry>, settings: QuickPickSettings, cancel: CancelSignal, onOpened: () -> Unit): CompletableFuture<Int?> {
         val result = CompletableFuture<Int?>()
         onEdt(result) {
             val builder = JBPopupFactory.getInstance().createPopupChooserBuilder(items.indices.toList())
@@ -98,6 +98,7 @@ class IdeHostServices(
             val popup = builder.createPopup()
             cancel.onCancel { ApplicationManager.getApplication().invokeLater { popup.cancel() } }
             popup.showCenteredInCurrentWindow(project)
+            if (popup.isVisible) onOpened()
         }
         return result
     }

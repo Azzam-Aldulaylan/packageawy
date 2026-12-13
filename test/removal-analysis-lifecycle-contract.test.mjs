@@ -22,7 +22,7 @@ test('a remounted webview abandons invisible read-only review ownership', () => 
     panel.indexOf("if (message.type === 'ready')"),
     panel.indexOf("if (message.type === 'load-upgrade-targets')")
   );
-  assert.match(readyHandler, /await this\.upgradeCoordinator\.handleWebviewReady\(\)/);
+  assert.match(readyHandler, /await this\.traceWait\('reservation', \(\) => this\.upgradeCoordinator\.handleWebviewReady\(\)\)/);
 });
 
 test('completed embedded reviews coexist without cancelling either cached result', () => {

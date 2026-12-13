@@ -97,6 +97,7 @@ export interface ShowModalParams {
 }
 
 export interface ShowQuickPickParams {
+  promptId?: string;
   items: { label: string; description?: string; detail?: string }[];
   options: {
     title: string;
@@ -157,6 +158,7 @@ export const Methods = {
   showMessage: 'window/showMessage',
   showModal: 'window/showModal',
   showQuickPick: 'window/showQuickPick',
+  promptOpened: 'window/promptOpened',
   processStart: 'process/start',
   processDidExit: 'process/didExit',
   processTerminate: 'process/terminate',

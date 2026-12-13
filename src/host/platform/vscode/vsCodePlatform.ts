@@ -1,3 +1,4 @@
+import { waitForUser } from '../../requestContext.js';
 import { vsCodeFileWatcher } from './vsCodeFileWatcher.js';
 import type { ExactFileWatchRequest, ExactFileWatchListener } from '../fileWatchRegistration.js';
 import { type FileWatchFilter, type FileWatcher } from '../fileWatchFilter.js';
@@ -364,6 +365,7 @@ export class VsCodePlatform implements HostPlatform {
   }
 
   async showModalWarning(message: string, detail: string, actions: readonly string[]): Promise<string | undefined> {
+    // VS Code gives no modal open confirmation, so normal display deadlines apply.
     return vscode.window.showWarningMessage(message, { modal: true, detail }, ...actions);
   }
 
@@ -373,19 +375,30 @@ export class VsCodePlatform implements HostPlatform {
     token?: CancellationToken
   ): Promise<T | undefined> {
     const cancellation = toVsCodeToken(token);
+    const picker = vscode.window.createQuickPick<QuickPickItem<T>>();
+    const listeners: vscode.Disposable[] = [];
     try {
-      const picked = await vscode.window.showQuickPick(
-        items,
-        {
-          title: options.title,
-          placeHolder: options.placeholder,
-          matchOnDescription: options.matchOnDescription,
-          matchOnDetail: options.matchOnDetail,
-        },
-        cancellation.token
-      );
+      picker.items = items;
+      picker.title = options.title;
+      picker.placeholder = options.placeholder;
+      picker.matchOnDescription = options.matchOnDescription;
+      picker.matchOnDetail = options.matchOnDetail;
+      const picked = await waitForUser('picker', opened => new Promise<QuickPickItem<T> | undefined>(resolve => {
+        // Active item events come back from the IDE after it displays the picker.
+        listeners.push(picker.onDidChangeActive(opened));
+        listeners.push(picker.onDidAccept(() => {
+          const item = picker.selectedItems[0] ?? picker.activeItems[0];
+          if (item !== undefined) resolve(item);
+        }));
+        listeners.push(picker.onDidHide(() => resolve(undefined)));
+        if (cancellation.token !== undefined) listeners.push(cancellation.token.onCancellationRequested(() => resolve(undefined)));
+        if (cancellation.token?.isCancellationRequested) resolve(undefined);
+        else picker.show();
+      }));
       return picked?.value;
     } finally {
+      for (const listener of listeners) listener.dispose();
+      picker.dispose();
       cancellation.dispose();
     }
   }

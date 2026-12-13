@@ -8,20 +8,22 @@ internal class ExactEventDelivery(
     private val sample: (() -> ProbeObservation, (ProbeObservation?) -> Unit) -> RefreshPass,
     private val snapshot: () -> Pair<Long, Set<Path>>,
     private val probe: ExactEntryProbe,
-    private val deliver: (List<FileWatchEvent>, (Boolean) -> Unit) -> Unit,
+    private val deliver: (Map<Any, List<FileWatchEvent>>, (Boolean) -> Unit) -> Unit,
     private val now: () -> Long,
     private val failed: () -> Unit,
     private val deadline: (Long, () -> Unit) -> AutoCloseable,
+    private val recipients: (FileWatchEvent) -> Set<Any> = { setOf(Unit) },
 ) : AutoCloseable {
-    private data class Receipt(val event: FileWatchEvent, val signature: Map<Path, EntrySignature>)
+    private data class Receipt(val signature: Map<Path, EntrySignature>)
     private class Delivery(val events: List<FileWatchEvent>, val observation: ProbeObservation?, val revision: Long,
         val sequence: Long, val done: (Boolean) -> Unit, var acknowledged: Boolean? = true, val created: Long = 0L) {
         var receipt: ProbeObservation? = null
         var sampling: Any? = null
         var sampleHandle: RefreshPass? = null
         var deadline: AutoCloseable? = null
+        var targets = emptyMap<Any, List<FileWatchEvent>>()
     }
-    private val ledger = mutableMapOf<Path, Receipt>()
+    private val ledger = mutableMapOf<Pair<Any, Path>, Receipt>()
     private var receiptRevision = snapshot().first
     private val queue = ArrayDeque<Delivery>()
     private var active: Any? = null
@@ -76,7 +78,8 @@ internal class ExactEventDelivery(
 
     private fun deliverNative(receipt: Delivery) {
         try {
-            deliver(receipt.events) { success ->
+            receipt.targets = targets(receipt.events)
+            deliver(receipt.targets) { success ->
                 if (closed || receipt.acknowledged != null) return@deliver
                 receipt.acknowledged = success
                 receipt.done(success)
@@ -103,7 +106,7 @@ internal class ExactEventDelivery(
             ledger.clear()
             if (delivery.observation != null) {
                 failed()
-                deliver(delivery.events) { delivery.done(false) }
+                deliver(targets(delivery.events)) { delivery.done(false) }
             }
             return false
         }
@@ -132,29 +135,40 @@ internal class ExactEventDelivery(
     private fun signature(observation: ProbeObservation, path: Path): Map<Path, EntrySignature> =
         observation.signatures.filterKeys { path in observation.origins[it].orEmpty() }
 
-    private fun equivalent(receipt: Receipt?, event: FileWatchEvent, signature: Map<Path, EntrySignature>): Boolean =
+    // Each recipient's invalidation covers its sampled signature regardless of event kind.
+    // VFS can report a content change where file identity makes the probe infer a create.
+    private fun equivalent(receipt: Receipt?, signature: Map<Path, EntrySignature>): Boolean =
         receipt != null && signature.isNotEmpty() && signature.values.none { it.uncertain } &&
-            receipt.signature == signature && (receipt.event.kind == event.kind ||
-            receipt.event.structural && (event.structural || event.kind == "change"))
+            receipt.signature == signature
+
+    private fun targets(events: List<FileWatchEvent>): Map<Any, List<FileWatchEvent>> {
+        val targets = linkedMapOf<Any, MutableList<FileWatchEvent>>()
+        for (event in events) for (recipient in recipients(event)) {
+            targets.getOrPut(recipient) { mutableListOf() }.add(event)
+        }
+        return targets
+    }
 
     private fun send(delivery: Delivery, observation: ProbeObservation?, token: Any) {
         val isNative = delivery.observation == null
         val revision = snapshot().first
         val sequence = nativeSequence
         if (receiptRevision != revision) revisionChanged()
-        val receipts = mutableMapOf<Path, Receipt>()
-        val events = delivery.events.filter { event ->
-            val paths = observation?.origins?.filterKeys { it.toString() in event.paths }
-                ?.values?.flatten()?.toSet().orEmpty()
-            val suppressed = !isNative && paths.isNotEmpty() && paths.all { path ->
-                val receipt = ledger[path]
-                equivalent(receipt, event, signature(checkNotNull(observation), path))
+        val receipts = mutableMapOf<Pair<Any, Path>, Receipt>()
+        val targets = if (isNative) delivery.targets else targets(delivery.events)
+        val events = targets.mapValues { (recipient, changes) ->
+            changes.filter { event ->
+                val paths = observation?.origins?.filterKeys { it.toString() in event.paths }
+                    ?.values?.flatten()?.toSet().orEmpty()
+                val suppressed = !isNative && paths.isNotEmpty() && paths.all { path ->
+                    equivalent(ledger[recipient to path], signature(checkNotNull(observation), path))
+                }
+                if (!suppressed) {
+                    for (path in paths) receipts[recipient to path] = Receipt(signature(checkNotNull(observation), path))
+                }
+                !suppressed
             }
-            if (isNative || !suppressed) {
-                for (path in paths) receipts[path] = Receipt(event, signature(checkNotNull(observation), path))
-            }
-            !suppressed
-        }
+        }.filterValues { it.isNotEmpty() }
         val completed: (Boolean) -> Unit = completed@{ success ->
             if (closed || active !== token) return@completed
             if (success && snapshot().first == revision && sequence == nativeSequence) {
@@ -162,7 +176,8 @@ internal class ExactEventDelivery(
                 // Native delivery always invalidates receipts for earlier saves.
                 if (observation == null) ledger.clear()
                 ledger.putAll(receipts)
-                ledger.keys.retainAll(snapshot().second)
+                val entries = snapshot().second
+                ledger.keys.removeAll { it.second !in entries }
             }
             active = null
             current = null

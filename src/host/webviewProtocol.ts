@@ -1,3 +1,4 @@
+import { isRequestTrace, type RequestTrace } from './requestTrace.js';
 /**
  * The postMessage contract between the extension host and the webview.
  *
@@ -929,13 +930,14 @@ export interface RequestContext extends RequestIdentity {
 export type MessageDelivery = { kind: 'reply'; context: RequestContext } |
   { kind: 'broadcast'; projectId: string; epoch: string };
 export interface OperationStatusFacts {
+  waitingForUser?: boolean;
   operationId: string;
   operationKind: 'change' | 'read-only';
   outcome: OperationOutcome | AttemptOutcome;
   admission: ChangeAdmission;
 }
 export type HostToWebviewMessage = (HostMessagePayload |
-  { status: 'request-liveness'; sequence: number } |
+  { status: 'request-liveness'; sequence: number; waitingForUser?: boolean } |
   { status: 'display-unavailable'; request: RequestContext; reason: string; facts?: OperationStatusFacts } |
   { status: 'stale-session'; request: RequestContext; reason: string; facts: OperationStatusFacts } |
   { status: 'request-rejected'; request: RequestContext; reason: string; facts: OperationStatusFacts } |
@@ -961,14 +963,14 @@ export const REQUEST_FAMILIES = {
   'retry-upgrade-enrichment': 'enrichment', 'restore-smart-cleanup': 'undo', 'inspect-recovery': 'undo',
   'start-recovery': 'recovery', 'apply-recovery': 'recovery', 'dismiss-recovery': 'recovery',
   'query-operation-status': 'operation-status',
-  'rendered': 'utility', 'reveal-check-terminal': 'utility', 'cancel-upgrade-targets': 'utility',
+  'request-trace': 'utility', 'rendered': 'utility', 'reveal-check-terminal': 'utility', 'cancel-upgrade-targets': 'utility',
   'open-advisory': 'utility', 'cancel-upgrade': 'utility', 'cancel-remove': 'utility',
   'configure-verification': 'utility', 'configure-advisory-check': 'utility', 'cancel-remediation': 'utility',
   'cancel-remediation-analysis': 'utility', 'cancel-smart-cleanup-metadata': 'utility', 'cancel-removal-impact': 'utility',
   'cancel-usage-analysis': 'utility', 'open-usage-reference': 'utility', 'show-log': 'utility', 'unhandled-host-message': 'utility',
 } as const satisfies Record<WebviewToHostMessage['type'], ReplyFamily>;
 
-/** Fixed read display budgets; neither stage progress nor reconciliation renews them. */
+/** Read display budgets exclude confirmed waits for a user choice. */
 export const READ_LIFETIMES_MS: Partial<Record<ReplyFamily, number>> = {
   dashboard: 600_000, usage: 600_000, cleanup: 600_000, 'removal-impact': 600_000,
   'upgrade-analysis': 300_000, 'remove-analysis': 300_000, 'remediation-analysis': 300_000,
@@ -1190,6 +1192,8 @@ type WebviewMessagePayload =
    * src/host/usage/usageReferenceStore.ts for the trust boundary.
    */
   | { type: 'open-usage-reference'; usageId: string; referenceIndex: number }
+  /** Bounded request diagnostics from the webview. */
+  | { type: 'request-trace'; trace: RequestTrace }
   /** Shows the Packageawy log from the internal error banner. Carries nothing else. */
   | { type: 'show-log' }
   /** A payload-free report so unrecognized data never reaches the log. */
@@ -1331,6 +1335,7 @@ function isWebviewPayload(value: unknown): boolean {
   if (!isRecord(value)) return false;
 
   const type = value['type'];
+  if (type === 'request-trace') return hasOnlyKeys(value, ['type', 'trace']) && isRequestTrace(value['trace']);
   if (type === 'query-operation-status') return hasOnlyKeys(value, ['type', 'operationId', 'operationKind']) &&
     isNonEmptyString(value['operationId']) && (value['operationKind'] === 'change' || value['operationKind'] === 'read-only');
   if (type === 'inspect-recovery') return hasOnlyKeys(value, ['type', 'id']) && (value['id'] === undefined || isRecoveryHash(value['id']));
@@ -2532,7 +2537,8 @@ export function isRequestContext(value: unknown): value is RequestContext {
     REQUEST_FAMILIES[value['action'] as WebviewToHostMessage['type']] === value['family'];
 }
 function isOperationFacts(value: unknown): value is OperationStatusFacts {
-  return isRecord(value) && hasOnlyKeys(value, ['operationId', 'operationKind', 'outcome', 'admission']) &&
+  return isRecord(value) && hasOnlyKeys(value, ['operationId', 'operationKind', 'outcome', 'admission', 'waitingForUser']) &&
+    (value['waitingForUser'] === undefined || typeof value['waitingForUser'] === 'boolean') &&
     isNonEmptyString(value['operationId']) && (value['admission'] === 'blocked' || value['admission'] === 'allowed') &&
     (value['operationKind'] === 'change' ? ['pending', 'settled', 'rejected-before-writing', 'unknown'].includes(String(value['outcome'])) :
       value['operationKind'] === 'read-only' && ['running', 'answered', 'unknown'].includes(String(value['outcome'])));
@@ -2565,7 +2571,8 @@ function isHostPayload(value: unknown): boolean {
 
   const status = value['status'];
   if (typeof status !== 'string') return false;
-  if (status === 'request-liveness') return hasOnlyKeys(value, ['status', 'sequence']) &&
+  if (status === 'request-liveness') return hasOnlyKeys(value, ['status', 'sequence', 'waitingForUser']) &&
+    (value['waitingForUser'] === undefined || typeof value['waitingForUser'] === 'boolean') &&
     Number.isSafeInteger(value['sequence']) && (value['sequence'] as number) > 0;
   if (status === 'operation-status') {
     const { status: _status, ...facts } = value;

@@ -79,6 +79,17 @@ The soak setting keeps the dashboard open longer to catch results disappearing o
 
 The Extension Host suite also waits for the webview's inbound `rendered` acknowledgement of the ready snapshot on first open and cached reopen. It matches `generatedAt` against the outbound snapshot so host-side rows alone cannot pass the rendering check.
 
+The same command also runs the outside watching suite for npm and pnpm. To run only that suite after building:
+
+```bash
+node scripts/integration/run-outside-watching-tests.mjs --manager=npm
+node scripts/integration/run-outside-watching-tests.mjs --manager=pnpm
+```
+
+The suite creates nested workspace members and a fake home. A loopback HTTPS registry uses a certificate made for each run. It checks registry routing, peer advice, workspace membership, lockfile updates, file watching and config changes during an upgrade.
+
+The VS Code app keeps the real home so macOS can find the login keychain. At the start of the suite, only the extension host gets `HOME` and `USERPROFILE` set to the fake home. The fixture manifests keep temporary names until then to prevent early Packageawy activation. The isolated editor profile disables updates and proxy support in `User/settings.json` and gives task terminals the fake home too.
+
 ## Debugging
 
 - Extension logs and errors show up in the **Debug Console** of the window you launched from.

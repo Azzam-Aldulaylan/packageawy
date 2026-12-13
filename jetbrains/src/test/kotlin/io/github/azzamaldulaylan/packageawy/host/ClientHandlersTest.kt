@@ -43,7 +43,7 @@ class ClientHandlersTest {
         global = StateFile(dir.resolve("global.json"))
         handlers = ClientHandlers(pair.a, host, workspace, global, executor)
         handlers.register()
-        for (method in listOf("files/didChange", "git/didChangeHead", "progress/cancel", "process/didExit")) {
+        for (method in listOf("files/didChange", "git/didChangeHead", "progress/cancel", "process/didExit", "window/promptOpened")) {
             sidecar.onNotification(method) { notifications.add(method to it) }
         }
         pair.start()
@@ -193,6 +193,22 @@ class ClientHandlersTest {
         assertEquals("pick:a|b:Pick", nextEvent())
         host.pickAnswer = 7
         assertNull(call("window/showQuickPick", params))
+    }
+
+    @Test
+    fun `quick pick announces its identity only after the IDE confirms it opened`() {
+        host.holdQuickPick = true
+        host.confirmQuickPick = false
+        val params = mapOf("promptId" to "prompt", "items" to listOf(mapOf("label" to "a")), "options" to mapOf("title" to "", "placeholder" to ""))
+        val future: CompletableFuture<JsonElement?> = sidecar.sendRequest("window/showQuickPick", params)
+        nextEvent()
+        assertNull(notifications.poll())
+        host.quickPickOpened!!.invoke()
+        val (method, value) = notifications.poll(5, TimeUnit.SECONDS)!!
+        assertEquals("window/promptOpened", method)
+        assertEquals("prompt", value!!.asJsonObject["promptId"].asString)
+        sidecar.sendNotification("\$/cancelRequest", mapOf("id" to 1))
+        assertNull(future.get(5, TimeUnit.SECONDS))
     }
 
     @Test

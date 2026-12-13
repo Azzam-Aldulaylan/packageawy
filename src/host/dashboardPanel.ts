@@ -1,3 +1,5 @@
+import { logRequestTrace, safeTraceId } from './requestTrace.js';
+import { traceRequest, shareRequest, joinRequest } from './requestContext.js';
 import { dashboardError } from './dashboardError.js';
 import { isExpectedFsError, isFsError } from './expectedFsError.js';
 /**
@@ -132,7 +134,7 @@ export class DashboardPanel {
   private readonly sink: MessageSink;
   private readonly requests: RequestDelivery = new RequestDelivery(
     () => this.selectedProject === undefined ? 'unselected' : toProjectInfo(this.selectedProject).id,
-    () => this.currentAdmission(), requestHistory, message => this.sink.postMessage(message)
+    () => this.currentAdmission(), requestHistory, message => this.sink.postMessage(message), line => this.platform.log?.(line)
   );
   private readonly integrationTestMode: boolean;
   private readonly createdAt: number;
@@ -563,8 +565,14 @@ export class DashboardPanel {
   private readonly readyRequests = new Map<string, Promise<void>>();
   /** A replay of ready shares its original dispatch and never rotates the live epoch. */
   private handleRequest(message: WebviewToHostMessage): Promise<void> {
+    if (message.type === 'request-trace') {
+      logRequestTrace(message.trace, line => this.platform.log?.(line));
+      return Promise.resolve();
+    }
+    this.requests.trace(this.requests.context(message), 'host-receipt', 'received');
     if (message.type !== 'ready' || message.request === undefined) return this.handleRequestOnce(message);
     const previous = this.readyRequests.get(message.request.id);
+    this.requests.trace(this.requests.context(message), 'ready-dedupe', previous === undefined ? 'miss' : 'hit');
     if (previous !== undefined) return previous;
     const pending = this.handleRequestOnce(message);
     this.readyRequests.set(message.request.id, pending);
@@ -608,7 +616,9 @@ export class DashboardPanel {
         return;
       }
       if (message.type === 'query-operation-status') {
-        this.sink.postMessage({ status: 'operation-status', ...requestHistory.facts(message.operationId, message.operationKind, this.currentAdmission()) });
+        const facts = requestHistory.facts(message.operationId, message.operationKind, this.currentAdmission());
+        traceRequest('status-answer', `${facts.outcome} target=${safeTraceId(message.operationId)} waiting=${facts.waitingForUser === true}`);
+        this.sink.postMessage({ status: 'operation-status', ...facts });
         return;
       }
       try {
@@ -802,7 +812,15 @@ export class DashboardPanel {
     }
   }
 
+  private async traceWait<T>(reason: string, run: () => Promise<T>): Promise<T> {
+    const started = performance.now();
+    traceRequest('wait-enter', reason);
+    try { return await run(); }
+    finally { traceRequest('wait-leave', `${reason} ms=${Math.round(performance.now() - started)}`); }
+  }
+
   private async postWebviewMessage(message: HostToWebviewMessage): Promise<void> {
+    if (message.delivery?.kind === 'reply') this.requests.trace(message.delivery.context, 'reply-sent', message.status);
     const posted = await this.channel.postMessage(message);
     if (posted === false) throw new Error('The webview did not accept the message.');
   }
@@ -887,7 +905,7 @@ export class DashboardPanel {
 
   private async handleReadyMessage(firstReady: boolean): Promise<void> {
     if (firstReady && this.branchChangeCoordinator.hasPending) this.branchChangeCoordinator.mutationReleased();
-    await this.upgradeCoordinator.handleWebviewReady();
+    await this.traceWait('reservation', () => this.upgradeCoordinator.handleWebviewReady());
     if (firstReady && this.startup !== undefined) {
       const startup = this.startup;
       await startup.preparation;
@@ -903,7 +921,7 @@ export class DashboardPanel {
       }
       if (matches && startup.controller !== undefined && this.controller === startup.controller &&
           this.selectedProject?.id === startup.candidate?.id) {
-        await startup.controller.handleStartupReady(this.sink);
+        await this.traceWait('startup-scan', () => startup.controller!.handleStartupReady(this.sink));
         this.requestAutomaticUsageRefresh();
         return;
       }
@@ -920,7 +938,7 @@ export class DashboardPanel {
     const cold = this.controller === undefined;
     const controller = await this.ensureController();
     if (controller === undefined) return;
-    const outcome = cold ? await controller.handleStartupReady(this.sink) : await controller.handleReady(this.sink);
+    const outcome = await this.traceWait(cold ? 'startup-scan' : 'ready-display', () => cold ? controller.handleStartupReady(this.sink) : controller.handleReady(this.sink));
     if (cold && outcome?.status === 'failed' && this.controller === controller) {
       this.clearCurrentProject();
       return;
@@ -1404,7 +1422,7 @@ export class DashboardPanel {
     const scanOutcome = sameProjectReload
       ? await controller.refreshInBackground(this.sink, 'structural', options.strict)
       : await controller.handleRefresh(this.sink, options.strict);
-    const finalOutcome = await displaySettled;
+    const finalOutcome = await this.traceWait('display-settled', () => displaySettled);
     if (readFailure !== undefined) return readFailure;
 
     if (this.disposed || generation !== this.reloadGeneration) return { status: 'superseded' };
@@ -1497,7 +1515,7 @@ export class DashboardPanel {
     if (project === undefined || this.disposed || generation !== this.reloadGeneration) return undefined;
     const readSettled = this.observation.readSettled;
     if (project !== undefined) fireAndForget(controller.refreshInBackground(this.sink, 'structural', true), this.onBackgroundError('background-refresh', false));
-    const finalProject = await readSettled;
+    const finalProject = await this.traceWait('read-settled', () => readSettled);
     if (this.disposed || generation !== this.reloadGeneration) return undefined;
     return finalProject === undefined ? undefined : { project: finalProject, structurallyCurrent };
   }
@@ -1674,10 +1692,10 @@ export class DashboardPanel {
     if (this.controller !== undefined) return this.controller;
     if (this.pending === undefined) {
       if (this.shownDashboardStatus !== undefined) this.sink.postMessage({ status: 'loading' });
-      this.pending = this.createController(strict);
+      this.pending = shareRequest(this.traceWait('controller-creation', () => this.createController(strict)));
     }
     const pending = this.pending;
-    const controller = await pending;
+    const controller = await joinRequest(pending);
     if (this.pending !== pending || this.disposed) return undefined;
     if (controller === undefined) this.pending = undefined;
     return controller;
@@ -1706,7 +1724,7 @@ export class DashboardPanel {
       if (!isCurrent() || initial === undefined) return undefined;
       const controller = this.controller, readSettled = this.observation.readSettled;
       controller?.startStartup(this.sink);
-      const project = await readSettled;
+      const project = await this.traceWait('read-settled', () => readSettled);
       return isCurrent() && project !== undefined ? controller : undefined;
     } catch (cause) {
       if (!isCurrent()) return undefined;
@@ -2183,7 +2201,7 @@ export class DashboardPanel {
         isStillCurrent: () => !this.disposed && !this.backgroundStopped &&
           generation === this.reloadGeneration && candidate === this.selectedProject,
       });
-      await displaySettled;
+      await this.traceWait('display-settled', () => displaySettled);
     } catch (cause) { failed(cause); return; }
     if (this.disposed || readFailed || !outcome.applied) return;
 

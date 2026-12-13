@@ -222,7 +222,10 @@ class ClientHandlers(
                 matchOnDescription = options.optBool("matchOnDescription"),
                 matchOnDetail = options.optBool("matchOnDetail"),
             )
-            host.showQuickPick(items, settings, cancel).thenApply { index ->
+            val promptId = p.optString("promptId")
+            host.showQuickPick(items, settings, cancel) {
+                if (promptId != null) connection.sendNotification("window/promptOpened", mapOf("promptId" to promptId))
+            }.thenApply { index ->
                 index?.takeIf { it in items.indices }?.let(::JsonPrimitive)
             }
         }
