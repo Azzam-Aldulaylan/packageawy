@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ReactElement } from 'react';
 import type { RecoveryChoice, RecoveryPresentation, WebviewToHostMessage } from '../../../src/host/webviewProtocol.js';
-import { undoLabel, RECOVERY_MESSAGES } from '../../../src/host/recoveryCopy.js';
+import { recoveryActionLabel, undoLabel, RECOVERY_MESSAGES } from '../../../src/host/recoveryCopy.js';
 
 /** Choices belong to this visible review only. Reopening never replays an action. */
 export function RecoveryScreen({ recovery, send, close, changesBlocked = false, discoveryUnavailable = null }: {
@@ -18,8 +18,7 @@ export function RecoveryScreen({ recovery, send, close, changesBlocked = false, 
   const isUndo = undoTitle !== null || recovery.undoOperation !== undefined;
   const defaults = (): RecoveryChoice[] => recovery.files.map(file => ({ id: file.id, current: file.current, action: isUndo ? 'restore' : 'keep', approveDeletion: false }));
   const [stopped, setStopped] = useState(false);
-  const [discard, setDiscard] = useState(false);
-  const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const [deletion, setDeletion] = useState<{ recovery: RecoveryPresentation; discardIncomplete: boolean; approved: boolean } | null>(null);
   const [pending, setPending] = useState('');
   useEffect(() => {
     if (discoveryUnavailable !== null) setPending('');
@@ -34,15 +33,7 @@ export function RecoveryScreen({ recovery, send, close, changesBlocked = false, 
     awaitingResult.current = false;
   }, [recovery]);
   useEffect(() => {
-    if (confirmDiscard) {
-      discardHeading.current?.focus();
-      return () => discardButton.current?.focus();
-    }
-  }, [confirmDiscard]);
-  useEffect(() => {
     setPending('');
-    setConfirmDiscard(false);
-    setDiscard(false);
     setChoices(recovery.files.map(file => ({ id: file.id, current: file.current, action: isUndo ? 'restore' : 'keep', approveDeletion: false })));
   }, [recovery, isUndo]);
   const request = (message: WebviewToHostMessage, feedback: string): void => {
@@ -57,16 +48,35 @@ export function RecoveryScreen({ recovery, send, close, changesBlocked = false, 
   const matchesBackup = recovery.files.length > 0 && recovery.files.every(file => file.current === file.backup);
   const restored = recovery.files.filter(file => file.progress === 'restored' && file.current === file.backup);
   const canFinish = completed && matchesBackup && recovery.canDismiss;
+  const discardIncomplete = !canFinish;
+  const confirmation = deletion?.recovery === recovery && deletion.discardIncomplete === discardIncomplete ? deletion : null;
+  if (deletion !== confirmation) setDeletion(null);
+  const confirmDiscard = confirmation !== null;
+  const openDeletionConfirmation = (): void => setDeletion({ recovery, discardIncomplete, approved: false });
+  useEffect(() => {
+    if (confirmDiscard) {
+      discardHeading.current?.focus();
+      return () => discardButton.current?.focus();
+    }
+  }, [confirmDiscard]);
+  const restoredRollback = recovery.restoredRollback === true;
   const needsApproval = (selected: RecoveryChoice[]): boolean => selected.some(choice => choice.action === 'restore' && recovery.files.some(file => file.id === choice.id && !file.existed) && !choice.approveDeletion);
   const allRestores = choices.map(choice => ({ ...choice, action: 'restore' as const }));
   const change = ({ cleanup: 'cleanup', removal: 'removal', upgrade: 'upgrade', remediation: 'transitive fix' })[recovery.undoOperation ?? 'cleanup'];
-  const reinstallMessage = ({
+  const reinstallMessage = recovery.reinstall === undefined ? null : ({
     'not-run': 'Reinstall did not run. Run your package manager install command before using the project.',
     skipped: 'Reinstall was skipped. Run your package manager install command before using the project.',
     succeeded: 'Reinstall completed. You can check the project now.',
     failed: 'Reinstall failed. Run your package manager install command before using the project.',
     unknown: 'The reinstall result is unknown. Stop any running install and check the project before continuing.',
-  })[recovery.reinstall ?? 'not-run'];
+  })[recovery.reinstall];
+  const deletionConfirmation = confirmation !== null ? <>
+    <h3 ref={discardHeading} tabIndex={-1}>Delete this backup?</h3>
+    <p>You will lose the saved files and any files moved aside during restore.</p>
+    <label><input type="checkbox" checked={confirmation.approved} disabled={busy} onChange={event => setDeletion({ ...confirmation, approved: event.target.checked })} />I understand that I will lose this backup.</label>
+    <button type="button" className="button button--secondary" disabled={busy} onClick={() => setDeletion(null)}>Cancel deletion</button>
+    <button type="button" className="button button--secondary" disabled={!confirmation.approved || busy || changesBlocked} onClick={() => request({ type: 'dismiss-recovery', stopped: true, discardIncomplete: confirmation.discardIncomplete }, canFinish ? 'Deleting the backup...' : 'Deleting the backup without restoring...')}>{canFinish ? 'Delete backup and resume changes' : 'Confirm delete backup'}</button>
+  </> : null;
   if (recovery.state === 'foreign') return (
     <section className="recovery" aria-labelledby="recovery-title">
       <header className="recovery__heading">
@@ -79,14 +89,15 @@ export function RecoveryScreen({ recovery, send, close, changesBlocked = false, 
   return (
     <section className="recovery" aria-labelledby="recovery-title" aria-busy={busy}>
       <header className="recovery__heading">
-        <h1 id="recovery-title" tabIndex={-1} ref={headingRef}>{completed ? (matchesBackup && restored.length > 0 ? 'Dependency files restored' : restored.length > 0 ? 'Some files restored' : 'No files restored') : undoTitle ?? 'Dependency recovery'}</h1>
+        <h1 id="recovery-title" tabIndex={-1} ref={headingRef}>{completed ? (restoredRollback || (matchesBackup && restored.length > 0) ? 'Dependency files restored' : restored.length > 0 ? 'Some files restored' : 'No files restored') : undoTitle ?? 'Dependency recovery'}</h1>
       </header>
       {completed ? (
         <div className="recovery__result">
           <p>{matchesBackup ? 'The dependency files match the backup.' : 'Files kept as current still contain the change.'}</p>
           <ul>{recovery.files.map(file => <li key={file.id}>{file.path}: {file.current === file.backup ? (file.existed ? 'Matches backup' : 'Removed to match backup') : 'Current file kept'}</li>)}</ul>
-          <p>{reinstallMessage}</p>
-          <p>{canFinish ? 'Finish undo to delete the backup and allow dependency changes again.' : 'Keep the backup for later or delete it separately after reviewing the files.'}</p>
+          {recovery.displacedDirectory === undefined ? null : <p>Files moved aside during rollback are saved in <code>{recovery.displacedDirectory}</code>. You can inspect or copy them before deleting the backup.</p>}
+          {reinstallMessage === null ? null : <p>{reinstallMessage}</p>}
+          {restoredRollback ? null : <p>{canFinish ? 'Finish undo to delete the backup and allow dependency changes again.' : 'Keep the backup for later or delete it separately after reviewing the files.'}</p>}
         </div>
       ) : <>
         <p>{isUndo ? 'Restore the backed up dependency files to undo this change.' : 'Packageawy saved a backup of your dependency files before the change. Choose what to keep for each file.'}</p>
@@ -97,7 +108,7 @@ export function RecoveryScreen({ recovery, send, close, changesBlocked = false, 
       {!completed ? <p className="recovery__warning">{RECOVERY_MESSAGES.warning}</p> : null}
       <details className="recovery__contents">
         <summary>View backup</summary>
-        <p>Viewing the backup does not restore files. Use the restore action below.</p>
+        <p>{restoredRollback ? 'Compare the saved files with the current dependency files.' : 'Viewing the backup does not restore files. Use the restore action below.'}</p>
         {recovery.files.map(file => {
           const choice = choices.find(entry => entry.id === file.id);
           return (
@@ -135,10 +146,10 @@ export function RecoveryScreen({ recovery, send, close, changesBlocked = false, 
         ) : null}
         {canStart ? (
           <div className="recovery__action">
-            <h3>Review file choices</h3>
+            <h3>{restoredRollback ? 'Open the backup' : 'Review file choices'}</h3>
             <p>Confirm that other commands have stopped before opening the backup.</p>
             <label><input type="checkbox" checked={stopped} disabled={busy || changesBlocked} onChange={event => setStopped(event.target.checked)} />{RECOVERY_MESSAGES.stop}</label>
-            <button type="button" className="button button--primary" disabled={!stopped || busy || changesBlocked} onClick={() => request({ type: 'start-recovery', stopped: true, claim: recovery.claim }, 'Opening the backup...')}>{recovery.state === 'undo-available' ? 'Review backup' : 'Start recovery'}</button>
+            <button type="button" className="button button--primary" disabled={!stopped || busy || changesBlocked} onClick={() => request({ type: 'start-recovery', stopped: true, claim: recovery.claim }, 'Opening the backup...')}>{recovery.state === 'undo-available' ? 'Review backup' : recoveryActionLabel(restoredRollback)}</button>
           </div>
         ) : null}
         {canReview ? <>
@@ -153,7 +164,11 @@ export function RecoveryScreen({ recovery, send, close, changesBlocked = false, 
             <button type="button" className={`button button--${isUndo ? 'secondary' : 'primary'}`} disabled={busy || confirmDiscard || needsApproval(choices)} onClick={() => request({ type: 'apply-recovery', choices }, 'Applying file choices. Waiting for any reinstall choice and result...')}>Apply file choices</button>
           </div>
         </> : null}
-        {canFinish ? <div className="recovery__action">
+        {canFinish && restoredRollback ? <div className="recovery__action">
+          <h3>Delete saved backup</h3>
+          {deletionConfirmation}
+          <button type="button" ref={discardButton} className="button button--primary" disabled={busy || confirmDiscard || changesBlocked} onClick={openDeletionConfirmation}>Delete backup</button>
+        </div> : canFinish ? <div className="recovery__action">
           <h3>Finish undo</h3>
           <p>The files match the backup. Delete the backup to allow dependency changes again.</p>
           <button type="button" className="button button--primary" disabled={busy || changesBlocked} onClick={() => request({ type: 'dismiss-recovery', stopped: true, discardIncomplete: false }, 'Deleting the backup...')}>Finish undo</button>
@@ -161,14 +176,8 @@ export function RecoveryScreen({ recovery, send, close, changesBlocked = false, 
         {!canFinish && (recovery.canDismiss || canReview) ? <div className="recovery__action">
           <h3>Delete backup without restoring</h3>
           <p>The {change} will stay for files you did not restore. Deleting the backup cannot be undone.</p>
-          {confirmDiscard ? <>
-            <h3 ref={discardHeading} tabIndex={-1}>Delete this backup?</h3>
-            <p>You will lose the saved files and any files moved aside during restore.</p>
-            <label><input type="checkbox" checked={discard} disabled={busy} onChange={event => setDiscard(event.target.checked)} />I understand that I will lose this backup.</label>
-            <button type="button" className="button button--secondary" disabled={busy} onClick={() => { setConfirmDiscard(false); setDiscard(false); }}>Cancel deletion</button>
-            <button type="button" className="button button--secondary" disabled={!discard || busy || changesBlocked} onClick={() => request({ type: 'dismiss-recovery', stopped: true, discardIncomplete: true }, 'Deleting the backup without restoring...')}>Confirm delete backup</button>
-          </> : null}
-          <button type="button" ref={discardButton} className="button button--secondary" disabled={busy || confirmDiscard || changesBlocked} onClick={() => setConfirmDiscard(true)}>Delete backup without restoring</button>
+          {deletionConfirmation}
+          <button type="button" ref={discardButton} className="button button--secondary" disabled={busy || confirmDiscard || changesBlocked} onClick={openDeletionConfirmation}>Delete backup without restoring</button>
         </div> : null}
         <div className="recovery__action">
           <h3>Decide later</h3>

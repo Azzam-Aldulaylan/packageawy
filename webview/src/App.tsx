@@ -64,7 +64,7 @@ import type { UpgradeAnalysisSections } from '../../src/host/upgradeAnalysisSect
 import { applyPartialSection, markPhaseLoading, WAITING_UPGRADE_ANALYSIS_SECTIONS } from '../../src/host/upgradeAnalysisSections.js';
 import { DependencyChangeContext, DependencyChangeStatus } from './components/DependencyChangeStatus.js';
 import { dependencyChangesBlocked, isUnknownChangeMessage } from '../../src/host/dependencyChangePresentation.js';
-import { keptChangeLabel, undoLabel, RECOVERY_MESSAGES } from '../../src/host/recoveryCopy.js';
+import { keptChangeLabel, recoveryActionLabel, undoLabel, RECOVERY_MESSAGES } from '../../src/host/recoveryCopy.js';
 import { UndoBackupContext, UndoChangeFeedback } from './components/UndoChangeButton.js';
 import { RecoveryScreen } from './components/RecoveryScreen.js';
 import { DashboardToolbar } from './components/DashboardToolbar.js';
@@ -2828,7 +2828,7 @@ export function App(): ReactElement {
   }
 
   return (
-    <DependencyChangeContext.Provider value={{ task: dependencyTask, blocked: recoveryBlocked, protocolMismatch, displayUnavailable: displayBlocked, message: recovery?.message ?? RECOVERY_MESSAGES.blocked, retryDiscovery: recovery?.state === 'discovery-error', foreignBackup: recovery?.state === 'foreign', openRecovery: () => { if (recovery?.state !== 'discovery-error') setRecoveryOpen(true); vscode.postMessage({ type: 'inspect-recovery' }); } }}>
+    <DependencyChangeContext.Provider value={{ task: dependencyTask, blocked: recoveryBlocked, protocolMismatch, displayUnavailable: displayBlocked, message: recovery?.message ?? RECOVERY_MESSAGES.blocked, retryDiscovery: recovery?.state === 'discovery-error', foreignBackup: recovery?.state === 'foreign', restoredRollback: recovery?.restoredRollback === true, openRecovery: () => { if (recovery?.state !== 'discovery-error') setRecoveryOpen(true); vscode.postMessage({ type: 'inspect-recovery' }); } }}>
     <ChangeResultContext.Provider value={{ analyze: refresh, analyzeDisabled: actionsDisabled, reveal: commandId => vscode.postMessage({ type: 'reveal-check-terminal', commandId }), terminals: checkTerminals }}>
     <UndoBackupContext.Provider value={{ entries: cleanupBackups, disabled: actionsDisabled, openingId: openingUndo, error: undoError, review: restoreSmartCleanup }}>
     <UpdateAdvisoryContext.Provider value={data?.availability.advisories === 'off' ? [] : data?.updateAdvisories ?? []}>
@@ -2864,7 +2864,7 @@ export function App(): ReactElement {
           {entry.label}: {RECOVERY_MESSAGES.foreign}
         </StatusBanner>
       ) : (
-        <StatusBanner key={entry.id} tone="warning" action={{ label: 'Start recovery', onClick: () => { setRecovery(null); setRecoveryOpen(true); vscode.postMessage({ type: 'inspect-recovery', id: entry.id }); } }}>
+        <StatusBanner key={entry.id} tone="warning" action={{ label: recoveryActionLabel(entry.classification === 'restored-rollback'), onClick: () => { setRecovery(null); setRecoveryOpen(true); vscode.postMessage({ type: 'inspect-recovery', id: entry.id }); } }}>
           Saved recovery files: {entry.label}
         </StatusBanner>
       )) : null}

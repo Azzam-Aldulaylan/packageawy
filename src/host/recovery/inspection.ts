@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { isExpectedFsError } from '../expectedFsError.js';
 import { createNodeUpgradeTransactionFileAdapter, UpgradeTransactionPathError } from '../nodeUpgradeTransactionFiles.js';
 import { manualReinstallNote, recoveryPackageManager } from '../manualReinstallCopy.js';
@@ -116,7 +117,14 @@ export async function inspectRecovery(target: RecoveryTarget, hooks: StorageHook
   else if (data.outcome === 'kept' && data.phase === 'finished' && data.step === 'completion' && data.claimToken === null && claim === undefined) { view.state = 'undo-available'; view.message = RECOVERY_MESSAGES.undoAvailable; }
   else if (data.outcome === 'completed' || data.outcome === 'rolled-back') { view.state = 'completed'; view.message = RECOVERY_MESSAGES.completed; view.canDismiss = false; }
   }
+  if (view.state === 'completed' && data.outcome === 'rolled-back' &&
+      view.files.length > 0 && view.files.every(file => file.current === file.backup)) {
+    view.restoredRollback = true;
+    view.message = RECOVERY_MESSAGES.restoredRollback;
+    if (data.files.some(file => file.displacedIds.length > 0)) view.displacedDirectory = path.join(storage.folder, 'displaced');
+  }
   if (view.state === 'completed' && (data.step === 'recovery-completion' || data.recoveryReinstall !== undefined)) view.reinstall = data.recoveryReinstall ?? 'not-run';
+  if (data.outcome === 'rolled-back' && !view.restoredRollback) delete view.reinstall;
   if (data.outcome === 'recovery-incomplete' || data.outcome === 'rollback-incomplete') {
     view.message += ` ${manualReinstallNote(recoveryPackageManager(target.allowlistedPaths))}`;
   }

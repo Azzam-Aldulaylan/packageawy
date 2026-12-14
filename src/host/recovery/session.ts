@@ -85,17 +85,20 @@ export class RecoverySession {
       await storage.rmdir('takeover');
       await storage.syncDirectory();
     }
-    view.state = 'open'; view.message = RECOVERY_MESSAGES.open;
-    view.claim = hash(await storage.read('claim.json'));
+    if (!view.restoredRollback) { view.state = 'open'; view.message = RECOVERY_MESSAGES.open; }
+    view.claim = hash(Buffer.from(JSON.stringify(claim)));
     return new RecoverySession(inspection, token);
   }
 
   async presentation(): Promise<RecoveryPresentation> {
     const latest = await inspectRecovery(this.inspection.storage.target, this.inspection.storage.hooks);
     if (this.inspection.storage.publicationFailed || this.outcomeUnknown) return latest.view;
+    const ownsClaim = this.token !== null && latest.view.claim === this.inspection.view.claim;
     if (this.token === null && ['uninitialized', 'removing'].includes(latest.view.state)) {
       latest.view.state = 'open'; latest.view.canDismiss = true;
-    } else if (this.token !== null && latest.view.claim === this.inspection.view.claim) {
+    } else if (ownsClaim && latest.view.restoredRollback) {
+      latest.view.canDismiss = true;
+    } else if (ownsClaim) {
       const outcome = this.inspection.journal?.data.outcome;
       latest.view.canApply = (this.inspection.journal?.data.step !== 'recovery-completion' || outcome === 'recovery-incomplete' ||
         (outcome === 'completed' && latest.view.files.some(file => file.current !== file.backup))) && outcome !== 'removing';
@@ -150,6 +153,7 @@ export class RecoverySession {
     try {
       if (issues.length > 0) throw new RestoreConflictError(`${RECOVERY_MESSAGES.incomplete} ${issues.map(issue => issue.message).join(' ')} ${manualNote}`);
       beginOperation();
+      delete journal.data.recoveryReinstall;
       for (const entry of selected) {
         if (!await check(entry)) throw new RestoreConflictError(`${RECOVERY_MESSAGES.incomplete} Dependency file changed: ${entry.file.backup.path}. ${manualNote}`);
         if (entry.choice.action === 'keep') { entry.file.progress = 'keep'; await journal.save(); }

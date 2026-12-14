@@ -445,6 +445,48 @@ test('an unrecognized entry prevents deleting even recognized entries', async t 
   assert.deepEqual(await fs.readdir(path.join(f.folder, 'backups')), before);
 });
 
+for (const kind of ['completed recovery', 'completed rollback']) {
+  test(`a second window cannot resume rejected backup deletion after a ${kind}`, async t => {
+    const f = await recoveryFixture(t);
+    const journal = await f.prepare();
+    await fs.writeFile(f.lockfile, 'installed');
+    if (kind === 'completed rollback') {
+      await journal.record('rollback', 'intent');
+      assert.equal(await journal.adapter().compareAndSwap(f.lockfile, { exists: true, contents: Buffer.from('installed') },
+        { exists: true, contents: Buffer.from('original lockfile') }), 'restored');
+      assert.equal(await journal.finish('rolled-back'), false);
+    } else {
+      const recovery = await f.open();
+      await recovery.apply(choices(await recovery.presentation(), 'restore'));
+    }
+    const earlierReview = (await f.inspect()).view;
+    assert.equal(earlierReview.state, 'completed');
+    const first = await f.open();
+    const backups = await fs.readdir(path.join(f.folder, 'backups'));
+    const displaced = await fs.readdir(path.join(f.folder, 'displaced'));
+    assert.ok(displaced.length > 0);
+
+    await fs.writeFile(f.lockfile, 'edited before deletion');
+    let second;
+    const { files } = first.inspection.journal;
+    const read = files.read.bind(files);
+    files.read = async candidate => {
+      if (candidate === f.lockfile) {
+        second = RecoverySession.open(f.target, true, earlierReview.claim);
+        await second.catch(() => {});
+      }
+      return read(candidate);
+    };
+    await assert.rejects(first.dismiss(true, false), { message: RECOVERY_MESSAGES.confirmDiscard });
+    assert.ok(second);
+    await assert.rejects(async () => (await second).dismiss(true, true), { message: RECOVERY_MESSAGES.blocked });
+    assert.equal(await f.read('package-lock.json'), 'edited before deletion');
+    assert.deepEqual(await fs.readdir(path.join(f.folder, 'backups')), backups);
+    assert.deepEqual(await fs.readdir(path.join(f.folder, 'displaced')), displaced);
+    assert.equal((await f.inspect()).view.state, 'completed');
+  });
+}
+
 for (const code of ['ENOTEMPTY', 'EEXIST']) test(`final removal retries late claim temporaries after ${code}`, async t => {
   const f = await recoveryFixture(t);
   let attempts = 0;
@@ -791,6 +833,25 @@ for (const fault of ['Error', 'EIO', 'TypeError']) test(`a metadata tail after $
   assert.equal((await f.inspect()).view.state, 'none');
 });
 
+
+test('a takeover after a matching rollback claim is published leaves deletion disabled for the old session', async t => {
+  const f = await recoveryFixture(t);
+  const journal = await f.prepare();
+  await fs.writeFile(f.lockfile, 'installed');
+  await journal.record('rollback', 'intent');
+  assert.equal(await journal.adapter().compareAndSwap(f.lockfile, { exists: true, contents: Buffer.from('installed') }, { exists: true, contents: Buffer.from('original lockfile') }), 'restored');
+  assert.equal(await journal.finish('rolled-back'), false);
+
+  let next;
+  const stale = await f.open({ boundary: async name => {
+    if (name === 'published:journal.json') next = await f.open();
+  } });
+  const staleView = await stale.presentation();
+  assert.equal(staleView.restoredRollback, true);
+  assert.equal(staleView.canDismiss, false);
+  assert.equal(staleView.canApply, false);
+  assert.equal((await next.presentation()).canDismiss, true);
+});
 
 test('a real takeover during a pending dismissal publication fences the stale session', async t => {
   const f = await recoveryFixture(t);
