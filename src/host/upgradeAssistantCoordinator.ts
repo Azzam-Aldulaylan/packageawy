@@ -1119,6 +1119,7 @@ export class UpgradeAssistantCoordinator {
     try {
       const reconciled = await this.offerReinstall(handle.journal, analysisId);
       if (reconciled === 'unknown') { await handle.fail('The reinstall result was not observed.'); return { completion: 'unknown' }; }
+      handle.journal.data.recoveryReinstall = reconciled;
       // A known optional task failure does not change the completed file restore.
       return { completion, reinstall: reconciled };
     } catch {

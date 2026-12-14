@@ -729,11 +729,13 @@ export type ScanProgressStage =
 export interface RecoveryEntry {
   id: string;
   label: string;
-  classification: 'recoverable' | 'foreign';
+  classification: 'recoverable' | 'foreign' | 'restored-rollback';
 }
 
 export interface RecoveryPresentation {
   reinstall?: RecoveryReinstall;
+  restoredRollback?: true;
+  displacedDirectory?: string;
   undoReview?: true;
   undoOperation?: UndoOperation;
   state: 'none' | 'undo-available' | 'discovery-error' | 'foreign' | 'running' | 'blocked' | 'uninitialized' | 'invalid' | 'takeover' | 'open' | 'incomplete' | 'completed' | 'removing';
@@ -2590,7 +2592,7 @@ function isHostPayload(value: unknown): boolean {
   if (status === 'recovery-entries') return hasOnlyKeys(value, ['status', 'entries']) &&
     Array.isArray(value['entries']) && value['entries'].length <= 1000 && value['entries'].every((entry: unknown) =>
       isRecord(entry) && hasOnlyKeys(entry, ['id', 'label', 'classification']) && isRecoveryHash(entry['id']) && typeof entry['label'] === 'string' &&
-      (entry['classification'] === 'recoverable' || entry['classification'] === 'foreign'));
+      (entry['classification'] === 'recoverable' || entry['classification'] === 'foreign' || entry['classification'] === 'restored-rollback'));
   if (status === 'recovery') return hasOnlyKeys(value, ['status', 'recovery']) && isRecoveryPresentation(value['recovery']);
   if (status === 'smart-cleanup-backup') return hasOnlyKeys(value, ['status', 'analysisId', 'outcome']) && isNonEmptyString(value['analysisId']) &&
     (value['outcome'] === 'changed' || value['outcome'] === 'restored' || value['outcome'] === 'resolved' || value['outcome'] === 'unavailable');
@@ -2978,8 +2980,10 @@ function isRecoveryId(value: unknown): value is string {
   return typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(value);
 }
 function isRecoveryPresentation(value: unknown): value is RecoveryPresentation {
-  return isRecord(value) && hasOnlyKeys(value, ['state', 'message', 'claim', 'canDismiss', 'canApply', 'files', 'undoReview', 'undoOperation', 'reinstall']) &&
+  return isRecord(value) && hasOnlyKeys(value, ['state', 'message', 'claim', 'canDismiss', 'canApply', 'files', 'undoReview', 'undoOperation', 'reinstall', 'restoredRollback', 'displacedDirectory']) &&
     (value['reinstall'] === undefined || isRecoveryReinstall(value['reinstall'])) &&
+    (value['restoredRollback'] === undefined || (value['restoredRollback'] === true && value['state'] === 'completed')) &&
+    (value['displacedDirectory'] === undefined || (value['restoredRollback'] === true && isNonEmptyString(value['displacedDirectory']))) &&
     (value['undoReview'] === undefined || value['undoReview'] === true) &&
     (value['undoOperation'] === undefined || isUndoOperation(value['undoOperation'])) &&
     ['none', 'undo-available', 'discovery-error', 'foreign', 'running', 'blocked', 'uninitialized', 'invalid', 'takeover', 'open', 'incomplete', 'completed', 'removing'].includes(value['state'] as string) &&

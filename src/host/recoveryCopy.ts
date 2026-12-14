@@ -12,6 +12,7 @@ export const RECOVERY_MESSAGES = {
   open: 'Review each file. Packageawy stops restoring if it sees that a file changed.',
   incomplete: 'Restoring files is not complete. The backup and files moved aside during restore are kept.',
   completed: 'File choices are complete. Review the result before deleting the backup.',
+  restoredRollback: 'Dependency files restored. Review the saved files and delete the backup to resume dependency changes.',
   confirmDiscard: 'Some files do not match the backup. Keeping the current files and deleting the backup cannot be undone. Confirm this separately to continue.',
   backupDeleted: 'Backup deleted. Dependency changes are available again.',
   unsupported: "This folder's file system does not support Packageawy's recovery safeguards, so changes are unavailable.",
@@ -23,6 +24,9 @@ export const RECOVERY_MESSAGES = {
   warning: 'Check the task terminals in every editor and stop any install or verification command. Close other Packageawy windows and recovery sessions for this project. A running command could change files while they are being restored. Confirm only when no other recovery session is paused during a file change. Packageawy checks ownership and stops if it sees a file changed, but another process could still change a file between a check and a restore. The backup and files moved aside during restore stay until you delete them.',
 } as const;
 
+export function recoveryActionLabel(restoredRollback?: boolean): string {
+  return restoredRollback ? 'Review saved files' : 'Start recovery';
+}
 
 export type UndoOperation = 'cleanup' | 'removal' | 'upgrade' | 'remediation';
 export const isUndoOperation = (value: unknown): value is UndoOperation =>

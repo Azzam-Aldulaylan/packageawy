@@ -1,7 +1,7 @@
 import { createContext, useContext } from 'react';
 import type { ReactElement } from 'react';
 import type { DependencyTaskState } from '../../../src/host/webviewProtocol.js';
-import { RECOVERY_MESSAGES } from '../../../src/host/recoveryCopy.js';
+import { recoveryActionLabel, RECOVERY_MESSAGES } from '../../../src/host/recoveryCopy.js';
 import { StatusBanner } from './StatusBanner.js';
 
 export const DependencyChangeContext = createContext<{
@@ -10,6 +10,7 @@ export const DependencyChangeContext = createContext<{
   message?: string;
   retryDiscovery?: boolean;
   foreignBackup?: boolean;
+  restoredRollback?: boolean;
   protocolMismatch?: boolean;
   displayUnavailable?: boolean;
   openRecovery(): void;
@@ -22,7 +23,7 @@ export function DependencyChangeStatus(): ReactElement | null {
   if (change.protocolMismatch || change.displayUnavailable) return null;
   if (change.blocked) {
     if (change.foreignBackup) return <StatusBanner tone="warning">{change.message ?? RECOVERY_MESSAGES.foreign}</StatusBanner>;
-    return <StatusBanner tone={change.retryDiscovery ? 'error' : 'warning'} action={{ label: change.retryDiscovery ? 'Retry discovery' : 'Start recovery', onClick: change.openRecovery }}>{change.message ?? RECOVERY_MESSAGES.blocked}</StatusBanner>;
+    return <StatusBanner tone={change.retryDiscovery ? 'error' : 'warning'} action={{ label: change.retryDiscovery ? 'Retry discovery' : recoveryActionLabel(change.restoredRollback), onClick: change.openRecovery }}>{change.message ?? RECOVERY_MESSAGES.blocked}</StatusBanner>;
   }
   if (change.task !== 'still-running') return null;
   return <StatusBanner tone="info">{RECOVERY_MESSAGES.stillRunning}</StatusBanner>;

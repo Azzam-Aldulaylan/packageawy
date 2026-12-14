@@ -7,6 +7,8 @@ import path from 'node:path';
 import { runUpgradeTransaction } from '../out/host/upgradeTransaction.js';
 import { recoveryFixture, choices } from './helpers/recovery.mjs';
 import { RECOVERY_MESSAGES } from '../out/host/recovery/model.js';
+import { inspectRecovery } from '../out/host/recovery/inspection.js';
+import { isHostToWebviewMessage } from '../out/host/webviewProtocol.js';
 import { makeCoordinator, makeProject, review } from './helpers/removal-project.mjs';
 
 async function fileIdentity(file) {
@@ -190,6 +192,36 @@ for (const accept of [false, true]) test(`removal rollback ${accept ? 'runs' : '
   assert.deepEqual(f.commands, accept ? ['install', 'ci'] : ['install']);
   assert.equal(f.coordinator.reservation.held.state, 'retained');
   assert.equal(f.messages.findLast(message => message.status === 'remove-result').result.outcome, 'rolled-back');
+  const { storage } = f.coordinator.reservation.held.journal;
+  const saved = await inspectRecovery(storage.target);
+  assert.equal(saved.view.message, 'Dependency files restored. Review the saved files and delete the backup to resume dependency changes.');
+  assert.equal(saved.view.restoredRollback, true);
+  assert.equal(saved.view.reinstall, accept ? 'succeeded' : 'skipped');
+  assert.equal(saved.view.canDismiss, false);
+  assert.ok((await fs.readdir(path.join(storage.folder, 'displaced'))).length > 0);
+
+  await f.coordinator.recovery.start(true, saved.view.claim);
+  const reviewView = f.messages.at(-1).recovery;
+  assert.equal(reviewView.restoredRollback, true);
+  assert.equal(reviewView.displacedDirectory, path.join(storage.folder, 'displaced'));
+  assert.equal(isHostToWebviewMessage(f.messages.at(-1)), true);
+  assert.equal(reviewView.canApply, false);
+  assert.equal(reviewView.canDismiss, true);
+
+  const restored = await fs.readFile(project.lockfilePath);
+  await fs.writeFile(project.lockfilePath, 'edited after rollback');
+  const edited = await inspectRecovery(storage.target);
+  assert.equal(edited.view.restoredRollback, undefined);
+  assert.equal(edited.view.message, 'File choices are complete. Review the result before deleting the backup.');
+  await f.coordinator.recovery.dismiss(true, false);
+  assert.equal(f.messages.at(-1).recovery.message, RECOVERY_MESSAGES.confirmDiscard);
+  assert.equal(f.messages.at(-1).recovery.canApply, true);
+  assert.equal(await fs.readFile(project.lockfilePath, 'utf8'), 'edited after rollback');
+  assert.equal((await inspectRecovery(storage.target)).view.state, 'completed');
+
+  await fs.writeFile(project.lockfilePath, restored);
+  await f.coordinator.recovery.dismiss(true, false);
+  assert.equal((await inspectRecovery(storage.target)).view.state, 'none');
 });
 
 test('removal rollback with a pre-check conflict never offers reinstall', async t => {
