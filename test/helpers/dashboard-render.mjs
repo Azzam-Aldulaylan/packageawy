@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import { build } from 'esbuild';
 import { JSDOM } from 'jsdom';
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 
-const bundle = await build({ stdin: { contents: "export { App } from './webview/src/App.tsx';", resolveDir: process.cwd() },
+const bundle = await build({ stdin: { contents: "export { App } from './webview/src/App.tsx';", resolveDir: fileURLToPath(new URL('../..', import.meta.url)) },
   bundle: true, write: false, platform: 'node', format: 'cjs', jsx: 'automatic', packages: 'external' });
 const module = { exports: {} };
 const previousApi = Object.getOwnPropertyDescriptor(globalThis, 'acquireVsCodeApi');
@@ -57,5 +58,6 @@ export function dashboardRender(t) {
       return buttons.every(button => button.disabled);
     },
     text: () => dom.window.document.body.textContent,
+    dialogText: () => dom.window.document.querySelector('[role="dialog"]')?.textContent,
   };
 }

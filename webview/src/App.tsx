@@ -462,9 +462,19 @@ export function App(): ReactElement {
   const [upgradeResult, setUpgradeResult] = useState<UpgradeResultPresentation | null>(null);
   const upgradeResultRef = useRef<UpgradeResultPresentation | null>(null);
   const upgradeResultProjectKeyRef = useRef<string | null>(null);
+  const upgradeResultRowRef = useRef<PackageRow | undefined>(undefined);
   const [upgradeEnrichment, setUpgradeEnrichment] = useState<UpgradeEnrichmentUiState | null>(null);
   const upgradeEnrichmentRef = useRef<UpgradeEnrichmentUiState | null>(null);
   const pendingEnrichmentDashboardMessageRef = useRef<HostToWebviewMessage | null>(null);
+  const clearUpgradeResult = useCallback(() => {
+    upgradeResultRef.current = null;
+    upgradeResultProjectKeyRef.current = null;
+    upgradeResultRowRef.current = undefined;
+    setUpgradeResult(null);
+    upgradeEnrichmentRef.current = null;
+    setUpgradeEnrichment(null);
+    pendingEnrichmentDashboardMessageRef.current = null;
+  }, []);
   const [usageByPackage, setUsageByPackage] = useState<ReadonlyMap<string, UsageRequestState>>(() => new Map());
   const usageSessionPrefix = useRef(`${Date.now()}-${Math.random()}`);
   const usageSessionSequence = useRef(0);
@@ -684,22 +694,22 @@ export function App(): ReactElement {
             openingUndoRef.current = null;
             setOpeningUndo(null);
           }
-          if (incoming.outcome === 'changed') {
-            // A restore can partially write before it stops. Drop the original
-            // result immediately rather than presenting its old success again.
-            if (upgradeResultRef.current?.undoId === incoming.analysisId) {
-              upgradeResultRef.current = null;
-              upgradeResultProjectKeyRef.current = null;
-              setUpgradeResult(null);
-              upgradeEnrichmentRef.current = null;
-              setUpgradeEnrichment(null);
+          // A restore can write partially. The outcome also identifies a
+          // backup the host has removed or can no longer open.
+          const upgrade = upgradeResultRef.current;
+          if (upgrade?.undoId === incoming.analysisId) {
+            clearUpgradeResult();
+            if (manageRowRef.current === upgrade.package && manageRemovalRef.current === null &&
+                !dashboardDataRef.current?.rows.some(row => row.name === upgrade.package)) {
+              manageRowRef.current = null;
+              setManageRow(null);
             }
-            setStandaloneRemoval(previous => previous !== null && 'result' in previous && previous.result.undoId === incoming.analysisId ? null : previous);
-            const removal = manageRemovalRef.current;
-            if (removal?.phase === 'result' && removal.result?.undoId === incoming.analysisId) setManageRemoval(null);
-            setRemediationByPackage(previous => new Map([...previous].filter(([, state]) =>
-              state.phase !== 'result' || state.result.undoId !== incoming.analysisId)));
           }
+          setStandaloneRemoval(previous => previous !== null && 'result' in previous && previous.result.undoId === incoming.analysisId ? null : previous);
+          const removal = manageRemovalRef.current;
+          if (removal?.phase === 'result' && removal.result?.undoId === incoming.analysisId) setManageRemoval(null);
+          setRemediationByPackage(previous => new Map([...previous].filter(([, state]) =>
+            state.phase !== 'result' || state.result.undoId !== incoming.analysisId)));
           dispatchSmartCleanup({ type: 'backup-updated', analysisId: incoming.analysisId, outcome: incoming.outcome });
           return;
         }
@@ -797,6 +807,7 @@ export function App(): ReactElement {
 
         case 'upgrade-result': {
           upgradeResultProjectKeyRef.current = dashboardDataRef.current === null ? null : smartCleanupProjectKey(dashboardDataRef.current);
+          upgradeResultRowRef.current = dashboardDataRef.current?.rows.find(row => row.name === incoming.result.package);
           const enrichment = beginUpgradeEnrichment(incoming.result);
           upgradeEnrichmentRef.current = enrichment;
           setUpgradeEnrichment(enrichment);
@@ -1562,11 +1573,11 @@ export function App(): ReactElement {
           const reviewEffect = upgradeReviewDashboardEffect(activeUpgradeRef.current, dashboardDataRef.current, incoming);
           let nextMessage = incoming;
           if ('data' in incoming) {
-            // Forget the Manage dialog when its package left this snapshot or
-            // the project changed. Otherwise a later snapshot that lists the
-            // package again (files reset outside VS Code) would reopen it.
+            // Keep Manage open for a result even if its package leaves the table.
             const previousData = dashboardDataRef.current;
-            const projectChanged = previousData !== null && smartCleanupProjectKey(previousData) !== smartCleanupProjectKey(incoming.data);
+            const previousProjectKey = previousData === null ? null : smartCleanupProjectKey(previousData);
+            const projectKey = smartCleanupProjectKey(incoming.data);
+            const projectChanged = previousProjectKey !== null && previousProjectKey !== projectKey;
             if (projectChanged) {
               usageAttempts.current.clear();
               usageDialogSession.current = null;
@@ -1575,26 +1586,22 @@ export function App(): ReactElement {
               setRemediationByPackage(new Map());
               setCheckTerminals(new Map());
             }
-            if (projectChanged || (upgradeResultProjectKeyRef.current !== null && upgradeResultProjectKeyRef.current !== smartCleanupProjectKey(incoming.data))) {
-              upgradeResultRef.current = null;
-              upgradeResultProjectKeyRef.current = null;
-              setUpgradeResult(null);
-              upgradeEnrichmentRef.current = null;
-              setUpgradeEnrichment(null);
-              pendingEnrichmentDashboardMessageRef.current = null;
+            if (projectChanged || (upgradeResultProjectKeyRef.current !== null && upgradeResultProjectKeyRef.current !== projectKey)) {
+              clearUpgradeResult();
               setUpgradeOrigin(null);
             }
             const rememberedManageRow = manageRowRef.current;
-            const removalHold = manageRemovalAfterSnapshot(manageRemovalRef.current, smartCleanupProjectKey(incoming.data));
+            const removalHold = manageRemovalAfterSnapshot(manageRemovalRef.current, projectKey);
             if (removalHold !== manageRemovalRef.current) setManageRemoval(removalHold);
+            const heldUpgradePackage = upgradeResultRowRef.current?.name === rememberedManageRow ? rememberedManageRow : null;
             if (
               rememberedManageRow !== null &&
               manageRowAfterSnapshot(
                 rememberedManageRow,
-                previousData === null ? null : smartCleanupProjectKey(previousData),
-                smartCleanupProjectKey(incoming.data),
+                previousProjectKey,
+                projectKey,
                 incoming.data.rows.map((row) => row.name),
-                manageRemovalHeldPackage(removalHold)
+                heldUpgradePackage ?? manageRemovalHeldPackage(removalHold)
               ) === null
             ) {
               setManageRemoval(null);
@@ -1622,13 +1629,9 @@ export function App(): ReactElement {
           if (pendingUpgradeResult !== null && 'data' in incoming) {
             const enrichment = upgradeEnrichmentRef.current;
             if (completedDashboardSnapshotAbandonsUpgradeEnrichment(enrichment, incoming.status)) {
-              // A full authoritative reload completed after the targeted refresh
-              // had already failed/cancelled/been superseded. Abandon the old
-              // targeted result instead of calling it successful. This snapshot
-              // now owns the UI and its availability flags remain honest.
-              upgradeResultRef.current = null;
-              upgradeResultProjectKeyRef.current = null;
-              setUpgradeResult(null);
+              // The completed reload replaces the targeted refresh's data
+              // and availability flags. The operation result still describes
+              // the completed change.
               upgradeEnrichmentRef.current = null;
               setUpgradeEnrichment(null);
               pendingEnrichmentDashboardMessageRef.current = null;
@@ -1643,16 +1646,6 @@ export function App(): ReactElement {
                 status: 'stale',
                 data: applyUpgradeResultLocalFacts(incoming.data, pendingUpgradeResult),
               };
-            } else if (incoming.status === 'stale') {
-              // A later structural/manual revalidation supersedes the retained
-              // completion card. Time-only refreshes do not emit stale, so the
-              // result survives its enrichment replacement.
-              upgradeResultRef.current = null;
-              upgradeResultProjectKeyRef.current = null;
-              setUpgradeResult(null);
-              upgradeEnrichmentRef.current = null;
-              setUpgradeEnrichment(null);
-              pendingEnrichmentDashboardMessageRef.current = null;
             }
           }
           if (reviewEffect === 'reset') {
@@ -1709,16 +1702,14 @@ export function App(): ReactElement {
           // Cache-age-only timer refreshes deliberately stay `ready`. Closing
           // the Manage dependency modal or
           // snapping it back to Overview on every one of those would fight the
-          // user out of a tab they're actively reading. The modal already
-          // self-heals if its row genuinely disappears from the new data. See
-          // the `row === undefined` check around ManageDependencyModal below.
+          // user out of a tab they're actively reading.
           // Usage-analysis results and unused findings are relative to the rows
           // a scan just replaced, never carried forward as if they still
           // describe the current dependency set. `cleanupState` itself is left
           // alone: a running "Analyze cleanup" scan is independent host-side
           // work this message doesn't affect. Host-owned usage replacements
           // also keep waiting across a same-project dependency reload.
-          if (pendingUpgradeResult === null) setUsageByPackage(previous => new Map(
+          if (!shouldQuarantineUpgradeDerivedData(upgradeEnrichmentRef.current)) setUsageByPackage(previous => new Map(
             [...previous].filter(([packageName, state]) => state.phase === 'analyzing' && usageAttempts.current.get(packageName)?.replacement === true)
           ));
           setCleanupFindings([]);
@@ -1815,11 +1806,9 @@ export function App(): ReactElement {
     dismissUndoOpening();
     pendingRequests.retireWhere(read => read.context.family === 'enrichment');
     setUnavailableReads([]);
-    upgradeResultRef.current = null;
-    upgradeResultProjectKeyRef.current = null;
-    setUpgradeResult(null);
+    clearUpgradeResult();
     setUpgradeOrigin(null);
-  }, [dismissUndoOpening]);
+  }, [clearUpgradeResult, dismissUndoOpening]);
 
   const changeProject = useCallback(() => {
     pendingRequests.clear();
@@ -1843,12 +1832,7 @@ export function App(): ReactElement {
     upgradeRequestOwnersRef.current.set(requestId, { origin: 'manage-dependency', packageName, dismissed: false });
     activeUpgradeRef.current = packageName;
     analysisIdRef.current = null;
-    upgradeResultRef.current = null;
-    upgradeResultProjectKeyRef.current = null;
-    setUpgradeResult(null);
-    upgradeEnrichmentRef.current = null;
-    setUpgradeEnrichment(null);
-    pendingEnrichmentDashboardMessageRef.current = null;
+    clearUpgradeResult();
     activeRequestIdRef.current = requestId;
     setActiveUpgrade(packageName);
     setActiveTarget(target);
@@ -1861,7 +1845,7 @@ export function App(): ReactElement {
     setUpgradeError(null);
     setUpgradeOrigin('manage-dependency');
     vscode.postMessage({ type: 'upgrade', package: packageName, target, requestId });
-  }, []);
+  }, [clearUpgradeResult]);
 
   const requestBulkUpgrade = useCallback((changes: readonly BulkUpgradeCandidate[]) => {
     const first = changes[0];
@@ -1870,12 +1854,7 @@ export function App(): ReactElement {
     upgradeRequestOwnersRef.current.set(requestId, { origin: 'dashboard', packageName: first.packageName, dismissed: false });
     activeUpgradeRef.current = first.packageName;
     analysisIdRef.current = null;
-    upgradeResultRef.current = null;
-    upgradeResultProjectKeyRef.current = null;
-    setUpgradeResult(null);
-    upgradeEnrichmentRef.current = null;
-    setUpgradeEnrichment(null);
-    pendingEnrichmentDashboardMessageRef.current = null;
+    clearUpgradeResult();
     activeRequestIdRef.current = requestId;
     setActiveUpgrade(first.packageName);
     setActiveTarget(first.targetVersion);
@@ -1892,7 +1871,7 @@ export function App(): ReactElement {
       changes: changes.map((change) => ({ package: change.packageName, target: change.targetVersion })),
       requestId,
     });
-  }, []);
+  }, [clearUpgradeResult]);
 
   const requestConfirmUpgrade = useCallback((securityAcknowledged = false) => {
     if (analysis === null) return;
@@ -2192,21 +2171,14 @@ export function App(): ReactElement {
   const openManage = useCallback((packageName: string) => {
     pendingRequests.retireWhere(read => ['usage', 'upgrade-targets', 'upgrade-analysis', 'remediation-analysis', 'enrichment'].includes(read.context.family));
     setUnavailableReads([]);
-    if (upgradeResultRef.current?.package !== packageName) {
-      upgradeResultRef.current = null;
-      upgradeResultProjectKeyRef.current = null;
-      setUpgradeResult(null);
-      upgradeEnrichmentRef.current = null;
-      setUpgradeEnrichment(null);
-      pendingEnrichmentDashboardMessageRef.current = null;
-    }
+    if (upgradeResultRef.current?.package !== packageName) clearUpgradeResult();
     usageDialogSession.current = `${usageSessionPrefix.current}-${++usageSessionSequence.current}`;
     usageAttempts.current.clear();
     manageRowRef.current = packageName;
     setManageRow(packageName);
     setManageTab('overview');
     if (manageRemovalRef.current?.phase !== 'running') setManageRemoval(null);
-  }, [setManageRemoval]);
+  }, [clearUpgradeResult, setManageRemoval]);
 
   // Each Manage opening binds usage to its dialog session. During that session only a
   // missing entry retries (after a snapshot settles), never progress or errors.
@@ -2332,12 +2304,7 @@ export function App(): ReactElement {
     manageRowRef.current = null;
     setManageRow(null);
     setManageRemoval(null);
-    upgradeResultRef.current = null;
-    upgradeResultProjectKeyRef.current = null;
-    setUpgradeResult(null);
-    upgradeEnrichmentRef.current = null;
-    setUpgradeEnrichment(null);
-    pendingEnrichmentDashboardMessageRef.current = null;
+    clearUpgradeResult();
     setManageTab('overview');
     activeTargetRequestIdRef.current = null;
     setUpgradeTargetState({ phase: 'idle' });
@@ -2354,6 +2321,7 @@ export function App(): ReactElement {
     }
   }, [
     beginSmartCleanupReview,
+    clearUpgradeResult,
     dismissUndoOpening,
     dismissRemediationResult,
     removalImpact,
@@ -2404,6 +2372,8 @@ export function App(): ReactElement {
   // No message yet is the same user-visible state as an explicit loading one.
   const loading = message === undefined || message.status === 'loading';
   const data = message !== undefined && 'data' in message ? message.data : undefined;
+  const heldUpgradeRow = upgradeResult !== null && upgradeResult.package === manageRow ? upgradeResultRowRef.current : undefined;
+  const manageData = data ?? (heldUpgradeRow === undefined ? undefined : dashboardDataRef.current ?? undefined);
   useEffect(() => { setUnavailableReads([]); }, [data?.project.id]);
   const coreDataIncomplete =
     data !== undefined &&
@@ -3016,15 +2986,13 @@ export function App(): ReactElement {
         />
       ) : null}
 
-      {manageRow !== null && data !== undefined
+      {manageRow !== null && manageData !== undefined
         ? (() => {
-            const row = manageDialogRow(manageRow, data.rows, manageRemoval);
+            const row = manageDialogRow(manageRow, manageData.rows, manageRemoval) ?? heldUpgradeRow;
             if (row === undefined) return null;
             const heldRemoval = manageRemoval !== null && manageRemoval.row.name === row.name ? manageRemoval : null;
             const removalRunning = heldRemoval?.phase === 'running';
-            // The removed package is no longer in the project, so nothing
-            // else in this dialog can act on it.
-            const heldRowGone = heldRemoval !== null && !data.rows.some((candidate) => candidate.name === row.name);
+            const heldRowGone = !data?.rows.some((candidate) => candidate.name === row.name);
             const upgradeActive = upgradeOrigin === 'manage-dependency' && activeUpgrade === row.name;
             const removeActive =
               (removeOrigin === 'manage-dependency' && activeRemove === row.name) || pendingManageRemoval === row.name;
@@ -3064,7 +3032,7 @@ export function App(): ReactElement {
               <ManageDependencyModal
                 requestNotice={readNotice}
                 row={row}
-                allRows={data.rows}
+                allRows={manageData.rows}
                 remediation={remediationByPackage.get(row.name)}
                 onDismissRemediation={() => dismissRemediationResult(row.name)}
                 removalImpact={removalImpact}
@@ -3074,9 +3042,9 @@ export function App(): ReactElement {
                 onChangeTab={setManageTab}
                 actionsDisabled={manageActionsDisabled}
                 upgradeDisabled={manageUpgradeDisabled}
-                updateResolutionAvailable={!data.availability.unavailableUpdatePackages.includes(row.name)}
-                advisoriesAvailable={data.availability.advisories === 'complete'}
-                advisoriesOff={data.availability.advisories === 'off'}
+                updateResolutionAvailable={!manageData.availability.unavailableUpdatePackages.includes(row.name)}
+                advisoriesAvailable={manageData.availability.advisories === 'complete'}
+                advisoriesOff={manageData.availability.advisories === 'off'}
                 blockClose={
                   removalRunning ||
                   removalImpact.phase === 'analyzing' ||
