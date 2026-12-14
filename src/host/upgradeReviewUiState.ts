@@ -129,11 +129,9 @@ export function shouldShowUpgradeVulnerabilitySeverity(state: UpgradeEnrichmentU
 
 /**
  * A later completed full-dashboard snapshot may abandon a targeted lifecycle
- * that has already terminated unsuccessfully. This is not targeted success:
- * callers discard the old completion card and render the authoritative
- * dashboard snapshot normally. In-flight targeted refreshes still require
- * their exact correlated terminal, and `stale`/progress/loading messages are
- * never completion evidence.
+ * that has already terminated unsuccessfully. The authoritative snapshot
+ * replaces the derived data while the completed operation remains visible.
+ * In-flight targeted refreshes still require their exact correlated terminal.
  */
 export function completedDashboardSnapshotAbandonsUpgradeEnrichment(
   state: UpgradeEnrichmentUiState | null,

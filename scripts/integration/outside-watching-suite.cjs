@@ -254,7 +254,8 @@ async function run() {
   const reviewed = await analysis();
   assert.notEqual(reviewed.compatibility.status, 'conflict', 'The fixture upgrade must be executable');
   await writeFile(fixture.gate, 'hold the install');
-  const beforeMutation = lastSequence(api.dashboard.snapshot());
+  const beforeUpgrade = api.dashboard.snapshot();
+  const beforeMutation = lastSequence(beforeUpgrade);
   const upgrading = bounded(api.dashboard.dispatch({ type: 'confirm-upgrade', analysisId: reviewed.analysisId }), 'Mutation dispatch timed out');
   upgrading.catch(() => {});
   try {
@@ -291,6 +292,21 @@ async function run() {
       row(event.message.data)?.latest === '3.0.0' && row(event.message.data)?.current === '2.0.0'), 'Config change during mutation was lost');
     await assertSnapshotRendered(api, restored);
     console.log(`${manager}: config during active mutation: ${(performance.now() - started).toFixed(0)} ms from write to accepted reload`);
+    await upgrading;
+    const settled = await settle('The dashboard must settle after the upgrade', beforeMutation);
+    await assertSnapshotRendered(api, terminalEvents(settled).at(-1));
+    const { dashboardRender } = await import('../../test/helpers/dashboard-render.mjs');
+    let unmount;
+    const view = dashboardRender({ after: cleanup => { unmount = cleanup; } });
+    try {
+      // Replay the real host messages in the webview harness with its own request identities.
+      const initial = terminalEvents(beforeUpgrade).at(-1);
+      const messages = [initial, ...settled.messages.filter(event => event.direction === 'outbound' && event.sequence > beforeMutation)];
+      for (const { message: { delivery, sessionEpoch, ...message } } of messages) view.replay([message]);
+      assert.match(view.dialogText() ?? '', /What changed.*Project checks.*Undo upgrade/, 'The upgrade result must stay visible after the watcher settles');
+    } finally {
+      unmount();
+    }
   } finally {
     await writeFile(fixture.release, 'release on failure');
     await upgrading;

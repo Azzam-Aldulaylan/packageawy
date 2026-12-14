@@ -83,8 +83,9 @@ for (const { outcome, code, target } of [
         const shouldInject = !injected && (target === 'group' ? pid < 0 : pid > 0);
         let result;
         try { result = kill(pid, signal); } catch (error) {
-          // The group can disappear after its runner is killed. Still inject the requested error.
-          if (!shouldInject || error.code !== 'ESRCH') throw error;
+          // macOS can report either error after the runner exits. Still inject the requested error.
+          const groupUnavailable = pid < 0 && error.code === 'EPERM';
+          if (!shouldInject || (error.code !== 'ESRCH' && !groupUnavailable)) throw error;
         }
         if (shouldInject) {
           injected = true;

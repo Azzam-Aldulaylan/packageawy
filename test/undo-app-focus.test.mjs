@@ -160,6 +160,32 @@ const panels = {
   remediation: h(TransitiveFixReview, { rootPackage: 'react', subject: 'react', dependencyPath: ['react'],
     state: { phase: 'result', plan, result: fixResult }, disabled: false, onAnalyze: noop }),
 };
+
+test('an edited project keeps its upgrade result and uses the current Undo backup list', t => {
+  const dom = mount(t);
+  const source = { ...snapshot, data: { ...snapshot.data, rows: [row] } };
+  dom.event(source);
+  dom.click([...dom.document.querySelectorAll('button')].find(button => button.textContent.trim() === 'Manage'));
+  dom.click([...dom.document.querySelectorAll('[role="tab"]')].find(tab => tab.textContent.includes('Upgrade review')));
+  dom.event({ status: 'upgrade-result', result: upgradeResult });
+  const backups = { status: 'smart-cleanup-backups', entries: [{ analysisId: id, label: 'fixture', operation: 'upgrade' }] };
+  dom.event(backups);
+  const result = () => dom.document.querySelector('.manage-modal__body .change-result');
+  const undo = () => dom.document.querySelector('[aria-labelledby="manage-dependency-title"] [data-undo-id]');
+  assert.equal(undo()?.dataset.undoId, id);
+  dom.event({ ...source, status: 'stale' });
+  dom.event({ ...source, data: { ...source.data, generatedAt: 'edited', rows: [{ ...row, current: '18.3.1' }] } });
+  assert.match(result()?.textContent ?? '', /What changed.*18\.3\.0.*Project checks/);
+  assert.equal(undo()?.dataset.undoId, id);
+  dom.event({ ...backups, entries: [{ ...backups.entries[0], analysisId: otherId }] });
+  assert.ok(result());
+  assert.equal(undo(), null);
+  dom.event(backups);
+  assert.equal(undo()?.dataset.undoId, id);
+  dom.event({ status: 'smart-cleanup-backup', analysisId: id, outcome: 'unavailable' });
+  assert.equal(result(), null);
+});
+
 for (const [operation, panel] of Object.entries(panels)) test(`${operation} result offers only its current transaction's Undo action`, t => {
   const reviewed = [];
   const element = (transactionId = id, disabled = false) => h(UndoBackupContext.Provider, {
