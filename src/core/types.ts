@@ -101,13 +101,17 @@ export interface ScanDataAvailability {
    * (401/403), grouped by registry host. Absent when there are none.
    */
   signInRequired?: RegistrySignInGroup[];
+  /** Unavailable packages whose registry uses HTTP, grouped by hostname. */
+  insecureRegistries?: RegistryUpdateFailureGroup[];
 }
 
-export interface RegistrySignInGroup {
-  /** Registry host only: no credentials, no path. */
+export interface RegistryUpdateFailureGroup {
+  /** Registry host only. */
   registryHost: string;
   packages: string[];
 }
+
+export type RegistrySignInGroup = RegistryUpdateFailureGroup;
 
 export interface Advisory {
   id: number | string;

@@ -22,6 +22,7 @@ import type {
   UnresolvableReason,
 } from './types.js';
 import type { DependencyFinding, FindingConfidence, FindingSeverity } from './hygiene/types.js';
+import { registryHost } from './diagnostics.js';
 import { isImmutableJson } from './immutableJson.js';
 
 /** A failure flattened for transport or persistence. Never a live Error instance. */
@@ -195,13 +196,15 @@ export function isScanDataAvailability(value: unknown): value is ScanDataAvailab
     return false;
   }
   if (!Array.isArray(unavailable) || !unavailable.every((name) => typeof name === 'string' && name !== '')) return false;
-  if (new Set(unavailable).size !== unavailable.length) return false;
-  if (!isAbsentOr(value['signInRequired'], (v) => isSignInGroups(v, new Set(unavailable)))) return false;
+  const unavailableNames = new Set(unavailable);
+  if (unavailableNames.size !== unavailable.length) return false;
+  if (!isAbsentOr(value['signInRequired'], (v) => isRegistryFailureGroups(v, unavailableNames))) return false;
+  if (!isAbsentOr(value['insecureRegistries'], (v) => isRegistryFailureGroups(v, unavailableNames, true))) return false;
   return updates === 'complete' ? unavailable.length === 0 : unavailable.length > 0;
 }
 
 /** Each group names a distinct host. Its packages are unavailable ones, each in one group only. */
-function isSignInGroups(value: unknown, unavailable: ReadonlySet<string>): boolean {
+function isRegistryFailureGroups(value: unknown, unavailable: ReadonlySet<string>, hostnameOnly = false): boolean {
   if (!Array.isArray(value) || value.length === 0) return false;
   const hosts = new Set<string>();
   const seen = new Set<string>();
@@ -210,6 +213,7 @@ function isSignInGroups(value: unknown, unavailable: ReadonlySet<string>): boole
     const host = group['registryHost'];
     const packages = group['packages'];
     if (typeof host !== 'string' || host === '' || hosts.has(host)) return false;
+    if (hostnameOnly && registryHost(`http://${host}`) !== host) return false;
     hosts.add(host);
     if (!Array.isArray(packages) || packages.length === 0) return false;
     return packages.every((name: unknown) => {
