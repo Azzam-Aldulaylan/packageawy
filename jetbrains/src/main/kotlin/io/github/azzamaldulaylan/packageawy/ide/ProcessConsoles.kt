@@ -4,6 +4,7 @@ import com.intellij.execution.configurations.GeneralCommandLine
 import com.intellij.execution.configurations.PathEnvironmentVariableUtil
 import com.intellij.execution.executors.DefaultRunExecutor
 import com.intellij.execution.filters.TextConsoleBuilderFactory
+import com.intellij.execution.process.ColoredProcessHandler
 import com.intellij.execution.process.OSProcessHandler
 import com.intellij.execution.process.ProcessEvent
 import com.intellij.execution.process.ProcessListener
@@ -85,7 +86,7 @@ class ProcessConsoles(private val project: Project) {
          * stops the process from the console.
          */
         fun launch(request: ProcessStart, onExit: (Int?) -> Unit): OSProcessHandler {
-            val handler = OSProcessHandler(commandLine(request))
+            val handler = ColoredProcessHandler(commandLine(request))
             // Prints "Process finished with exit code N" in the console.
             ProcessTerminatedListener.attach(handler)
             val reported = AtomicBoolean(false)
