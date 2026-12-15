@@ -18,6 +18,11 @@ All notable changes to Packageawy are listed here. The format follows [Keep a Ch
 - A workspace member opened on its own points you to the workspace root. In a pnpm workspace, Packageawy does not run npm in that member.
 - The dashboard names a registry that uses HTTP and explains that Packageawy only connects to registries over HTTPS.
 - In JetBrains IDEs, the install console shows package manager colors and prompts without raw escape codes.
+- Yarn and Bun projects no longer get advice to run npm install.
+- When a registry cannot be reached, the dashboard says why: its certificate could not be verified, the connection was refused, or no connection could be made.
+- Registry names in dashboard notices include the port when it is not the default.
+- Change results say when no project checks are set up, instead of reading like a failed check.
+- An invalid package.json or lockfile is named in the error, which points to Retry.
 
 ## [1.0.5] - 2026-12-10
 
