@@ -16,6 +16,17 @@ export const ChangeResultContext = createContext<{
 }>({ analyze() {}, reveal() {}, terminals: new Map() });
 
 const STATUS = { passed: 'Passed', failed: 'Failed', 'not-run': 'Not run', 'no-script': 'No script', unknown: 'Outcome unknown' } as const;
+const NO_PROJECT_CHECKS = 'No project checks are set up, so none ran.';
+
+export function projectVerificationSummary(verification: UpgradeResultPresentation['verification'], kept: boolean): string {
+  switch (verification) {
+    case 'passed': return 'Selected project checks exited successfully.';
+    case 'not-configured': return NO_PROJECT_CHECKS;
+    case 'failed': return kept ? 'A project check failed. Changes were kept.' : 'A project check failed.';
+    case 'not-run': return 'Project checks did not confirm this change.';
+  }
+}
+
 function CheckIcon({ status }: { status: ProjectCheckResult['status'] }): ReactElement {
   return status === 'passed' ? <IconCheck /> : status === 'failed' ? <IconXCircle /> : <IconInfo />;
 }
@@ -23,9 +34,10 @@ function CheckIcon({ status }: { status: ProjectCheckResult['status'] }): ReactE
 export interface ChangedPackage { name: string; from?: string; to?: string; status?: string; detail?: ReactNode }
 
 /** Shared result surface. Evidence comes from the host, never inferred from command output. */
-export function ChangeResult({ flow, title, summary, warning = false, error = false, headingId, packages, checks = [], undoId, facts, message, children, refreshing = false, dataWarning, blocked = false }: {
+export function ChangeResult({ flow, title, summary, warning = false, error = false, headingId, packages, checks = [], noProjectChecks = false, undoId, facts, message, children, refreshing = false, dataWarning, blocked = false }: {
   flow: 'Upgrade' | 'Removal' | 'Transitive fix'; title: string; summary: string; warning?: boolean; error?: boolean;
   headingId: string; packages: readonly ChangedPackage[]; checks?: readonly ProjectCheckResult[]; undoId?: string;
+  noProjectChecks?: boolean;
   facts: readonly { label: string; value: ReactNode }[]; message?: string; children?: ReactNode;
   refreshing?: boolean; dataWarning?: string; blocked?: boolean;
 }): ReactElement {
@@ -47,6 +59,10 @@ export function ChangeResult({ flow, title, summary, warning = false, error = fa
   const failed = checks.some(check => check.status === 'failed');
   const scripts = checks.filter(check => check.kind === 'script');
   const allPassed = scripts.some(check => check.status === 'passed') && scripts.every(check => check.status === 'passed' || check.status === 'no-script' || (check.status === 'not-run' && check.reason === 'Not selected.'));
+  const verificationText = failed ? 'A command failed. Review the check before you commit.'
+    : noProjectChecks ? NO_PROJECT_CHECKS
+      : allPassed ? 'All selected scripts exited successfully.'
+        : 'Project checks did not confirm this change. Run your checks before you commit.';
   const factList = <dl className="change-result__facts">{facts.map(fact => <div key={fact.label}><dt>{fact.label}</dt><dd>{fact.value}</dd></div>)}</dl>;
   return (
     <section className="change-result" aria-labelledby={headingId} ref={resultRef}>
@@ -77,7 +93,7 @@ export function ChangeResult({ flow, title, summary, warning = false, error = fa
             {check.status === 'failed' && check.terminalAvailable ? actions.terminals.get(check.id) === false ? <span role="status">Terminal was closed.</span> : <button type="button" className="button button--subtle" onClick={() => actions.reveal(check.id)} aria-label={`Show terminal for ${check.kind === 'install' ? 'Install' : check.scriptName}`}>Show terminal</button> : null}
           </div>
         </div>)}</div>
-        <p className="change-result__verification"><IconShield aria-hidden="true" />{failed ? 'A command failed. Review the check before you commit.' : allPassed ? 'All selected scripts exited successfully.' : 'Project checks did not confirm this change. Run your checks before you commit.'}</p>
+        <p className="change-result__verification"><IconShield aria-hidden="true" />{verificationText}</p>
       </section>
       <div className="change-result__details">
         <details open={error}><summary>Files and result<span>{error ? 'Recovery needed' : 'Details'}</span></summary>{factList}{children}</details>
@@ -109,7 +125,8 @@ export function UpgradeChangeResult({ result, enrichment }: { result: UpgradeRes
   const warning = result.verification === 'failed' || enrichment?.phase === 'failed';
   return <ChangeResult flow="Upgrade" headingId="upgrade-result-heading"
     title={applied ? warning ? 'Upgrade done with a warning' : 'Upgrade done' : result.application === 'rolled-back' ? 'Upgrade rolled back' : 'Upgrade not confirmed'}
-    summary={`${result.changes.length} ${result.changes.length === 1 ? 'package' : 'packages'} ${applied ? 'upgraded' : result.application === 'rolled-back' ? 'restored' : 'not confirmed'}. ${result.verification === 'failed' && applied ? 'A project check failed. Changes were kept.' : result.verification === 'passed' ? 'Selected project checks exited successfully.' : 'Project checks did not confirm this change.'}`}
+    summary={`${result.changes.length} ${result.changes.length === 1 ? 'package' : 'packages'} ${applied ? 'upgraded' : result.application === 'rolled-back' ? 'restored' : 'not confirmed'}. ${projectVerificationSummary(result.verification, applied)}`}
+    noProjectChecks={result.verification === 'not-configured'}
     warning={warning} error={result.application === 'unconfirmed'} blocked={rollbackIncomplete}
     packages={result.changes.map(pkg => ({ name: pkg.packageName, from: pkg.previousVersion, to: pkg.currentVersion ?? 'not resolved' }))}
     {...(result.checks === undefined ? {} : { checks: result.checks })} {...(result.undoId === undefined ? {} : { undoId: result.undoId })}

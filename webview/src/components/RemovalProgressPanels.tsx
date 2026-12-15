@@ -1,4 +1,4 @@
-import { ChangeResult } from './ChangeResult.js';
+import { ChangeResult, projectVerificationSummary } from './ChangeResult.js';
 import { useContext } from 'react';
 import { DependencyChangeContext } from './DependencyChangeStatus.js';
 import type { ReactElement } from 'react';
@@ -100,7 +100,8 @@ export function RemovalResultPanel({
   const kept = result.outcome !== 'rolled-back';
   const version = row?.current ?? row?.range;
   return <ChangeResult flow="Removal" title={removalResultTitle(result)} headingId="removal-result-heading"
-    summary={`${result.packages.length} direct ${result.packages.length === 1 ? 'package' : 'packages'} ${kept ? 'removed' : 'restored'}. ${result.verification === 'passed' ? 'Selected project checks exited successfully.' : result.verification === 'failed' && kept ? 'A project check failed. Changes were kept.' : 'Project checks did not confirm this change.'}`}
+    summary={`${result.packages.length} direct ${result.packages.length === 1 ? 'package' : 'packages'} ${kept ? 'removed' : 'restored'}. ${projectVerificationSummary(result.verification, kept)}`}
+    noProjectChecks={result.verification === 'not-configured'}
     warning={result.verification === 'failed'}
     packages={result.packages.map(name => ({ name, ...(name === row?.name && version !== undefined ? { from: version } : {}), status: kept ? 'Direct entry removed' : 'Restored' }))}
     {...(result.checks === undefined ? {} : { checks: result.checks })} {...(result.undoId === undefined ? {} : { undoId: result.undoId })}

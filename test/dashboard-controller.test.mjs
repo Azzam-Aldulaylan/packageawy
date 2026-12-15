@@ -474,6 +474,18 @@ test('an unreadable manifest is a fatal error', async () => {
   assert.deepEqual(sink.statuses, ['loading', 'fatal-error']);
 });
 
+test('an invalid pnpm lockfile names the YAML file in the Retry banner', async () => {
+  const controller = makeController(staticClient('1.0.1'), {
+    packageManager: 'pnpm', lockfileName: 'pnpm-lock.yaml', lockfileText: 'lockfileVersion: [',
+  });
+  const sink = recordingSink();
+  await controller.handleReady(sink);
+  assert.deepEqual(sink.statuses, ['loading', 'fatal-error']);
+  assert.deepEqual(sink.posted.at(-1).error, {
+    code: 'SyntaxError', message: 'pnpm-lock.yaml contains invalid YAML. Fix it, then select Retry.',
+  });
+});
+
 test('a fatal error leaves nothing cached, so a retry starts clean', async () => {
   const controller = makeController(staticClient('1.0.1'), { manifestText: '{not json' });
   const first = recordingSink();

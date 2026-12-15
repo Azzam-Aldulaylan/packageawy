@@ -12,6 +12,7 @@
  */
 
 import type { PackageManagerKind, UnresolvableReason } from '../types.js';
+import { parseProjectJson } from '../projectJson.js';
 
 export interface PackageManagerDeclaration {
   name: PackageManagerKind;
@@ -212,7 +213,7 @@ function readWorkspaces(value: unknown): string[] {
  * a monorepo must not take down the scan.
  */
 export function parseManifest(contents: string): Manifest {
-  const json: unknown = JSON.parse(contents);
+  const json = parseProjectJson(contents, 'manifest');
   if (typeof json !== 'object' || json === null) {
     return {
       name: null,

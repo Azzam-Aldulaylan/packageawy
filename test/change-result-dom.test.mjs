@@ -60,6 +60,8 @@ for (const state of ['passed', 'no script', 'not selected', 'warning', 'removal'
   else { element = h(UpgradeChangeResult, { result, enrichment: state === 'warning' ? { phase: 'failed', refreshId: 'refresh-a', message: 'Security data could not refresh.' } : null }); expected = state === 'warning' ? 'Upgrade done with a warning' : 'Upgrade done'; }
   const dom = mount(t, element, { operation: state === 'removal' || state === 'partial' ? 'removal' : 'upgrade', blocked: state === 'partial' });
   assert.match(dom.document.querySelector('.change-result__banner').textContent, new RegExp(expected));
+  if (state === 'warning') assert.match(dom.document.querySelector('.change-result__verification').textContent, /A command failed/);
+  if (state === 'unknown') assert.match(dom.document.querySelector('.change-result__verification').textContent, /Project checks did not confirm this change/);
   const rows = [...dom.document.querySelectorAll('.change-result__check')]; assert.equal(rows.length, 4);
   for (const [index, check] of checks.entries()) { assert.match(rows[index].textContent, new RegExp(check.kind === 'install' ? 'Install' : check.scriptName)); assert.ok(rows[index].querySelector('.status-badge svg')); }
   assert.equal(dom.document.querySelectorAll('details').length, 3);
@@ -160,6 +162,37 @@ const fixPlan = { analysisId: 'fix', rootPackage: 'chalk', currentVersion: '4.1.
   changes: [{ packageName: 'nested', fromVersions: ['1.0.0'], toVersions: ['1.0.1'], affectedPaths: [], targeted: true },
     { packageName: 'added', fromVersions: [], toVersions: ['2.0.0'], affectedPaths: [], targeted: false }] };
 const fixResult = { outcome: 'verified', rollback: 'not-needed', verification: 'passed', message: 'Fix finished.', checks: [install], resolvedAdvisories: [], remainingAdvisories: [], introducedAdvisories: [] };
+
+for (const flow of ['upgrade', 'removal', 'transitive fix']) test(`${flow} reports that no project checks ran when none are configured`, t => {
+  const verification = 'not-configured';
+  const element = flow === 'upgrade'
+    ? h(UpgradeChangeResult, { result: { ...upgrade([install]), verification }, enrichment: null })
+    : flow === 'removal'
+      ? h(RemovalResultPanel, { row, result: { analysisId: 'remove', packages: ['chalk'], outcome: 'unverified',
+        verification, rollback: 'not-needed', message: 'Direct entry removed.' } })
+      : h(TransitiveFixReview, { state: { phase: 'result', plan: fixPlan, result: { ...fixResult, noProjectChecks: true } }, disabled: false });
+  const { document } = mount(t, element);
+  const expected = 'No project checks are set up, so none ran.';
+  assert.equal(document.querySelector('.change-result__verification').textContent, expected);
+  if (flow !== 'transitive fix') assert.ok(document.querySelector('.change-result__banner').textContent.endsWith(expected));
+  assert.doesNotMatch(document.body.textContent, /Project checks did not confirm/);
+});
+
+for (const [outcome, title] of [
+  ['no-fix', 'No compatible fix found'], ['unsafe', 'Automatic fix blocked'], ['unavailable', 'Could not verify a fix'],
+]) test(`transitive review stacks the title and explanation for ${outcome}`, t => {
+  const explanation = 'The current dependencies could not be verified with a compatible fix.';
+  const { document, dom } = mount(t, h(TransitiveFixReview, {
+    state: { phase: 'plan', plan: { ...fixPlan, outcome, explanation, changes: [], blockingReasons: [] }, reviewed: false },
+    disabled: false,
+  }));
+  const banner = document.querySelector('.transitive-review .banner__text');
+  assert.deepEqual([...banner.children].map(child => child.textContent), [title, explanation]);
+  const layout = dom.window.getComputedStyle(banner);
+  assert.equal(layout.display, 'flex');
+  assert.equal(layout.flexDirection, 'column');
+});
+
 for (const packageManager of ['npm', 'pnpm']) test(`${packageManager} transitive manifest conflict explains recovery before a regular install`, t => {
   const dom = mount(t, h(TransitiveFixReview, { rootPackage: 'chalk', subject: 'nested', dependencyPath: ['chalk', 'nested'],
     state: { phase: 'result', plan: { ...fixPlan, packageManager }, result: { ...fixResult,

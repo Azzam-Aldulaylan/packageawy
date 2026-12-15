@@ -3044,6 +3044,7 @@ export class UpgradeAssistantCoordinator {
             outcome: 'cancelled',
             message: 'The transitive fix was cancelled before any dependency changes were applied.',
             verification: 'not-run',
+            ...(stored.verificationScripts.length === 0 ? { noProjectChecks: true } : {}),
             rollback: 'not-needed',
             resolvedAdvisories: [],
             remainingAdvisories: [...stored.presentation.resolvedAdvisories, ...stored.presentation.remainingAdvisories]
@@ -3310,6 +3311,7 @@ export class UpgradeAssistantCoordinator {
       );
       const result: TransitiveRemediationApplyResult = {
         ...(transaction.completion === 'kept' && handle.journal !== undefined ? { undoId: handle.journal.owner.transactionId } : {}),
+        ...(stored.verificationScripts.length === 0 ? { noProjectChecks: true } : {}),
         checks: projectChecks(transaction, checkSnapshot, disk.packageManager),
         outcome,
         message:

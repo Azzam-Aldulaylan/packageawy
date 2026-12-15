@@ -189,7 +189,7 @@ function PlanUnavailable({
 }): ReactElement {
   const unsafe = plan.outcome === 'unsafe';
   return (
-    <div className="transitive-review__outcome">
+    <div className="transitive-review">
       <StatusBanner
         tone={unsafe ? 'warning' : 'info'}
         icon={unsafe ? <IconAlertTriangle /> : plan.outcome === 'unavailable' ? <IconHelpCircle /> : <IconXCircle />}
@@ -340,6 +340,7 @@ export function TransitiveFixReview({
     return <ChangeResult flow="Transitive fix" headingId="transitive-result-heading"
       title={success ? 'Transitive fix done' : recovery ? 'Recovery required' : result.outcome === 'rolled-back' ? 'Changes rolled back' : result.outcome === 'cancelled' ? 'Fix cancelled' : 'Transitive fix done with a warning'}
       summary={result.message} warning={!success} error={recovery} blocked={recovery}
+      noProjectChecks={result.noProjectChecks === true || result.verification === 'not-configured'}
       packages={plan.changes.map(change => kept
         ? { name: change.packageName, from: versionSet(change.fromVersions, 'not installed'), to: versionSet(change.toVersions, 'removed') }
         : { name: change.packageName, ...(restored ? { from: versionSet(change.fromVersions, 'not installed') } : {}), status: restored ? result.rollback === 'succeeded' ? 'Restored' : 'Unchanged' : 'Current version unknown' })}
