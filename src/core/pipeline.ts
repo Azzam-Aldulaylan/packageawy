@@ -43,7 +43,7 @@ import { limitMetadataRequests } from './registry/requestLimiter.js';
 import { scanResources } from './registry/scanResources.js';
 import { registryForPackage } from './registry/npmrc.js';
 import { resolveUpgradeCandidate } from './upgrade/candidate.js';
-import type { Advisory, AttributedAdvisory, FixAvailable, PackageRow, ScanDataAvailability, VersionInfo } from './types.js';
+import type { Advisory, AttributedAdvisory, FixAvailable, PackageRow, RegistryConnectionFailureGroup, ScanDataAvailability, VersionInfo } from './types.js';
 import type { PackageManagerKind, ResolvedRegistry } from './types.js';
 
 export interface BuildPackageRowsOptions {
@@ -315,6 +315,7 @@ export async function buildPackageRows(
   const unavailableUpdatePackages: string[] = [];
   const signInPackagesByHost = new Map<string, string[]>();
   const insecurePackagesByHost = new Map<string, string[]>();
+  const connectionFailures = new Map<string, RegistryConnectionFailureGroup>();
   versionNodes.forEach((node, i) => {
     const result = settled[i];
     // A per-package failure is simply an absent entry: that row renders with
@@ -334,18 +335,26 @@ export async function buildPackageRows(
         registryUrl,
       });
     }
-    const host = result?.error.code === 'REGISTRY_AUTH_REQUIRED' ? result.error.registryHost : undefined;
-    if (host !== undefined) {
+    const host = result?.error.registryHost;
+    const status = result?.error.status;
+    if (code === 'REGISTRY_AUTH_REQUIRED' && (status === 401 || status === 403) && host !== undefined) {
       const packages = signInPackagesByHost.get(host) ?? [];
       packages.push(node.name);
       signInPackagesByHost.set(host, packages);
     }
     if (versionListFailureFromFetch(code, registryUrl) === 'insecure-registry') {
-      const hostname = registryHost(registryUrl);
-      if (hostname === undefined) return;
-      const packages = insecurePackagesByHost.get(hostname) ?? [];
+      const insecureHost = registryHost(registryUrl);
+      if (insecureHost === undefined) return;
+      const packages = insecurePackagesByHost.get(insecureHost) ?? [];
       packages.push(node.name);
-      insecurePackagesByHost.set(hostname, packages);
+      insecurePackagesByHost.set(insecureHost, packages);
+    }
+    const reason = result?.error.connectionFailure;
+    if (reason !== undefined && host !== undefined) {
+      const key = `${reason}:${host}`;
+      const group = connectionFailures.get(key) ?? { registryHost: host, packages: [], reason };
+      group.packages.push(node.name);
+      connectionFailures.set(key, group);
     }
   });
   throwIfAborted(signal);
@@ -500,6 +509,7 @@ export async function buildPackageRows(
     availability.insecureRegistries = [...insecurePackagesByHost]
       .map(([registryHost, packages]) => ({ registryHost, packages }));
   }
+  if (connectionFailures.size > 0) availability.registryConnectionFailures = [...connectionFailures.values()];
   const result: BuildPackageRowsResult = { rows, availability, hygieneFindings };
   if (advisoriesError !== undefined) result.advisoriesError = advisoriesError;
   if (auditUnavailable) {

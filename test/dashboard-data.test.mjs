@@ -12,6 +12,8 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 
 import { FetchError } from '../out/core/registry/http.js';
+import { buildPackageRows } from '../out/core/pipeline.js';
+import { MemoryEtagStore } from '../out/core/registry/versions.js';
 import { toDashboardData, toHostToWebviewMessage } from '../out/host/dashboardData.js';
 import { isHostToWebviewMessage } from '../out/host/webviewProtocol.js';
 import { INFERRED_OUTSIDE_PNPM_WORKSPACE_REASON, OUTSIDE_FOLDER_REASON } from '../out/host/mutationTarget.js';
@@ -56,6 +58,44 @@ test('a clean result carries rows, project info, build info, and nothing else', 
     hygieneFindings: [],
     extensionVersion: BUILD_INFO.extensionVersion,
     builtAt: BUILD_INFO.builtAt,
+  });
+});
+
+test('Yarn and Bun display manifest-only dependencies with guidance for the detected manager', async t => {
+  for (const [manager, label] of [['yarn', 'Yarn'], ['bun', 'Bun']]) await t.test(label, async t => {
+    const render = dashboardRender(t);
+    const root = await tempDir(t);
+    await files(root, {
+      'package.json': manifest({ dependencies: { 'clean-pkg': '^1.0.0' } }),
+      [manager === 'yarn' ? 'yarn.lock' : 'bun.lock']: '',
+    });
+    const folder = { id: root, name: 'app', path: root };
+    const project = await loadProject({
+      workspaceFolders: () => [folder], getSetting: (_key, fallback) => fallback, isWorkspaceTrusted: () => true,
+      findFiles: async () => [],
+    }, { id: 'app', folder, dir: '', manifestPath: 'package.json' });
+    assert.equal(project.otherPackageManager, manager);
+    const result = await buildPackageRows({
+      ...project, lockfileMissing: true, etagStore: new MemoryEtagStore(),
+      httpClient: {
+        async get() { assert.fail('Unresolved versions must skip update lookups'); },
+        async post() { assert.fail('Unresolved versions must skip advisory lookups'); },
+      },
+    });
+    assert.equal(result.rows[0].current, null);
+    assert.equal(result.rows[0].latest, null);
+    assert.deepEqual(result.rows[0].advisories, []);
+    const message = toHostToWebviewMessage({ ...result, packageManager: project.packageManager, lockfileMissing: true },
+      { isEmpty: false, isStale: false }, PROJECT, CAN_CHANGE_PROJECT, BUILD_INFO, AT, project);
+    assert.ok(isHostToWebviewMessage(message));
+    render.replay([message]);
+    assert.match(render.text(), /clean-pkg/);
+    const guidance = `This project uses ${label}. Packageawy shows its dependencies, and changes are available for npm and pnpm projects.`;
+    assert.ok(render.text().includes(guidance));
+    assert.doesNotMatch(render.text(), /Showing partial results|package-lock\.json|(?:npm|yarn|bun) install/);
+    render.openUpgradeReview();
+    assert.ok(render.dialogText().includes(guidance));
+    assert.doesNotMatch(render.dialogText(), /No lockfile|Install dependencies|(?:npm|yarn|bun) install/);
   });
 });
 

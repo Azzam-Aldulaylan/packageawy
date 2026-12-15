@@ -261,6 +261,7 @@ export function ManageDependencyModal({
   upgradeDisabled,
   updateResolutionAvailable,
   workspaceRootOutsideFolder,
+  packageManagerReadOnlyReason,
   advisoriesAvailable,
   advisoriesOff = false,
   blockClose,
@@ -299,6 +300,7 @@ export function ManageDependencyModal({
   upgradeDisabled: boolean;
   updateResolutionAvailable: boolean;
   workspaceRootOutsideFolder?: SupportedPackageManager | undefined;
+  packageManagerReadOnlyReason?: string | undefined;
   advisoriesAvailable: boolean;
   /** The project turned the advisory check off. Panels say so instead of reporting missing data. */
   advisoriesOff?: boolean;
@@ -402,9 +404,10 @@ export function ManageDependencyModal({
   // Entering Upgrade review starts its first analysis. Changing a target
   // inside that review still requires Analyze, and never applies a change.
   const autoReviewStarted = useRef(false);
+  const canReviewUpgrade = workspaceRootOutsideFolder === undefined && packageManagerReadOnlyReason === undefined;
   const startingUpgradeReview = activeTab === 'upgrade' && !autoReviewStarted.current &&
     !upgrade.active && upgradeResult === null && upgrade.error === null &&
-    workspaceRootOutsideFolder === undefined && !upgradeDisabled && row.upgradeTo !== null && upgrade.targetVersion !== null;
+    canReviewUpgrade && !upgradeDisabled && row.upgradeTo !== null && upgrade.targetVersion !== null;
   useEffect(() => {
     if (activeTab !== 'upgrade') {
       autoReviewStarted.current = false;
@@ -417,7 +420,7 @@ export function ManageDependencyModal({
   }, [activeTab, startingUpgradeReview, upgrade]);
 
   const startUpgradeReview = (_packageName: string, target: string): void => {
-    if (workspaceRootOutsideFolder === undefined) {
+    if (canReviewUpgrade) {
       autoReviewStarted.current = true;
       upgrade.onTargetChange(target);
       if (!upgrade.active || upgrade.targetVersion !== target) upgrade.onAnalyze(target);
@@ -552,6 +555,7 @@ export function ManageDependencyModal({
         refreshDisabled={upgrade.refreshDisabled ?? upgradeDisabled}
         updateResolutionAvailable={quarantineDerivedData ? false : updateResolutionAvailable}
         workspaceRootOutsideFolder={workspaceRootOutsideFolder}
+        packageManagerReadOnlyReason={packageManagerReadOnlyReason}
         onChangeTab={onChangeTab}
         onOpenAdvisory={onOpenAdvisory}
         onOpenUsageReference={onOpenUsageReference}
@@ -595,9 +599,9 @@ export function ManageDependencyModal({
   const showUpgradeIdleNote = activeTab === 'upgrade' && upgradeResult === null &&
     !upgrade.active && !startingUpgradeReview && !upgrade.busy &&
     upgrade.analysis === null && upgrade.error === null &&
-    workspaceRootOutsideFolder === undefined && row.upgradeTo !== null && upgrade.targetVersion !== null;
+    canReviewUpgrade && row.upgradeTo !== null && upgrade.targetVersion !== null;
   const upgradeOwnsNavigation = activeTab === 'upgrade' && upgradeResult === null &&
-    workspaceRootOutsideFolder === undefined && (upgrade.active || startingUpgradeReview) && upgrade.targetVersion !== null;
+    canReviewUpgrade && (upgrade.active || startingUpgradeReview) && upgrade.targetVersion !== null;
 
   const worstSeverity = row.worstSeverity;
   const usageChecking = usage === undefined || usage.phase === 'analyzing';

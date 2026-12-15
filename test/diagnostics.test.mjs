@@ -39,6 +39,8 @@ test('texts name only the registry host, never paths, queries or credentials', (
   }
   assert.equal(versionListFailureText('timeout', url), 'Could not reach npm.corp.example in time.');
   assert.equal(registryHost('not a url'), undefined);
+  assert.equal(registryHost('https://user:secret@NPM.example.com:443/path?query#fragment'), 'npm.example.com');
+  assert.equal(registryHost('https://[2001:0db8::1]:8443/path?query#fragment'), '[2001:db8::1]:8443');
 });
 
 test('log lines carry an allowlisted code, safe package name and host only', () => {

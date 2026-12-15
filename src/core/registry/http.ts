@@ -22,11 +22,23 @@
 import { request } from 'node:https';
 import { createGunzip, createBrotliDecompress } from 'node:zlib';
 import type { Readable } from 'node:stream';
+import { registryHost } from '../diagnostics.js';
+import type { RegistryConnectionFailure } from '../types.js';
 
 /** Registry responses are small. Anything larger is refused rather than buffered. */
 export const MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
 export const DEFAULT_TIMEOUT_MS = 10_000;
 const MAX_REDIRECTS = 3;
+const CERTIFICATE_ERRORS: ReadonlySet<string> = new Set([
+  'CERT_HAS_EXPIRED',
+  'CERT_NOT_YET_VALID',
+  'DEPTH_ZERO_SELF_SIGNED_CERT',
+  'ERR_TLS_CERT_ALTNAME_INVALID',
+  'SELF_SIGNED_CERT_IN_CHAIN',
+  'UNABLE_TO_GET_ISSUER_CERT',
+  'UNABLE_TO_GET_ISSUER_CERT_LOCALLY',
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+]);
 
 export type FetchErrorCode =
   | 'NETWORK'
@@ -44,10 +56,16 @@ export type FetchErrorCode =
 export class FetchError extends Error {
   readonly code: FetchErrorCode;
   readonly status?: number;
-  /** Registry host (no credentials, no path) for REGISTRY_AUTH_REQUIRED. */
+  /** Registry host for sign-in responses and connection failures. */
   readonly registryHost?: string;
 
-  constructor(code: FetchErrorCode, message: string, status?: number, registryHost?: string) {
+  constructor(
+    code: FetchErrorCode,
+    message: string,
+    status?: number,
+    registryHost?: string,
+    readonly connectionFailure?: RegistryConnectionFailure
+  ) {
     super(message);
     this.name = 'FetchError';
     this.code = code;
@@ -211,7 +229,7 @@ export class NodeHttpClient implements HttpClient {
       const req = request(
         {
           protocol: parsed.protocol,
-          host: parsed.hostname,
+          host: parsed.hostname.replace(/^\[|\]$/g, ''),
           port: parsed.port === '' ? undefined : parsed.port,
           path: `${parsed.pathname}${parsed.search}`,
           method,
@@ -271,14 +289,15 @@ export class NodeHttpClient implements HttpClient {
 
       req.setTimeout(options.timeoutMs ?? DEFAULT_TIMEOUT_MS, () => {
         req.destroy();
-        fail(new FetchError('TIMEOUT', `timed out after ${options.timeoutMs ?? DEFAULT_TIMEOUT_MS}ms`));
+        fail(new FetchError('TIMEOUT', `timed out after ${options.timeoutMs ?? DEFAULT_TIMEOUT_MS}ms`, undefined, registryHost(url), 'network'));
       });
 
-      req.on('error', (err: Error) => {
+      req.on('error', (err: NodeJS.ErrnoException) => {
+        const reason = CERTIFICATE_ERRORS.has(err.code ?? '') ? 'certificate' : err.code === 'ECONNREFUSED' ? 'refused' : 'network';
         fail(
           signal?.aborted === true
             ? new FetchError('CANCELLED', 'aborted')
-            : new FetchError('NETWORK', err.message)
+            : new FetchError('NETWORK', err.message, undefined, registryHost(url), reason)
         );
       });
 
@@ -321,11 +340,6 @@ export function errorForStatus(status: number, url: string): FetchError {
  */
 export function registryErrorForStatus(status: number, url: string): FetchError {
   if (status !== 401 && status !== 403) return errorForStatus(status, url);
-  let host = 'registry';
-  try {
-    host = new URL(url).host || host;
-  } catch {
-    // Keep the neutral fallback. The raw URL is never echoed.
-  }
+  const host = registryHost(url) ?? 'registry';
   return new FetchError('REGISTRY_AUTH_REQUIRED', `registry sign-in required (${status}): ${host}`, status, host);
 }

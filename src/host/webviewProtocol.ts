@@ -705,6 +705,10 @@ export interface DashboardData {
   auditUnavailableReason?: AuditUnavailableReason;
   /** The project's package manager, for wording such as which lockfile to install. */
   packageManager?: SupportedPackageManager;
+  /** The detected manager when scanning uses a supported manager as a fallback. */
+  otherPackageManager?: 'yarn' | 'bun';
+  /** Whether the current project's npm config sets a TLS option. */
+  projectTlsSettings?: true;
   /** No lockfile was found within the opened folder. */
   lockfileMissing?: boolean;
   /** The package manager of a member whose workspace root is above the opened folder. */
@@ -1264,6 +1268,8 @@ function isDashboardData(value: unknown): value is DashboardData {
     isAbsentOr(value['auditUnavailable'], (v) => typeof v === 'boolean') &&
     isAbsentOr(value['auditUnavailableReason'], isAuditUnavailableReason) &&
     isAbsentOr(value['packageManager'], (v) => v === 'npm' || v === 'pnpm') &&
+    isAbsentOr(value['otherPackageManager'], (v) => v === 'yarn' || v === 'bun') &&
+    isAbsentOr(value['projectTlsSettings'], (v) => v === true) &&
     isAbsentOr(value['lockfileMissing'], (v) => typeof v === 'boolean') &&
     isAbsentOr(value['workspaceRootOutsideFolder'], (v) => v === 'npm' || v === 'pnpm') &&
     isAbsentOr(value['readOnlyReason'], isNonEmptyString) &&

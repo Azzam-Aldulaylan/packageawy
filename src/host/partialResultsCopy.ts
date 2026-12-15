@@ -53,7 +53,7 @@ export function dashboardReadOnlyReason(data: DashboardData): string | undefined
 export function partialResultsText(data: DashboardData): string | null {
   const sentences: string[] = [];
   if (data.availability.updates === 'partial') {
-    const { insecureRegistries = [], signInRequired = [], unavailableUpdatePackages } = data.availability;
+    const { insecureRegistries = [], signInRequired = [], registryConnectionFailures = [], unavailableUpdatePackages } = data.availability;
     const insecurePackages = insecureRegistries.flatMap((group) => group.packages);
     if (insecurePackages.length > 0) {
       const hosts = insecureRegistries.map((group) => group.registryHost);
@@ -70,6 +70,17 @@ export function partialResultsText(data: DashboardData): string | null {
       sentences.push('Packageawy only connects to registries over HTTPS.');
     }
     const explained = new Set([...insecurePackages, ...signInRequired.flatMap((group) => group.packages)]);
+    for (const { reason, registryHost, packages } of registryConnectionFailures) {
+      if (reason === 'certificate') {
+        const certificate = `Packageawy could not verify the HTTPS certificate for ${registryHost}.`;
+        sentences.push(data.projectTlsSettings === true ? `${certificate} Its update checks do not use npm's cafile setting.` : certificate);
+      } else if (reason === 'refused') {
+        sentences.push(`Could not connect to ${registryHost}. Check that the registry is running and reachable.`);
+      } else {
+        sentences.push(`Could not connect to ${registryHost} to check for updates.`);
+      }
+      for (const name of packages) explained.add(name);
+    }
     const unavailable = unavailableUpdatePackages.filter((name) => !explained.has(name)).length;
     if (unavailable > 0) {
       sentences.push(
@@ -79,6 +90,9 @@ export function partialResultsText(data: DashboardData): string | null {
   }
   if (data.advisoriesError !== undefined) {
     sentences.push(`Vulnerability data is unavailable (${data.advisoriesError.code}).`);
+  }
+  if (data.otherPackageManager !== undefined) {
+    return sentences.length === 0 ? null : sentences.join(' ');
   }
 
   const auditUnavailable = data.auditUnavailable === true;
