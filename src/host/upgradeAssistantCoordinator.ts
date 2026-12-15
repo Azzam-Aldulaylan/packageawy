@@ -295,7 +295,7 @@ export interface UpgradeAssistantCoordinatorOptions {
   /** Test seam. Production shares one process-wide lock registry. */
   mutationLocks?: ProjectMutationLocks;
   /** Test seam. Production always uses the host-owned project loader. */
-  loadProject?: (candidate: DiscoveredProject, strict?: boolean) => Promise<ResolvedProject>;
+  loadProject?: (candidate: DiscoveredProject, strict?: boolean, skipOutsidePnpmInference?: boolean) => Promise<ResolvedProject>;
   /** Test seam. Production always uses the platform's cancellable progress. See defaultWithCompatibilityProgress. */
   withCompatibilityProgress?: <T>(title: string, run: (signal: AbortSignal) => Promise<T>) => Promise<T>;
   /** Test seam. Production always reads the real `packageawy` upgrade configuration (see defaultGetUpgradeConfiguration). */
@@ -678,7 +678,7 @@ export class UpgradeAssistantCoordinator {
   private readonly reservation: OperationReservation;
   /** Advanced synchronously by host watcher/HEAD notifications. */
   private readonly sourceGeneration = new SourceGenerationGuard();
-  private readonly projectLoader: (candidate: DiscoveredProject, strict?: boolean) => Promise<ResolvedProject>;
+  private readonly projectLoader: NonNullable<UpgradeAssistantCoordinatorOptions['loadProject']>;
   private readonly withCompatibilityProgress: <T>(title: string, run: (signal: AbortSignal) => Promise<T>) => Promise<T>;
   private readonly getUpgradeConfiguration: () => { ignoreScripts: boolean; verificationScripts: unknown[] };
   private analysis: StoredAnalysis | undefined;
@@ -774,7 +774,8 @@ export class UpgradeAssistantCoordinator {
       log: (line) => options.platform.log?.(line),
       onUnknown: (handle) => this.showUnknown(handle),
     });
-    this.projectLoader = options.loadProject ?? ((candidate, strict = false) => loadProject(options.platform, candidate, undefined, undefined, strict));
+    this.projectLoader = options.loadProject ?? ((candidate, strict = false, skipOutsidePnpmInference = false) =>
+      loadProject(options.platform, candidate, undefined, undefined, strict, skipOutsidePnpmInference));
     this.withCompatibilityProgress = options.withCompatibilityProgress ??
       ((title, run) => defaultWithCompatibilityProgress(options.platform, title, run));
     this.getUpgradeConfiguration = options.getUpgradeConfiguration ??
@@ -1033,8 +1034,8 @@ export class UpgradeAssistantCoordinator {
 
   /**
    * For a transaction's `beforeRestore`, and before a reinstall that
-   * follows a restore: resolves the mutation target again and refuses when
-   * it is no longer the one the change captured. If the project cannot be
+   * follows a restore: checks the captured target without inferring pnpm from
+   * files the install may have removed. If the project cannot be
    * reloaded (an install can leave package.json unreadable), the target is
    * resolved from the filesystem alone so a restore is not blocked for that.
    */
@@ -1044,7 +1045,7 @@ export class UpgradeAssistantCoordinator {
     identity: string
   ): () => Promise<string | null> {
     return async () => {
-      const reloaded = await this.projectLoader(selected, true).catch((cause: unknown) => {
+      const reloaded = await this.projectLoader(selected, true, true).catch((cause: unknown) => {
         if (!isExpectedFsError(cause, 'read')) throw cause;
         return undefined;
       });

@@ -15,18 +15,21 @@ import { observeProjectInput, recordProjectInputs } from './projectInputDependen
  * Filesystem reads only. Nothing here starts a process.
  */
 
-import { lstat, readFile, realpath } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { lstat, open, readdir, readFile, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 
 import { load as loadYaml, YAMLException } from 'js-yaml';
 
 import { isRecord } from '../core/validation.js';
+import { parseManifest } from '../core/manifest/parse.js';
 import { matchWorkspacePatterns } from '../core/workspace/patterns.js';
 import { PACKAGE_LOCK, PNPM_LOCK, SHRINKWRAP } from '../core/workspace/scan.js';
 import { rethrowUnexpectedResolverError } from './npmResolver.js';
 import { candidateNodePathsAsync, resolverListDirAsync } from './npmResolverAsync.js';
 import { canonicalPath, isMissingPathError, nativeRealpath, relatePaths, segmentsBelow } from './pathIdentity.js';
+import { WORKSPACE_ROOT_INSTRUCTION } from './partialResultsCopy.js';
 import {
   findPnpmLockfileOverride,
   LOCKFILE_UNDETERMINED_REASON,
@@ -35,6 +38,9 @@ import {
 
 export const OUTSIDE_FOLDER_REASON =
   'Dependency changes would write outside this opened folder. Open the workspace root to enable changes.';
+export const INFERRED_OUTSIDE_PNPM_WORKSPACE_REASON =
+  `This project belongs to a pnpm workspace outside the opened folder. ${WORKSPACE_ROOT_INSTRUCTION}`;
+const OUTSIDE_FOLDER_IDENTITY = JSON.stringify(['refused', 'OUTSIDE_FOLDER', OUTSIDE_FOLDER_REASON]);
 export const PATH_ESCAPES_REASON =
   'Dependency file paths use a symbolic link or leave this opened folder. Changes are unavailable.';
 
@@ -45,10 +51,9 @@ export type MutationRefusalCode =
   | 'PNPMFILE'
   | 'PNPM_CONFIG_DEPENDENCIES';
 
-export interface MutationRefusal {
-  code: MutationRefusalCode;
-  reason: string;
-}
+export type MutationRefusal =
+  | { code: 'OUTSIDE_FOLDER'; reason: string; workspacePackageManager: MutationTarget['packageManager'] }
+  | { code: Exclude<MutationRefusalCode, 'OUTSIDE_FOLDER'>; reason: string };
 
 export interface MutationTarget {
   /** The directory that owns the lockfile, spelled under the opened folder's path. */
@@ -64,9 +69,9 @@ export interface MutationTarget {
   workspaceMember: boolean;
 }
 
-export type MutationTargetResolution =
-  | { ok: true; target: MutationTarget; identity: string }
-  | { ok: false; refusal: MutationRefusal; identity: string };
+type RefusedMutationTarget = { ok: false; refusal: MutationRefusal; identity: string };
+
+export type MutationTargetResolution = { ok: true; target: MutationTarget; identity: string } | RefusedMutationTarget;
 
 export type MutationTargetEnvironment = PnpmSettingsEnvironment;
 
@@ -76,6 +81,8 @@ export interface ResolveMutationTargetInput {
   /** The workspace folder the project was discovered in. Never a union of folders. */
   folderPath: string;
   packageManager: 'npm' | 'pnpm';
+  /** Check for an installed pnpm workspace above the opened folder. */
+  inferOutsidePnpmWorkspace?: boolean;
   environment?: MutationTargetEnvironment;
   /** Recovery must fence unexpected resolution failures instead of reporting a safe skip. */
   throwOnUnexpectedError?: boolean;
@@ -109,11 +116,19 @@ export async function defaultMutationTargetEnvironment(strict = false): Promise<
   return { env, homeDir, platform: process.platform, nodePrefixes: await nodePrefixes(process.platform, env, homeDir, strict) };
 }
 
-function refused(code: MutationRefusalCode, reason: string): MutationTargetResolution {
+function refused(code: Exclude<MutationRefusalCode, 'OUTSIDE_FOLDER'>, reason: string): RefusedMutationTarget {
   return { ok: false, refusal: { code, reason }, identity: JSON.stringify(['refused', code, reason]) };
 }
 
-function undetermined(detail?: string): MutationTargetResolution {
+function outsideFolder(workspacePackageManager: MutationTarget['packageManager'], reason = OUTSIDE_FOLDER_REASON): MutationTargetResolution {
+  return {
+    ok: false,
+    refusal: { code: 'OUTSIDE_FOLDER', reason, workspacePackageManager },
+    identity: OUTSIDE_FOLDER_IDENTITY,
+  };
+}
+
+function undetermined(detail?: string): RefusedMutationTarget {
   return refused('LOCKFILE_UNDETERMINED', detail === undefined ? LOCKFILE_UNDETERMINED_REASON : `${LOCKFILE_UNDETERMINED_REASON} ${detail}`);
 }
 
@@ -121,7 +136,7 @@ function undetermined(detail?: string): MutationTargetResolution {
  * Workspace patterns are matched with a strict subset of glob syntax, so
  * anything outside it is refused by name rather than guessed.
  */
-function unsupportedPattern(pattern: string): MutationTargetResolution {
+function unsupportedPattern(pattern: string): RefusedMutationTarget {
   return undetermined(`Workspace pattern not supported: ${pattern}`);
 }
 
@@ -136,13 +151,14 @@ async function readText(filePath: string, strict = false): Promise<ReadResult> {
   }
 }
 
-async function exists(filePath: string, strict = false): Promise<boolean | 'unreadable'> {
+async function probeFile(
+  filePath: string, strict: boolean, reason: 'membership' | 'lockfile', operation: 'probe' | 'lstat' = 'probe'
+): Promise<Awaited<ReturnType<typeof lstat>> | 'unreadable' | null> {
   try {
-    await observeProjectInput(filePath, path.basename(filePath).startsWith('pnpm-workspace.') ? 'membership' : 'lockfile', 'probe', () => lstat(filePath));
-    return true;
+    return await observeProjectInput(filePath, reason, operation, () => lstat(filePath));
   } catch (cause) {
     if (!(strict ? isMissingPathError(cause) : isFsError(cause))) throw cause;
-    return isMissingPathError(cause) ? false : 'unreadable';
+    return isMissingPathError(cause) ? null : 'unreadable';
   }
 }
 
@@ -162,7 +178,7 @@ function posixRelative(from: string, to: string): string {
   return relative === '' ? '.' : relative;
 }
 
-type Membership = { root: string; workspaceManifest: Record<string, unknown> | null } | { refusal: MutationTargetResolution };
+type Membership = { root: string; workspaceManifest: Record<string, unknown> | null } | { refusal: RefusedMutationTarget };
 
 /**
  * npm: the nearest ancestor whose package.json `workspaces` includes the
@@ -201,28 +217,25 @@ async function npmMembership(project: string, strict: boolean): Promise<Membersh
   }
 }
 
-/**
- * pnpm: the nearest pnpm-workspace.yaml at or above the project is the
- * workspace, whatever its `packages` say, because some pnpm versions do not
- * check membership. A file that does not list the project is refused: the
- * lockfile written then depends on the pnpm version.
- */
+function parseWorkspaceManifest(text: string): Record<string, unknown> | null {
+  try {
+    const document: unknown = loadYaml(text) ?? {};
+    return isRecord(document) ? document : null;
+  } catch (cause) {
+    if (!(cause instanceof YAMLException)) throw cause;
+    return null;
+  }
+}
+
+/** For pnpm, the nearest workspace file owns resolution even when membership is uncertain. */
 async function pnpmMembership(project: string, strict: boolean): Promise<Membership> {
   for (let dir = project; ; dir = path.dirname(dir)) {
-    const misnamed = await exists(path.join(dir, 'pnpm-workspace.yml'), strict);
-    if (misnamed !== false) return { refusal: undetermined() };
+    if (await probeFile(path.join(dir, 'pnpm-workspace.yml'), strict, 'membership') !== null) return { refusal: undetermined() };
     const source = await readText(path.join(dir, 'pnpm-workspace.yaml'), strict);
     if (source.status === 'unreadable') return { refusal: undetermined() };
     if (source.status === 'read') {
-      let document: unknown;
-      try {
-        document = loadYaml(source.text);
-      } catch (cause) {
-        if (!(cause instanceof YAMLException)) throw cause;
-        return { refusal: undetermined() };
-      }
-      if (document === null || document === undefined) document = {};
-      if (!isRecord(document)) return { refusal: undetermined() };
+      const document = parseWorkspaceManifest(source.text);
+      if (document === null) return { refusal: undetermined() };
       if (dir !== project) {
         const packages = document['packages'];
         if (!Array.isArray(packages) || !packages.every((entry): entry is string => typeof entry === 'string')) {
@@ -235,6 +248,77 @@ async function pnpmMembership(project: string, strict: boolean): Promise<Members
       return { root: dir, workspaceManifest: document };
     }
     if (path.dirname(dir) === dir) return { root: project, workspaceManifest: null };
+  }
+}
+
+const PNPM_WORKSPACE = 'pnpm-workspace.yaml';
+const MISNAMED_PNPM_WORKSPACES = [
+  'pnpm-workspace.yml', 'pnpm-workspaces.yaml', 'pnpm-workspaces.yml',
+  '.pnpm-workspace.yaml', '.pnpm-workspace.yml', '.pnpm-workspaces.yaml', '.pnpm-workspaces.yml',
+];
+
+function isCatalog(value: unknown): boolean {
+  return isRecord(value) && Object.values(value).every(specifier => typeof specifier === 'string');
+}
+
+async function allowsPnpmAtRoot(root: string): Promise<boolean> {
+  const source = await readText(path.join(root, 'package.json'));
+  if (source.status !== 'read') return source.status === 'absent';
+  try {
+    const manifest = parseManifest(source.text);
+    return manifest.otherPackageManager === null && manifest.packageManager?.name !== 'npm';
+  } catch (cause) {
+    if (!(cause instanceof SyntaxError)) throw cause;
+    return false;
+  }
+}
+
+async function readInferredWorkspace(filePath: string): Promise<string | null> {
+  try {
+    // Windows relies on the preceding lstat because O_NOFOLLOW is unavailable.
+    const handle = await open(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+    try {
+      if (!(await handle.stat()).isFile()) return null;
+      return await observeProjectInput(filePath, 'membership', 'read-no-follow', () => handle.readFile('utf8'));
+    } finally {
+      await handle.close();
+    }
+  } catch (cause) {
+    if (!isFsError(cause)) throw cause;
+    return null;
+  }
+}
+
+async function hasInstalledOutsidePnpmWorkspace(project: string, folder: string): Promise<boolean> {
+  // Standalone npm resolution already walked these ancestors.
+  for (let dir = project; ; dir = path.dirname(dir)) {
+    const workspacePath = path.join(dir, PNPM_WORKSPACE);
+    const workspace = await probeFile(workspacePath, false, 'membership', 'lstat');
+    if (workspace !== null) {
+      if (workspace === 'unreadable' || !workspace.isFile()) return false;
+      if (relatePaths(folder, dir) !== 'outside') return false;
+      const source = await readInferredWorkspace(workspacePath);
+      if (source === null) return false;
+      const document = parseWorkspaceManifest(source);
+      if (document === null) return false;
+      const { packages, catalog, catalogs } = document;
+      if (!Array.isArray(packages) || !packages.every((pattern): pattern is string => typeof pattern === 'string')) return false;
+      if (catalog != null && !isCatalog(catalog)) return false;
+      if (catalogs != null && (!isRecord(catalogs) || !Object.values(catalogs).every(isCatalog))) return false;
+      const relative = posixRelative(dir, project);
+      if (relative.split('/').some(segment => segment === 'node_modules' || segment === 'bower_components')) return false;
+      if (matchWorkspacePatterns(packages, relative).result !== 'included') return false;
+      const lockfile = await probeFile(path.join(dir, PNPM_LOCK), false, 'lockfile', 'lstat');
+      if (lockfile === null || lockfile === 'unreadable' || !lockfile.isFile()) return false;
+      // A read can succeed with different casing on some filesystems.
+      const entries: string[] = await observeProjectInput(dir, 'structure', 'search', () => readdir(dir)).catch((cause: unknown) => {
+        if (!isFsError(cause)) throw cause;
+        return [];
+      });
+      return entries.includes(PNPM_WORKSPACE) && await allowsPnpmAtRoot(dir);
+    }
+    const misnamed = await Promise.all(MISNAMED_PNPM_WORKSPACES.map(name => probeFile(path.join(dir, name), false, 'membership')));
+    if (misnamed.some(candidate => candidate !== null) || path.dirname(dir) === dir) return false;
   }
 }
 
@@ -274,15 +358,15 @@ async function resolveOrRefuse(input: ResolveMutationTargetInput): Promise<Mutat
   const membership = input.packageManager === 'npm' ? await npmMembership(project, strict) : await pnpmMembership(project, strict);
   if ('refusal' in membership) return membership.refusal;
   const root = membership.root;
-  if (relatePaths(canonicalFolder, root) === 'outside') return refused('OUTSIDE_FOLDER', OUTSIDE_FOLDER_REASON);
+  if (relatePaths(canonicalFolder, root) === 'outside') return outsideFolder(input.packageManager);
 
   let lockfileName: MutationTarget['lockfileName'];
   if (input.packageManager === 'pnpm') {
     lockfileName = PNPM_LOCK;
   } else {
-    const shrinkwrap = await exists(path.join(root, SHRINKWRAP), strict);
+    const shrinkwrap = await probeFile(path.join(root, SHRINKWRAP), strict, 'lockfile');
     if (shrinkwrap === 'unreadable') return undetermined();
-    lockfileName = shrinkwrap ? SHRINKWRAP : PACKAGE_LOCK;
+    lockfileName = shrinkwrap === null ? PACKAGE_LOCK : SHRINKWRAP;
   }
   const canonicalLockfile = path.join(root, lockfileName);
   let lockfileExists = false;
@@ -306,6 +390,9 @@ async function resolveOrRefuse(input: ResolveMutationTargetInput): Promise<Mutat
       throwOnUnexpectedError: strict,
     });
     if (override !== null) return refused(override.code, override.reason);
+  } else if (input.inferOutsidePnpmWorkspace && root === project && !lockfileExists &&
+      await hasInstalledOutsidePnpmWorkspace(project, canonicalFolder)) {
+    return outsideFolder('pnpm', INFERRED_OUTSIDE_PNPM_WORKSPACE_REASON);
   }
 
   // Consumers compare these with paths built from the folder's own

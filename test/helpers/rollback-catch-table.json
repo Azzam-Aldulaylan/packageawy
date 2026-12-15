@@ -2,7 +2,7 @@
   {
     "id": "upgradeAssistantCoordinator.ts#1",
     "file": "src/host/upgradeAssistantCoordinator.ts",
-    "line": 741,
+    "line": 793,
     "func": "constructor",
     "mode": "preserve",
     "allowed": "none",
@@ -22,7 +22,7 @@
   {
     "id": "mutationTarget.ts#1",
     "file": "src/host/mutationTarget.ts",
-    "line": 96,
+    "line": 104,
     "func": "nodePrefixes",
     "mode": "propagate",
     "allowed": "Default: any errno. Strict: probe",
@@ -32,7 +32,7 @@
   {
     "id": "mutationTarget.ts#2",
     "file": "src/host/mutationTarget.ts",
-    "line": 132,
+    "line": 148,
     "func": "readText",
     "mode": "propagate",
     "allowed": "Default: any errno. Strict: missingPath",
@@ -42,8 +42,8 @@
   {
     "id": "mutationTarget.ts#3",
     "file": "src/host/mutationTarget.ts",
-    "line": 142,
-    "func": "exists",
+    "line": 159,
+    "func": "probeFile",
     "mode": "propagate",
     "allowed": "Default: any errno. Strict: missingPath",
     "decision": "Default preserves the origin/main filesystem fallback. Strict propagates unlisted failures. Non-errno code failures propagate in both modes.",
@@ -52,7 +52,7 @@
   {
     "id": "mutationTarget.ts#4",
     "file": "src/host/mutationTarget.ts",
-    "line": 179,
+    "line": 196,
     "func": "npmMembership",
     "mode": "propagate",
     "allowed": "SyntaxError",
@@ -62,17 +62,47 @@
   {
     "id": "mutationTarget.ts#5",
     "file": "src/host/mutationTarget.ts",
-    "line": 219,
-    "func": "pnpmMembership",
+    "line": 224,
+    "func": "parseWorkspaceManifest",
     "mode": "propagate",
     "allowed": "YAMLException",
-    "decision": "Only the listed condition is ordinary. Every other error propagates or settles unknown and fences.",
+    "decision": "Invalid YAML refuses a known pnpm project and leaves an npm target in place during inference. Other exceptions propagate.",
     "fsMode": "Strict mutation or parse boundary"
   },
   {
     "id": "mutationTarget.ts#6",
     "file": "src/host/mutationTarget.ts",
-    "line": 244,
+    "line": 270,
+    "func": "allowsPnpmAtRoot",
+    "mode": "propagate",
+    "allowed": "SyntaxError",
+    "decision": "A malformed workspace root manifest leaves the original npm target in place.",
+    "fsMode": "Parse boundary"
+  },
+  {
+    "id": "mutationTarget.ts#7",
+    "file": "src/host/mutationTarget.ts",
+    "line": 286,
+    "func": "readInferredWorkspace",
+    "mode": "propagate",
+    "allowed": "Filesystem errno",
+    "decision": "A failed workspace read leaves the original npm target in place. Other exceptions propagate.",
+    "fsMode": "Read-only workspace inference"
+  },
+  {
+    "id": "mutationTarget.ts#8",
+    "file": "src/host/mutationTarget.ts",
+    "line": 314,
+    "func": "hasInstalledOutsidePnpmWorkspace",
+    "mode": "propagate",
+    "allowed": "Filesystem errno",
+    "decision": "An unreadable directory cannot confirm the exact workspace filename. Other exceptions propagate.",
+    "fsMode": "Read-only workspace inference"
+  },
+  {
+    "id": "mutationTarget.ts#9",
+    "file": "src/host/mutationTarget.ts",
+    "line": 330,
     "func": "resolveMutationTarget",
     "mode": "propagate",
     "allowed": "Default: any errno. Strict: none",
@@ -80,9 +110,9 @@
     "fsMode": "Graceful default / explicit strict"
   },
   {
-    "id": "mutationTarget.ts#7",
+    "id": "mutationTarget.ts#10",
     "file": "src/host/mutationTarget.ts",
-    "line": 290,
+    "line": 377,
     "func": "resolveOrRefuse",
     "mode": "propagate",
     "allowed": "Default: any errno. Strict: none",
@@ -362,7 +392,7 @@
   {
     "id": "projectResolution.ts#1",
     "file": "src/host/projectResolution.ts",
-    "line": 105,
+    "line": 108,
     "func": "readIfExists",
     "mode": "propagate",
     "allowed": "Default: any errno. Strict: read",
@@ -372,17 +402,17 @@
   {
     "id": "projectResolution.ts#2",
     "file": "src/host/projectResolution.ts",
-    "line": 143,
+    "line": 144,
     "func": "findLockfile",
     "mode": "propagate",
-    "allowed": "Filesystem errno",
-    "decision": "An unavailable candidate is omitted like a failed search entry. Non-errno failures propagate.",
+    "allowed": "missingPath",
+    "decision": "A missing candidate is omitted. Every other probe failure propagates.",
     "fsMode": "Read-only lockfile discovery"
   },
   {
     "id": "upgradeAssistantCoordinator.ts#2",
     "file": "src/host/upgradeAssistantCoordinator.ts",
-    "line": 756,
+    "line": 808,
     "func": "reportDependencyTask",
     "mode": "preserve",
     "allowed": "none",
@@ -392,7 +422,7 @@
   {
     "id": "upgradeAssistantCoordinator.ts#3",
     "file": "src/host/upgradeAssistantCoordinator.ts",
-    "line": 916,
+    "line": 993,
     "func": "reserveMutation",
     "mode": "refuse",
     "allowed": "none",
@@ -402,7 +432,7 @@
   {
     "id": "upgradeAssistantCoordinator.ts#4",
     "file": "src/host/upgradeAssistantCoordinator.ts",
-    "line": 940,
+    "line": 1048,
     "func": "restoreGuard",
     "mode": "propagate",
     "allowed": "read",
@@ -412,7 +442,7 @@
   {
     "id": "upgradeAssistantCoordinator.ts#5",
     "file": "src/host/upgradeAssistantCoordinator.ts",
-    "line": 956,
+    "line": 1064,
     "func": "logChangeFailure",
     "mode": "preserve",
     "allowed": "none",
@@ -422,7 +452,7 @@
   {
     "id": "upgradeAssistantCoordinator.ts#8",
     "file": "src/host/upgradeAssistantCoordinator.ts",
-    "line": 997,
+    "line": 1126,
     "func": "reconcileRollback",
     "mode": "propagate",
     "allowed": "none",
@@ -432,7 +462,7 @@
   {
     "id": "upgradeAssistantCoordinator.ts#21",
     "file": "src/host/upgradeAssistantCoordinator.ts",
-    "line": 3080,
+    "line": 3199,
     "func": "executeStoredRemediation",
     "mode": "propagate",
     "allowed": "FetchError",
@@ -442,7 +472,7 @@
   {
     "id": "upgradeAssistantCoordinator.ts#22",
     "file": "src/host/upgradeAssistantCoordinator.ts",
-    "line": 3243,
+    "line": 3376,
     "func": "executeStoredRemediation",
     "mode": "propagate",
     "allowed": "none",
@@ -452,7 +482,7 @@
   {
     "id": "upgradeAssistantCoordinator.ts#23",
     "file": "src/host/upgradeAssistantCoordinator.ts",
-    "line": 3355,
+    "line": 3492,
     "func": "executeStoredAnalysis",
     "mode": "propagate",
     "allowed": "read",
@@ -462,7 +492,7 @@
   {
     "id": "upgradeAssistantCoordinator.ts#24",
     "file": "src/host/upgradeAssistantCoordinator.ts",
-    "line": 3624,
+    "line": 3773,
     "func": "executeStoredAnalysis",
     "mode": "propagate",
     "allowed": "none",
@@ -472,7 +502,7 @@
   {
     "id": "upgradeAssistantCoordinator.ts#25",
     "file": "src/host/upgradeAssistantCoordinator.ts",
-    "line": 3880,
+    "line": 4071,
     "func": "executeStoredRemoval",
     "mode": "propagate",
     "allowed": "none",
@@ -482,7 +512,7 @@
   {
     "id": "upgradeAssistantCoordinator.ts#26",
     "file": "src/host/upgradeAssistantCoordinator.ts",
-    "line": 4068,
+    "line": 4289,
     "func": "executeStoredRemoval",
     "mode": "propagate",
     "allowed": "none",
@@ -1222,7 +1252,7 @@
   {
     "id": "upgradeAssistantCoordinator.ts#6",
     "file": "src/host/upgradeAssistantCoordinator.ts",
-    "line": 962,
+    "line": 1078,
     "func": "refreshAfterCompletion",
     "mode": "presentation",
     "allowed": "post-completion refresh errors",
@@ -1232,7 +1262,7 @@
   {
     "id": "upgradeAssistantCoordinator.ts#7",
     "file": "src/host/upgradeAssistantCoordinator.ts",
-    "line": 965,
+    "line": 1082,
     "func": "refreshAfterCompletion",
     "mode": "presentation-diagnostic",
     "allowed": "post-completion refresh errors",

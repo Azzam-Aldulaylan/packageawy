@@ -286,6 +286,17 @@ function noUpgrade(rowOverrides, panelOverrides = {}) {
   return html;
 }
 
+for (const packageManager of ['npm', 'pnpm']) {
+  test(`the Upgrade review points to the ${packageManager} workspace root when the installed version is missing`, () => {
+    for (const unresolvable of ['no-lockfile', undefined]) {
+      const row = { current: null, wanted: null, latest: null, unresolvable };
+      const html = noUpgrade(row, { workspaceRootOutsideFolder: packageManager });
+      assert.ok(html.includes('The installed version is unknown. Open the workspace root to check installed versions and which changes are available.'));
+      assert.doesNotMatch(html, /Install dependencies|>Refresh</);
+    }
+  });
+}
+
 test('"No newer version" is only said when versions were actually compared', () => {
   const upToDate = noUpgrade({});
   assert.match(upToDate, /No newer version is currently available for lodash\./);

@@ -43,18 +43,20 @@ function parse(pattern: string): Segment[] | null {
 const wildcardMatches = (name: string): boolean => !name.startsWith('.');
 
 function matches(segments: readonly Segment[], names: readonly string[]): boolean {
-  const [segment, ...restSegments] = segments;
-  if (segment === undefined) return names.length === 0;
-  const [name, ...restNames] = names;
-  switch (segment.kind) {
-    case 'globstar':
-      if (matches(restSegments, names)) return true;
-      return name !== undefined && wildcardMatches(name) && matches(segments, restNames);
-    case 'star':
-      return name !== undefined && wildcardMatches(name) && matches(restSegments, restNames);
-    case 'name':
-      return name === segment.name && matches(restSegments, restNames);
+  // Each cell records whether the pattern so far matches that prefix of the path.
+  let prefixes = [true, ...names.map(() => false)];
+  for (const segment of segments) {
+    const next = [segment.kind === 'globstar' && prefixes[0]!];
+    for (const [index, name] of names.entries()) {
+      if (segment.kind === 'globstar') {
+        next.push(prefixes[index + 1]! || (next[index]! && wildcardMatches(name)));
+      } else {
+        next.push(prefixes[index]! && (segment.kind === 'star' ? wildcardMatches(name) : name === segment.name));
+      }
+    }
+    prefixes = next;
   }
+  return prefixes[names.length]!;
 }
 
 /**

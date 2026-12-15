@@ -13,7 +13,7 @@ import { test } from 'node:test';
 
 const { UpgradeAssistantCoordinator } = await import('../out/host/upgradeAssistantCoordinator.js');
 const { loadProject } = await import('../out/host/projectResolution.js');
-const { OUTSIDE_FOLDER_REASON, PATH_ESCAPES_REASON } = await import('../out/host/mutationTarget.js');
+const { INFERRED_OUTSIDE_PNPM_WORKSPACE_REASON, OUTSIDE_FOLDER_REASON, PATH_ESCAPES_REASON } = await import('../out/host/mutationTarget.js');
 const {
   LOCKFILE_UNDETERMINED_REASON,
   PNPMFILE_REASON,
@@ -28,6 +28,8 @@ const {
 const { computeSourceFingerprint, sourceFingerprintsMatch } = await import('../out/core/cache/sourceFingerprint.js');
 const { isHostToWebviewMessage } = await import('../out/host/webviewProtocol.js');
 import { refusedTarget, resolvedTarget } from './helpers/mutation-target.mjs';
+import { choices } from './helpers/recovery.mjs';
+import { ProjectMutationLocks } from '../out/host/projectMutationLock.js';
 
 const REFUSALS = [
   refusedTarget('OUTSIDE_FOLDER', OUTSIDE_FOLDER_REASON),
@@ -165,6 +167,7 @@ function realCoordinator(folderPath, dir, onInstall) {
       return (await walk(folderPath)).filter((file) => names.includes(path.basename(file)));
     },
     showWarningMessage: () => {},
+    showModalWarning: async () => 'Skip',
     showInformationMessage: () => {},
     showErrorMessage: () => {},
     async updateWorkspaceSetting() {},
@@ -176,7 +179,8 @@ function realCoordinator(folderPath, dir, onInstall) {
     },
   };
   const environment = { env: {}, homeDir: path.join(folderPath, '.no-home'), platform: process.platform, nodePrefixes: [] };
-  const read = () => loadProject(platform, candidate, undefined, environment);
+  const read = (_candidate, strict, skipOutsidePnpmInference) =>
+    loadProject(platform, candidate, undefined, environment, strict, skipOutsidePnpmInference);
   const coordinator = new UpgradeAssistantCoordinator({
     platform,
     sink: { postMessage: (message) => {
@@ -197,9 +201,10 @@ function realCoordinator(folderPath, dir, onInstall) {
     isDisposed: () => false,
     reloadFinalState: async () => {},
     flushDeferredChanges: async () => {},
+    mutationLocks: new ProjectMutationLocks(),
     loadProject: read,
   });
-  return { coordinator, messages, commands };
+  return { coordinator, messages, commands, read };
 }
 
 async function reviewRemoval(fixture) {
@@ -208,6 +213,26 @@ async function reviewRemoval(fixture) {
   assert.ok(review, `the removal review was posted: ${JSON.stringify(fixture.messages.at(-1))}`);
   return review.analysis.analysisId;
 }
+
+test('a matching pnpm workspace with scalar versioning is refused before any command runs', async t => {
+  const root = await tempRoot(t);
+  const member = path.join(root, 'packages/app');
+  await write(root, {
+    'package.json': '{"name":"repo","private":true}',
+    'packages/app/package.json': MEMBER_MANIFEST,
+    'pnpm-workspace.yaml': 'packages: ["packages/*"]\nversioning: 1\n',
+    'pnpm-lock.yaml': 'lockfileVersion: 9\n',
+  });
+  const fixture = realCoordinator(member, '', async () => assert.fail('Unexpected package manager invocation'));
+  const { mutationTarget } = await fixture.read();
+  assert.equal(mutationTarget.refusal.code, 'OUTSIDE_FOLDER');
+  assert.equal(mutationTarget.refusal.workspacePackageManager, 'pnpm');
+  await fixture.coordinator.handleAnalyzeBulkRemove({ changes: [{ package: 'react' }] });
+  assert.deepEqual(fixture.messages.findLast(message => message.status === 'remove-error')?.error, {
+    code: 'CHANGES_UNAVAILABLE', message: INFERRED_OUTSIDE_PNPM_WORKSPACE_REASON,
+  });
+  assert.deepEqual(fixture.commands, []);
+});
 
 test('a topology change between review and apply invalidates the review and writes nothing', async (t) => {
   const root = await tempRoot(t);
@@ -371,6 +396,60 @@ test('an automatic rollback resolves the target again and leaves files alone whe
   assert.doesNotMatch(await readFile(path.join(root, 'packages/app/package.json'), 'utf8'), /react/);
 });
 
+for (const reopen of [false, true]) {
+  test(`npm files deleted or staged inside a pnpm workspace are restored ${reopen ? 'after reopening' : 'after a failed install'}`, async t => {
+    const root = await tempRoot(t);
+    const member = path.join(root, 'packages/app');
+    const memberLockfile = path.join(member, 'package-lock.json');
+    await write(root, {
+      'package.json': '{"name":"repo","private":true}',
+      'pnpm-workspace.yaml': 'packages:\n  - packages/*\n',
+      'packages/app/package.json': MEMBER_MANIFEST,
+      'packages/app/package-lock.json': MEMBER_LOCKFILE,
+      'pnpm-lock.yaml': 'lockfileVersion: 9\n',
+    });
+    const fixture = realCoordinator(member, '', async () => {
+      await rm(memberLockfile);
+      const outside = await fixture.read();
+      assert.equal(outside.packageManager, 'npm');
+      assert.equal(outside.mutationTarget.refusal.code, 'OUTSIDE_FOLDER');
+      assert.equal(outside.mutationTarget.refusal.workspacePackageManager, 'pnpm');
+      return reopen ? undefined : 1;
+    });
+    const before = await fixture.read();
+    assert.equal(before.packageManager, 'npm');
+    assert.equal(before.mutationTarget.target.lockfilePath, memberLockfile);
+    const analysisId = await reviewRemoval(fixture);
+    await fixture.coordinator.handleConfirmRemove({ analysisId });
+    assert.deepEqual(fixture.commands, [{ command: 'install', cwd: member }]);
+
+    if (reopen) {
+      assert.equal(fixture.messages.findLast(message => message.status === 'remove-error').error.code, 'OUTCOME_UNKNOWN');
+      assert.equal(await exists(memberLockfile), false);
+      fixture.coordinator.disposeWhenIdle();
+      const reopened = realCoordinator(member, '', async () => assert.fail('Recovery should restore the recorded files directly'));
+      assert.equal((await reopened.read()).mutationTarget.refusal.workspacePackageManager, 'pnpm');
+      await reopened.coordinator.recovery.inspect();
+      const view = reopened.messages.findLast(message => message.status === 'recovery').recovery;
+      assert.equal(view.files.find(file => file.path === 'package-lock.json').current, 'absent');
+      await reopened.coordinator.recovery.start(true, view.claim);
+      const claimed = reopened.messages.findLast(message => message.status === 'recovery').recovery;
+      assert.equal(claimed.canApply, true);
+      await reopened.coordinator.recovery.apply(choices(claimed, 'restore'));
+      assert.equal(reopened.messages.findLast(message => message.status === 'recovery').recovery.state, 'completed');
+      assert.deepEqual(reopened.commands, []);
+    } else {
+      const result = fixture.messages.findLast(message => message.status === 'remove-result');
+      assert.equal(result?.result.rollback, 'succeeded', JSON.stringify(fixture.messages.at(-1)));
+    }
+
+    assert.equal(await readFile(path.join(member, 'package.json'), 'utf8'), MEMBER_MANIFEST);
+    assert.equal(await readFile(memberLockfile, 'utf8'), MEMBER_LOCKFILE);
+    assert.equal((await fixture.read()).mutationTarget.identity, before.mutationTarget.identity);
+    assert.equal(await readFile(path.join(root, 'pnpm-lock.yaml'), 'utf8'), 'lockfileVersion: 9\n');
+  });
+}
+
 test("a transitive fix's reinstall after rollback resolves the target again first", async (t) => {
   const root = await tempRoot(t);
   await write(root, { 'package.json': MEMBER_MANIFEST, 'package-lock.json': MEMBER_LOCKFILE });
@@ -432,7 +511,6 @@ test("a transitive fix's reinstall after rollback resolves the target again firs
 });
 
 test('no lock without a resolved target: the selected folder is never used as a key', async (t) => {
-  const { ProjectMutationLocks } = await import('../out/host/projectMutationLock.js');
   const root = await tempRoot(t);
   const locks = new ProjectMutationLocks();
   assert.ok(locks.tryAcquire(root, {}), 'another window holds the folder as a target root');

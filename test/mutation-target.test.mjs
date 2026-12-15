@@ -5,6 +5,7 @@
  */
 
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { chmod, mkdir, realpath, rm, stat, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -308,6 +309,19 @@ test('workspace patterns support plain paths, a trailing /* and /** segments', (
   // A wildcard does not match a name that starts with a dot.
   excluded(['packages/*'], 'packages/.hidden');
   included(['packages/.hidden'], 'packages/.hidden');
+});
+
+test('workspace matching takes bounded work on deep paths with many globstars', () => {
+  const module = new URL('../out/core/workspace/patterns.js', import.meta.url).href;
+  execFileSync(process.execPath, ['--input-type=module', '--eval', `
+    import assert from 'node:assert/strict';
+    import { matchWorkspacePatterns } from ${JSON.stringify(module)};
+    const path = Array(50).fill('a').join('/');
+    for (const pattern of [Array(20).fill('**').join('/'), Array(20).fill('**/a').join('/')]) {
+      assert.deepEqual(matchWorkspacePatterns([pattern + '/missing'], path), { result: 'excluded' });
+      assert.deepEqual(matchWorkspacePatterns([pattern + '/tail'], path + '/tail'), { result: 'included' });
+    }
+  `], { timeout: 5_000 });
 });
 
 test('every other pattern form is reported as unsupported, by the pattern itself', () => {

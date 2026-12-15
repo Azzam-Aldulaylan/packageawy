@@ -14,7 +14,7 @@ import { filterEmptyStateTitle } from '../../src/host/emptyStateCopy.js';
 import type { HygieneFilterId } from '../../src/host/hygieneFilter.js';
 import { hygieneFilterCounts, hygieneFilterPredicate } from '../../src/host/hygieneFilter.js';
 import { manageRemovalReadyPackage } from '../../src/host/manageRemovalFlow.js';
-import { partialResultsText } from '../../src/host/partialResultsCopy.js';
+import { dashboardReadOnlyReason, partialResultsText } from '../../src/host/partialResultsCopy.js';
 import { ADVISORY_CHECK_OFF_TEXT } from '../../src/host/severityDisplay.js';
 import { signInHostsByPackage, updatesSettled } from '../../src/host/registrySignIn.js';
 import type { PageSize } from '../../src/host/pagination.js';
@@ -3043,6 +3043,7 @@ export function App(): ReactElement {
                 actionsDisabled={manageActionsDisabled}
                 upgradeDisabled={manageUpgradeDisabled}
                 updateResolutionAvailable={!manageData.availability.unavailableUpdatePackages.includes(row.name)}
+                workspaceRootOutsideFolder={manageData.workspaceRootOutsideFolder}
                 advisoriesAvailable={manageData.availability.advisories === 'complete'}
                 advisoriesOff={manageData.availability.advisories === 'off'}
                 blockClose={
@@ -3284,6 +3285,7 @@ function Dashboard({
   // say both "refreshing" and which facts are unavailable. Status precedence
   // on the wire must never hide the latter.
   const degraded = partialResultsText(data);
+  const readOnlyReason = dashboardReadOnlyReason(data);
   // Only a convenience: the host independently rejects any upgrade request
   // against stale/revalidating data regardless of what this webview shows
   // (DashboardController.isEligible/beginRevalidation). This just keeps a
@@ -3391,8 +3393,8 @@ function Dashboard({
         </StatusBanner>
       ) : null}
 
-      {data.readOnlyReason === undefined ? null : (
-        <StatusBanner tone="info">{data.readOnlyReason}</StatusBanner>
+      {readOnlyReason === undefined ? null : (
+        <StatusBanner tone="info">{readOnlyReason}</StatusBanner>
       )}
 
       {status === 'empty' ? (

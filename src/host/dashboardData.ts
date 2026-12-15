@@ -17,6 +17,7 @@ import { safeDiagnosticCode } from '../core/diagnostics.js';
 import type { ScanSnapshot } from '../core/cache/schema.js';
 import type { DashboardData, HostToWebviewMessage, SelectedProjectInfo } from './webviewProtocol.js';
 import { immutableJsonCopy } from '../core/immutableJson.js';
+import { readOnlyReasonFor, type ChangeSource } from './packageManagerSupport.js';
 import { updatesSettled } from './registrySignIn.js';
 
 /** Caller-built/legacy cache rows still cross the descriptor-audited copy boundary. */
@@ -50,7 +51,7 @@ export function toDashboardData(
   canChangeProject: boolean,
   buildInfo: BuildInfo,
   generatedAt: string = new Date().toISOString(),
-  readOnlyReason?: string
+  changeSource?: ChangeSource
 ): DashboardData {
   const data: DashboardData = {
     rows: immutableRows(result.rows),
@@ -73,7 +74,14 @@ export function toDashboardData(
   }
   if (result.packageManager !== undefined) data.packageManager = result.packageManager;
   if (result.lockfileMissing === true) data.lockfileMissing = true;
-  if (readOnlyReason !== undefined) data.readOnlyReason = readOnlyReason;
+  if (changeSource !== undefined) {
+    const readOnlyReason = readOnlyReasonFor(changeSource);
+    if (readOnlyReason !== undefined) data.readOnlyReason = readOnlyReason;
+    const target = changeSource.mutationTarget;
+    if (changeSource.otherPackageManager == null && target?.ok === false && target.refusal.code === 'OUTSIDE_FOLDER') {
+      data.workspaceRootOutsideFolder = target.refusal.workspacePackageManager;
+    }
+  }
   return data;
 }
 
@@ -94,9 +102,9 @@ export function toHostToWebviewMessage(
   canChangeProject: boolean,
   buildInfo: BuildInfo,
   generatedAt?: string,
-  readOnlyReason?: string
+  changeSource?: ChangeSource
 ): HostToWebviewMessage {
-  const data = toDashboardData(result, project, canChangeProject, buildInfo, generatedAt, readOnlyReason);
+  const data = toDashboardData(result, project, canChangeProject, buildInfo, generatedAt, changeSource);
   if (options.isEmpty) return { status: 'empty', data };
   if (options.isStale) return { status: 'stale', data };
   if (
