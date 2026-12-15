@@ -198,13 +198,16 @@ export function isScanDataAvailability(value: unknown): value is ScanDataAvailab
   if (!Array.isArray(unavailable) || !unavailable.every((name) => typeof name === 'string' && name !== '')) return false;
   const unavailableNames = new Set(unavailable);
   if (unavailableNames.size !== unavailable.length) return false;
-  if (!isAbsentOr(value['signInRequired'], (v) => isRegistryFailureGroups(v, unavailableNames))) return false;
-  if (!isAbsentOr(value['insecureRegistries'], (v) => isRegistryFailureGroups(v, unavailableNames, true))) return false;
+  if (!isAbsentOr(value['signInRequired'], (v) => isRegistryFailureGroups(v, unavailableNames, 'https'))) return false;
+  if (!isAbsentOr(value['insecureRegistries'], (v) => isRegistryFailureGroups(v, unavailableNames, 'http'))) return false;
+  if (!isAbsentOr(value['registryConnectionFailures'], (v) => isRegistryFailureGroups(v, unavailableNames, 'https', true))) return false;
   return updates === 'complete' ? unavailable.length === 0 : unavailable.length > 0;
 }
 
-/** Each group names a distinct host. Its packages are unavailable ones, each in one group only. */
-function isRegistryFailureGroups(value: unknown, unavailable: ReadonlySet<string>, hostnameOnly = false): boolean {
+/** Each unavailable package occurs in at most one group of the given notice. */
+function isRegistryFailureGroups(
+  value: unknown, unavailable: ReadonlySet<string>, protocol: 'http' | 'https', withReason = false
+): boolean {
   if (!Array.isArray(value) || value.length === 0) return false;
   const hosts = new Set<string>();
   const seen = new Set<string>();
@@ -212,9 +215,13 @@ function isRegistryFailureGroups(value: unknown, unavailable: ReadonlySet<string
     if (!isRecord(group)) return false;
     const host = group['registryHost'];
     const packages = group['packages'];
-    if (typeof host !== 'string' || host === '' || hosts.has(host)) return false;
-    if (hostnameOnly && registryHost(`http://${host}`) !== host) return false;
-    hosts.add(host);
+    if (typeof host !== 'string' || host === '') return false;
+    if (registryHost(`${protocol}://${host}`) !== host) return false;
+    const reason = group['reason'];
+    if (withReason && reason !== 'certificate' && reason !== 'refused' && reason !== 'network') return false;
+    const key = withReason ? `${String(reason)}:${host}` : host;
+    if (hosts.has(key)) return false;
+    hosts.add(key);
     if (!Array.isArray(packages) || packages.length === 0) return false;
     return packages.every((name: unknown) => {
       if (typeof name !== 'string' || !unavailable.has(name) || seen.has(name)) return false;

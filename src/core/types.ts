@@ -101,8 +101,10 @@ export interface ScanDataAvailability {
    * (401/403), grouped by registry host. Absent when there are none.
    */
   signInRequired?: RegistrySignInGroup[];
-  /** Unavailable packages whose registry uses HTTP, grouped by hostname. */
+  /** Unavailable packages whose registry uses HTTP, grouped by host. */
   insecureRegistries?: RegistryUpdateFailureGroup[];
+  /** Unavailable packages grouped by registry host and connection failure. */
+  registryConnectionFailures?: RegistryConnectionFailureGroup[];
 }
 
 export interface RegistryUpdateFailureGroup {
@@ -112,6 +114,12 @@ export interface RegistryUpdateFailureGroup {
 }
 
 export type RegistrySignInGroup = RegistryUpdateFailureGroup;
+
+export type RegistryConnectionFailure = 'certificate' | 'refused' | 'network';
+
+export interface RegistryConnectionFailureGroup extends RegistryUpdateFailureGroup {
+  reason: RegistryConnectionFailure;
+}
 
 export interface Advisory {
   id: number | string;
@@ -274,4 +282,6 @@ export interface ResolvedRegistry {
   source: 'project-npmrc' | 'user-npmrc' | 'default';
   /** Scoped overrides, e.g. "@myco" -> "https://registry.myco.com". */
   scoped: Record<string, string>;
+  /** The project or its workspace root sets an npm TLS option. */
+  projectTlsSettings?: true;
 }

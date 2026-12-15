@@ -81,17 +81,20 @@ test('mixed failures point to the log only for unexplained checks', () => {
     'Updates for 2 packages are unavailable because their registry, npm.example.com, uses HTTP. Packageawy only connects to registries over HTTPS. 1 package update check unavailable. See the Packageawy log for the reason.');
 });
 
-test('the scan groups refused HTTP lookups by sanitized hostname and follows alias routing', async () => {
+test('the scan groups refused HTTP lookups by sanitized host and follows alias routing', async () => {
   const result = await buildPackageRows({
     root: '/app',
-    manifestText: JSON.stringify({ dependencies: { '@scope/name': '^1.0.0', compat: 'npm:@scope/real@^1.0.0', other: '^1.0.0' } }),
+    manifestText: JSON.stringify({ dependencies: { '@scope/name': '^1.0.0', compat: 'npm:@scope/real@^1.0.0', '@other/name': '^1.0.0', other: '^1.0.0' } }),
     lockfileText: JSON.stringify({ lockfileVersion: 1, dependencies: {
-      '@scope/name': { version: '1.0.0' }, compat: { version: 'npm:@scope/real@1.2.3' }, other: { version: '1.0.0' },
+      '@scope/name': { version: '1.0.0' }, compat: { version: 'npm:@scope/real@1.2.3' }, '@other/name': { version: '1.0.0' }, other: { version: '1.0.0' },
     } }),
     registry: 'http://user:secret@[2001:0db8::1]:8080/private?auth=token',
     resolvedRegistry: {
       url: 'http://user:secret@[2001:0db8::1]:8080/private?auth=token', source: 'project-npmrc',
-      scoped: { '@scope': 'http://operator:password@NPM.example.com:8443/repository?key=credential' },
+      scoped: {
+        '@scope': 'http://operator:password@NPM.example.com:8443/repository?key=credential#fragment',
+        '@other': 'http://npm.example.com:443/repository',
+      },
     },
     etagStore: new MemoryEtagStore(),
     publicAdvisoryCheck: false,
@@ -99,14 +102,17 @@ test('the scan groups refused HTTP lookups by sanitized hostname and follows ali
   });
   assert.equal(isScanDataAvailability(result.availability), true);
   assert.deepEqual(result.availability.insecureRegistries, [
-    httpGroup('npm.example.com', '@scope/name', 'compat'),
-    httpGroup('[2001:db8::1]', 'other'),
+    httpGroup('npm.example.com:8443', '@scope/name', 'compat'),
+    httpGroup('npm.example.com:443', '@other/name'),
+    httpGroup('[2001:db8::1]:8080', 'other'),
   ]);
+  assert.equal(partialResultsText(data({ availability: result.availability })),
+    'Updates for 4 packages are unavailable because their registries use HTTP (npm.example.com:8443, npm.example.com:443, [2001:db8::1]:8080). Packageawy only connects to registries over HTTPS.');
 });
 
-test('cached and webview HTTP groups accept only sanitized hostnames', () => {
-  for (const host of ['http://npm.example.com', 'user:secret@npm.example.com', 'npm.example.com:8080',
-    'npm.example.com/private', 'npm.example.com?key=token', '[2001:db8::1]:8080', '[:::]']) {
+test('cached and webview HTTP groups accept only sanitized hosts', () => {
+  for (const host of ['http://npm.example.com', 'user:secret@npm.example.com', 'npm.example.com:80',
+    'npm.example.com/private', 'npm.example.com?key=token', 'npm.example.com#fragment', '[:::]', 'npm.example.com:65536']) {
     assert.equal(isScanDataAvailability(httpAvailability(httpGroup(host, 'a'))), false, host);
   }
 });

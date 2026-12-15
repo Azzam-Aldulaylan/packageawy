@@ -59,12 +59,12 @@ export function isAuditUnavailableReason(value: unknown): value is AuditUnavaila
   return typeof value === 'string' && AUDIT_UNAVAILABLE_REASONS.has(value);
 }
 
-/** The registry's host name only, or undefined when the URL cannot be parsed. */
+/** The registry hostname and any non-default port. */
 export function registryHost(registryUrl: string | undefined): string | undefined {
   if (registryUrl === undefined) return undefined;
   try {
-    const host = new URL(registryUrl).hostname;
-    return /^(?:[a-z0-9.-]{1,253}|\[[a-f0-9:]+\])$/i.test(host) ? host.toLowerCase() : undefined;
+    const url = new URL(registryUrl);
+    return /^(?:[a-z0-9.-]{1,253}|\[[a-f0-9:]+\])$/i.test(url.hostname) ? url.host.toLowerCase() : undefined;
   } catch {
     return undefined;
   }

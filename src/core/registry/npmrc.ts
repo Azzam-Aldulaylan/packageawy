@@ -214,6 +214,7 @@ export function resolveRegistry(options: ResolveOptions): ResolveResult {
   let source: ResolvedRegistry['source'] = 'default';
   const scoped: Record<string, string> = {};
   const rejectedForExpansion: string[] = [];
+  let projectTlsSettings = false;
 
   const layers: Array<{
     text: string | undefined;
@@ -238,6 +239,10 @@ export function resolveRegistry(options: ResolveOptions): ResolveResult {
     rejectedForExpansion.push(...parsed.rejectedForExpansion);
 
     for (const entry of parsed.entries) {
+      if (layer.origin === 'project-npmrc' && (
+        (entry.key === 'strict-ssl' && /^(?:true|false)$/i.test(entry.value)) ||
+        ((entry.key === 'cafile' || entry.key === 'ca' || entry.key === 'ca[]') && entry.value !== '')
+      )) projectTlsSettings = true;
       if (entry.key === 'registry') {
         if (isUsableRegistryUrl(entry.value)) {
           url = entry.value;
@@ -253,7 +258,7 @@ export function resolveRegistry(options: ResolveOptions): ResolveResult {
     }
   }
 
-  return { registry: { url, source, scoped }, rejectedForExpansion };
+  return { registry: { url, source, scoped, ...(projectTlsSettings ? { projectTlsSettings: true } : {}) }, rejectedForExpansion };
 }
 
 /**

@@ -229,6 +229,7 @@ export function UpgradeReviewPanel({
   onRefreshDashboard,
   updateResolutionAvailable = true,
   workspaceRootOutsideFolder,
+  packageManagerReadOnlyReason,
   refreshDisabled,
   onChangeTab,
   onOpenAdvisory,
@@ -265,6 +266,7 @@ export function UpgradeReviewPanel({
   /** False when this package's update check failed in the last scan. */
   updateResolutionAvailable?: boolean;
   workspaceRootOutsideFolder?: SupportedPackageManager | undefined;
+  packageManagerReadOnlyReason?: string | undefined;
   /**
    * Disables the Refresh buttons (the dashboard's own rule). Separate from
    * `disabled`: upgrades are disabled after an incomplete scan, which is
@@ -335,8 +337,10 @@ export function UpgradeReviewPanel({
     </div>
   );
 
-  if (workspaceRootOutsideFolder !== undefined || (!active && row.upgradeTo === null)) {
-    const noUpgrade = noUpgradeExplanation(row, updateResolutionAvailable, workspaceRootOutsideFolder);
+  if (packageManagerReadOnlyReason !== undefined || workspaceRootOutsideFolder !== undefined || (!active && row.upgradeTo === null)) {
+    const noUpgrade = packageManagerReadOnlyReason === undefined
+      ? noUpgradeExplanation(row, updateResolutionAvailable, workspaceRootOutsideFolder)
+      : { text: packageManagerReadOnlyReason, refresh: false };
     const content = (
       <div className="review-panel__empty review-panel__empty--upgrade">
         <span className="review-panel__empty-icon" aria-hidden="true">
@@ -352,7 +356,7 @@ export function UpgradeReviewPanel({
         ) : null}
       </div>
     );
-    return workspaceRootOutsideFolder === undefined ? withTargetSelector(content) : content;
+    return packageManagerReadOnlyReason === undefined && workspaceRootOutsideFolder === undefined ? withTargetSelector(content) : content;
   }
 
   if (!active) {

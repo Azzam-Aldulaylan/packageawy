@@ -3044,6 +3044,7 @@ export function App(): ReactElement {
                 upgradeDisabled={manageUpgradeDisabled}
                 updateResolutionAvailable={!manageData.availability.unavailableUpdatePackages.includes(row.name)}
                 workspaceRootOutsideFolder={manageData.workspaceRootOutsideFolder}
+                packageManagerReadOnlyReason={manageData.otherPackageManager === undefined ? undefined : manageData.readOnlyReason}
                 advisoriesAvailable={manageData.availability.advisories === 'complete'}
                 advisoriesOff={manageData.availability.advisories === 'off'}
                 blockClose={
