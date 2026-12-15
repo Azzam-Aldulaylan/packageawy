@@ -105,7 +105,7 @@ test('a kept removal without build or test checks says so', () => {
   const html = text(renderToStaticMarkup(createElement(RemovalResultPanel, { row, result: { ...result('verified', 'not-configured'), projectScriptsPresent: false } })));
   assert.match(html, /Removal done/);
   assert.match(html, /Verification No test scripts to run/);
-  assert.match(html, /Run your checks before you commit\./);
+  assert.match(html, /No project checks are set up, so none ran\./);
 });
 
 test('a rolled back removal reports the restore and does not claim an install', () => {

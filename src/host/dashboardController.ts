@@ -1179,7 +1179,7 @@ export class DashboardController {
         return { status: this.disposed ? 'cancelled' : 'superseded' };
       }
       if (isCancellation(cause)) return { status: 'cancelled' };
-      const error = dashboardError(cause, this.options.log);
+      const error = dashboardError(cause, this.options.log, this.options.lockfileName);
       // Nothing renderable at all: an unreadable manifest, an unsupported
       // lockfile version. Degraded-data failures never reach here: the
       // pipeline folds those into advisoriesError/auditUnavailable. If a good

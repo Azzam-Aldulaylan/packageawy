@@ -256,6 +256,8 @@ export type TransitiveRemediationApplyOutcome =
 
 export interface TransitiveRemediationApplyResult {
   checks?: ProjectCheckResult[];
+  /** No project scripts were selected for this change. */
+  noProjectChecks?: true;
   /** Exact retained transaction, offered only while its validated backup is available. */
   undoId?: string;
   outcome: TransitiveRemediationApplyOutcome;
@@ -2268,7 +2270,7 @@ function isTransitiveRemediationApplyResult(value: unknown): value is Transitive
   const valid = (
     isRecord(value) &&
     hasOnlyKeys(value, [
-      'checks', 'undoId',
+      'checks', 'undoId', 'noProjectChecks',
       'outcome',
       'message',
       'verification',
@@ -2282,6 +2284,7 @@ function isTransitiveRemediationApplyResult(value: unknown): value is Transitive
     (value['undoId'] === undefined || (isRecoveryId(value['undoId']) && ['verified', 'partial', 'unverified'].includes(value['outcome']))) &&
     isNonEmptyString(value['message']) &&
     isProjectChecks(value['checks']) &&
+    isAbsentOr(value['noProjectChecks'], (v) => v === true) &&
     typeof value['verification'] === 'string' &&
     TRANSITIVE_REMEDIATION_VERIFICATION_OUTCOMES.has(value['verification']) &&
     typeof value['rollback'] === 'string' &&

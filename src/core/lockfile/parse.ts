@@ -23,6 +23,7 @@ import semver from 'semver';
 import type { Manifest } from '../manifest/parse.js';
 import type { PerformanceRecorder } from '../performance/measurement.js';
 import { NOOP_PERFORMANCE_RECORDER } from '../performance/measurement.js';
+import { parseProjectJson } from '../projectJson.js';
 import { npmAlias } from './identity.js';
 
 const NODE_MODULES = 'node_modules/';
@@ -292,7 +293,7 @@ export function buildGraph(options: BuildGraphOptions): DependencyGraph {
   }
 
   const endParse = performance.start('lockfile parse');
-  const json: unknown = JSON.parse(lockfileText);
+  const json = parseProjectJson(lockfileText, 'npm-lockfile');
   endParse({ bytes: Buffer.byteLength(lockfileText) });
   const lock = asRecord(json);
   if (lock === null) throw new UnsupportedLockfileError(undefined);

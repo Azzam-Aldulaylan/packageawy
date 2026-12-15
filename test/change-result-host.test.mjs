@@ -30,6 +30,7 @@ test('transitive cancellation after a successful install leaves selected scripts
   const result = f.messages.findLast(message => message.status === 'remediation-apply-result')?.result;
   assert.ok(result, JSON.stringify(f.messages));
   assert.equal(result.outcome, 'cancelled'); assert.equal(result.verification, 'not-run');
+  assert.equal(result.noProjectChecks, undefined);
   assert.equal(result.rollback, 'succeeded'); assert.equal(result.checks[0].status, 'passed');
   for (const name of ['test', 'build']) {
     const check = result.checks.find(check => check.scriptName === name);
