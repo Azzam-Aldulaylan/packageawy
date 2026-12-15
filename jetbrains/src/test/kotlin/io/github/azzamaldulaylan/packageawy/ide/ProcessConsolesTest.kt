@@ -1,8 +1,17 @@
 package io.github.azzamaldulaylan.packageawy.ide
 
+import com.intellij.execution.filters.TextConsoleBuilderFactory
+import com.intellij.execution.impl.ConsoleViewImpl
+import com.intellij.execution.process.AnsiEscapeDecoder
 import com.intellij.execution.process.ProcessEvent
 import com.intellij.execution.process.ProcessListener
+import com.intellij.execution.process.ProcessOutputType
+import com.intellij.execution.ui.ConsoleViewContentType
+import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.util.Key
+import com.intellij.testFramework.fixtures.IdeaTestFixtureFactory
+import com.intellij.testFramework.runInEdtAndGet
+import com.intellij.testFramework.runInEdtAndWait
 import io.github.azzamaldulaylan.packageawy.host.ProcessStart
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -57,6 +66,76 @@ class ProcessConsolesTest {
         assertEquals(1, exits.poll(30, TimeUnit.SECONDS))
         handler.waitFor(5_000)
         assertTrue(output.joinToString("").contains("exit code 1"), output.joinToString(""))
+    }
+
+    @Test
+    fun `ANSI decoding keeps colors and prompt text across split cursor controls`() {
+        val decoder = AnsiEscapeDecoder()
+        val output = mutableListOf<Pair<String, Key<*>>>()
+        val chunks = listOf("\u001b", "[?25", "l\u001b[3", "6mContinue?", "\u001b[4", "D\u001b[2", "K\u001b[1", "A\u001b[?25", "h\u001b[0", "m Yes")
+        for (chunk in chunks) {
+            decoder.escapeText(chunk, ProcessOutputType.STDOUT) { text, attributes -> output.add(text to attributes) }
+        }
+        assertEquals("Continue? Yes", output.joinToString("") { it.first })
+        val promptType = output.first().second
+        assertTrue(ProcessOutputType.isStdout(promptType))
+        assertNotEquals(ProcessOutputType.STDOUT, promptType)
+        assertEquals(ProcessOutputType.STDOUT, output.last().second)
+    }
+
+    @Test
+    fun `a prompt accepts Return and reports one exit code`() {
+        dir.resolve("Prompt.java").toFile().writeText("""
+            class Prompt {
+                public static void main(String[] args) throws Exception {
+                    System.out.print("\033[?25l\033[36mContinue?\033[0m\033[4D\033[2K\033[1A\033[?25h");
+                    System.out.flush();
+                    System.exit(System.in.read() == '\n' ? 7 : 8);
+                }
+            }
+        """.trimIndent())
+        val promptReady = CountDownLatch(1)
+        val exits = LinkedBlockingQueue<Int?>()
+        val fixture = IdeaTestFixtureFactory.getFixtureFactory().createLightFixtureBuilder("prompt").fixture
+        val disposable = Disposer.newDisposable()
+        runInEdtAndWait { fixture.setUp() }
+        try {
+            val console = runInEdtAndGet {
+                val console = TextConsoleBuilderFactory.getInstance().createBuilder(fixture.project).console as ConsoleViewImpl
+                Disposer.register(disposable, console)
+                console.component
+                console
+            }
+            val handler = ProcessConsoles.launch(request("Prompt.java")) { exits.add(it) }
+            try {
+                runInEdtAndWait { console.attachToProcess(handler) }
+                handler.addProcessListener(object : ProcessListener {
+                    override fun onTextAvailable(event: ProcessEvent, outputType: Key<*>) {
+                        if (ProcessOutputType.isStdout(outputType)) promptReady.countDown()
+                    }
+                })
+                handler.startNotify()
+                assertTrue(promptReady.await(30, TimeUnit.SECONDS), "The prompt did not reach the console")
+                assertFalse(handler.isProcessTerminated)
+                runInEdtAndWait {
+                    console.flushDeferredText()
+                    val text = checkNotNull(console.editor).document.text
+                    assertEquals("Continue?", text.lineSequence().last())
+                    console.print("\n", ConsoleViewContentType.USER_INPUT)
+                    console.flushDeferredText()
+                }
+                assertEquals(7, exits.poll(30, TimeUnit.SECONDS))
+                assertTrue(handler.waitFor(30_000))
+                assertTrue(exits.isEmpty(), "The exit callback ran more than once")
+            } finally {
+                if (!handler.isProcessTerminated) handler.destroyProcess()
+            }
+        } finally {
+            runInEdtAndWait {
+                Disposer.dispose(disposable)
+                fixture.tearDown()
+            }
+        }
     }
 
     @Test
