@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 
 export type ProjectInputReason = 'manifest' | 'registry' | 'membership' | 'lockfile' | 'pnpmfile' | 'pnpm-config' | 'structure';
-export type ProjectInputOperation = 'read' | 'probe' | 'search';
+export type ProjectInputOperation = 'read' | 'probe' | 'search' | 'lstat' | 'read-no-follow';
 export interface ProjectInputDependency {
   path: string;
   kind: 'file' | 'structural';
@@ -69,7 +69,7 @@ export async function observeProjectInput<T>(
   try {
     const value = await work();
     if (entry !== undefined) {
-      entry.status = operation === 'read' ? 'read' : 'present';
+      entry.status = operation === 'read' || operation === 'read-no-follow' ? 'read' : 'present';
       if (typeof value === 'string') entry.signature = createHash('sha256').update(value).digest('hex');
     }
     return value;

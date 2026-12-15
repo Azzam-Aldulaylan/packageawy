@@ -24,10 +24,25 @@ function lockfileNameFor(data: DashboardData): string | undefined {
   return undefined;
 }
 
-function installStep(data: DashboardData): string {
+function installInstruction(data: DashboardData): string {
   return data.packageManager === undefined
     ? 'Install dependencies, then refresh.'
     : `Run ${data.packageManager} install, then refresh.`;
+}
+
+function lockfileIsMissing(data: DashboardData): boolean {
+  return data.lockfileMissing === true || (data.auditUnavailable === true && data.auditUnavailableReason === 'no-lockfile');
+}
+
+export const WORKSPACE_ROOT_INSTRUCTION = 'Open the workspace root to check installed versions and which changes are available.';
+
+function needsWorkspaceGuidance(data: DashboardData): boolean {
+  return data.workspaceRootOutsideFolder !== undefined &&
+    (lockfileIsMissing(data) || data.availability.advisories === 'partial');
+}
+
+export function dashboardReadOnlyReason(data: DashboardData): string | undefined {
+  return needsWorkspaceGuidance(data) ? undefined : data.readOnlyReason;
 }
 
 /**
@@ -52,18 +67,23 @@ export function partialResultsText(data: DashboardData): string | null {
   }
 
   const auditUnavailable = data.auditUnavailable === true;
-  const lockfileMissing =
-    data.lockfileMissing === true || (auditUnavailable && data.auditUnavailableReason === 'no-lockfile');
+  const lockfileMissing = lockfileIsMissing(data);
   const advisoriesPartial = data.availability.advisories === 'partial';
   const lockfileName = lockfileNameFor(data);
 
-  if (lockfileMissing && (advisoriesPartial || auditUnavailable)) {
+  if (needsWorkspaceGuidance(data)) {
+    sentences.push(
+      lockfileMissing ? 'No lockfile data is available in the opened folder.' : 'Vulnerability data is incomplete.',
+      'Dependency changes are unavailable.',
+      WORKSPACE_ROOT_INSTRUCTION
+    );
+  } else if (lockfileMissing && (advisoriesPartial || auditUnavailable)) {
     // Covers both unknown versions and audit: neither can work without a lockfile.
     sentences.push(
-      lockfileName === undefined ? 'No lockfile found. Install dependencies, then refresh.' : `No ${lockfileName} found. ${installStep(data)}`
+      lockfileName === undefined ? 'No lockfile found. Install dependencies, then refresh.' : `No ${lockfileName} found. ${installInstruction(data)}`
     );
   } else if (advisoriesPartial) {
-    sentences.push(`Some packages are missing from ${lockfileName ?? 'the lockfile'}. ${installStep(data)}`);
+    sentences.push(`Some packages are missing from ${lockfileName ?? 'the lockfile'}. ${installInstruction(data)}`);
   }
   if (auditUnavailable && !lockfileMissing) {
     const reason = data.auditUnavailableReason;

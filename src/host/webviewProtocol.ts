@@ -705,9 +705,11 @@ export interface DashboardData {
   auditUnavailableReason?: AuditUnavailableReason;
   /** The project's package manager, for wording such as which lockfile to install. */
   packageManager?: SupportedPackageManager;
-  /** The project has no lockfile at all (package-lock.json, npm-shrinkwrap.json or pnpm-lock.yaml). */
+  /** No lockfile was found within the opened folder. */
   lockfileMissing?: boolean;
-  /** Set when another package manager owns this project: dependencies are shown and changes stay off. */
+  /** The package manager of a member whose workspace root is above the opened folder. */
+  workspaceRootOutsideFolder?: SupportedPackageManager;
+  /** Why dependency changes are unavailable. */
   readOnlyReason?: string;
   /** Deprecated findings, computed fresh with every scan. See src/core/hygiene/index.ts. Likely-unused findings are never included here. See 'cleanup-result' below. */
   hygieneFindings: DependencyFinding[];
@@ -1263,6 +1265,7 @@ function isDashboardData(value: unknown): value is DashboardData {
     isAbsentOr(value['auditUnavailableReason'], isAuditUnavailableReason) &&
     isAbsentOr(value['packageManager'], (v) => v === 'npm' || v === 'pnpm') &&
     isAbsentOr(value['lockfileMissing'], (v) => typeof v === 'boolean') &&
+    isAbsentOr(value['workspaceRootOutsideFolder'], (v) => v === 'npm' || v === 'pnpm') &&
     isAbsentOr(value['readOnlyReason'], isNonEmptyString) &&
     Array.isArray(hygieneFindings) &&
     hygieneFindings.every(isDependencyFinding) &&

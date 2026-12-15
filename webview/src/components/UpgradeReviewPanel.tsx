@@ -6,7 +6,7 @@ import { UpgradeSecurityAcknowledgement, useUpgradeSecurityAcknowledgement } fro
 import type { PackageRow } from '../../../src/core/types.js';
 import { noUpgradeExplanation } from '../../../src/host/upgradeAction.js';
 import { upgradeConfirmationAction } from '../../../src/host/actionButtonSemantics.js';
-import type { UpgradeAnalysisPresentation } from '../../../src/host/webviewProtocol.js';
+import type { SupportedPackageManager, UpgradeAnalysisPresentation } from '../../../src/host/webviewProtocol.js';
 import type { UpgradeAnalysisSections as UpgradeAnalysisSectionsState } from '../../../src/host/upgradeAnalysisSections.js';
 import { hasPlannerAddedCoordination, upgradeAnalysisFreshness } from '../../../src/host/upgradeReviewUiState.js';
 import {
@@ -228,6 +228,7 @@ export function UpgradeReviewPanel({
   onRetryTargets,
   onRefreshDashboard,
   updateResolutionAvailable = true,
+  workspaceRootOutsideFolder,
   refreshDisabled,
   onChangeTab,
   onOpenAdvisory,
@@ -263,6 +264,7 @@ export function UpgradeReviewPanel({
   onRefreshDashboard?: (() => void) | undefined;
   /** False when this package's update check failed in the last scan. */
   updateResolutionAvailable?: boolean;
+  workspaceRootOutsideFolder?: SupportedPackageManager | undefined;
   /**
    * Disables the Refresh buttons (the dashboard's own rule). Separate from
    * `disabled`: upgrades are disabled after an incomplete scan, which is
@@ -333,25 +335,27 @@ export function UpgradeReviewPanel({
     </div>
   );
 
+  if (workspaceRootOutsideFolder !== undefined || (!active && row.upgradeTo === null)) {
+    const noUpgrade = noUpgradeExplanation(row, updateResolutionAvailable, workspaceRootOutsideFolder);
+    const content = (
+      <div className="review-panel__empty review-panel__empty--upgrade">
+        <span className="review-panel__empty-icon" aria-hidden="true">
+          <IconTrendUp />
+        </span>
+        <h3 className="review-panel__empty-heading">Upgrade review</h3>
+        <p className="review-panel__empty-versions">{row.current ?? row.range}</p>
+        <p className="review-panel__empty-status">{noUpgrade.text}</p>
+        {noUpgrade.refresh && onRefreshDashboard !== undefined ? (
+          <button type="button" className="button button--secondary" disabled={refreshDisabled ?? disabled} onClick={onRefreshDashboard}>
+            Refresh
+          </button>
+        ) : null}
+      </div>
+    );
+    return workspaceRootOutsideFolder === undefined ? withTargetSelector(content) : content;
+  }
+
   if (!active) {
-    if (row.upgradeTo === null) {
-      const noUpgrade = noUpgradeExplanation(row, updateResolutionAvailable);
-      return withTargetSelector(
-        <div className="review-panel__empty review-panel__empty--upgrade">
-          <span className="review-panel__empty-icon" aria-hidden="true">
-            <IconTrendUp />
-          </span>
-          <h3 className="review-panel__empty-heading">Upgrade review</h3>
-          <p className="review-panel__empty-versions">{row.current ?? row.range}</p>
-          <p className="review-panel__empty-status">{noUpgrade.text}</p>
-          {noUpgrade.refresh && onRefreshDashboard !== undefined ? (
-            <button type="button" className="button button--secondary" disabled={refreshDisabled ?? disabled} onClick={onRefreshDashboard}>
-              Refresh
-            </button>
-          ) : null}
-        </div>
-      );
-    }
     if (targetVersion === null) {
       return withTargetSelector(
         <div className="manage-panel-empty">

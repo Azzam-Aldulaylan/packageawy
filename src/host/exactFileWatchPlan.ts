@@ -43,7 +43,7 @@ export interface ExactWatchFileSystem {
 }
 
 const HOST: ExactWatchFileSystem = { path, lstat, readlink, realpath: nativeRealpath };
-type Input = Pick<ProjectInputDependency, 'path'> & Partial<Pick<ProjectInputDependency, 'kind' | 'reason'>>;
+type Input = Pick<ProjectInputDependency, 'path'> & Partial<Pick<ProjectInputDependency, 'kind' | 'reason' | 'operation'>>;
 
 /** Missing suffixes protect the next segment at the nearest existing parent. No live registration. */
 export async function planExactFileWatches(
@@ -103,28 +103,31 @@ export async function planExactFileWatches(
   // Boundaries and their ancestors are lifecycle-owned, including missing frontiers.
   // Every other directory needs replacement protection, inside or outside the boundaries.
   const lifecycleOwned = (file: string) => boundaries.some(boundary => inside(p.resolve(file), boundary));
-  const pending = inputs.map(input => ({ file: p.resolve(input.path), kind: input.kind ?? 'file', chain: new Set<string>(), homeRoute: false }));
+  const pending = inputs.map(input => ({
+    file: p.resolve(input.path), kind: input.kind ?? 'file', chain: new Set<string>(), homeRoute: false,
+    followFinalSymlink: input.operation !== 'lstat' && input.operation !== 'read-no-follow',
+  }));
   const inputIdentities: { input: Input; paths: string[] }[] = [];
-  for (const [index, { file, kind }] of [...pending].entries()) {
+  for (const [index, { file, kind, followFinalSymlink }] of [...pending].entries()) {
     const provenance = { input: inputs[index]!, paths: [file] };
     inputIdentities.push(provenance);
     identify(file, 'lexical');
     try {
-      const resolved = await canonical(file);
+      const resolved = followFinalSymlink ? await canonical(file) : p.join(await canonical(p.dirname(file)), p.basename(file));
       provenance.paths.push(resolved);
       identify(resolved, 'target');
-      if (key(resolved) !== key(file)) pending.push({ file: resolved, kind, chain: new Set(), homeRoute: false });
+      if (key(resolved) !== key(file)) pending.push({ file: resolved, kind, chain: new Set(), homeRoute: false, followFinalSymlink });
     } catch (cause) {
       limit(file, (cause as NodeJS.ErrnoException)?.code === 'ELOOP' ? 'symlink-cycle' : 'unreadable');
     }
   }
   for (let index = 0; index < pending.length; index += 1) {
-    const { file, kind, chain, homeRoute } = pending[index]!;
+    const { file, kind, chain, homeRoute, followFinalSymlink } = pending[index]!;
     if (chain.has(key(file)) || chain.size >= 64) {
       limit(file, 'symlink-cycle');
       continue;
     }
-    const visit = `${kind}:${homeRoute}:${key(file)}`;
+    const visit = `${kind}:${homeRoute}:${followFinalSymlink}:${key(file)}`;
     if (visited.has(visit)) continue;
     visited.add(visit);
     // Traverse raw target segments: collapsing alias/../file before resolving alias is wrong.
@@ -157,6 +160,7 @@ export async function planExactFileWatches(
           // Home links need retarget protection even along a lifecycle-owned path.
           const protectsHome = homeRoute || inside(child, home);
           if (protectedEntry || protectsHome) add(parent, child, true, last && kind === 'file' && offset === 0);
+          if (last && !followFinalSymlink) break;
           let target = links.get(key(child));
           if (target === undefined) {
             target = system.readlink(child);
@@ -167,7 +171,7 @@ export async function planExactFileWatches(
           const suffix = segments.slice(offset + 1);
           const resolved = absolute + (suffix.length === 0 ? '' : p.sep + suffix.join(p.sep));
           identify(resolved, 'target');
-          pending.push({ file: resolved, kind, chain: new Set([...chain, key(file)]), homeRoute: protectsHome });
+          pending.push({ file: resolved, kind, chain: new Set([...chain, key(file)]), homeRoute: protectsHome, followFinalSymlink });
           break;
         }
         if (!last && !stat.isDirectory()) {

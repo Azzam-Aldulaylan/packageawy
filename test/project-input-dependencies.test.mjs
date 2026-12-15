@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { mkdir, symlink } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import io, { mkdir, rm, symlink } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -9,6 +11,7 @@ import {
 } from '../out/host/projectInputDependencies.js';
 import { loadProject } from '../out/host/projectResolution.js';
 import { resolveMutationTarget } from '../out/host/mutationTarget.js';
+import { observedWatchPlan } from '../out/host/observedWatchPlan.js';
 import { environment, files, manifest, tempDir } from './helpers/mutation-target-fixtures.mjs';
 
 const names = ['package-lock.json', 'npm-shrinkwrap.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lock', 'bun.lockb'];
@@ -129,9 +132,250 @@ test('outside workspace refusal has membership records and no lockfile or settin
   await files(root, { 'pnpm-workspace.yaml': 'packages:\n  - packages/*\n', 'packages/app/package.json': manifest() });
   const result = await resolveMutationTarget({ projectDir: project, folderPath: project, packageManager: 'pnpm' });
   assert.equal(result.refusal.code, 'OUTSIDE_FOLDER');
+  assert.equal(result.refusal.workspacePackageManager, 'pnpm');
   const inputs = projectInputs(result);
   assert.ok(inputs.some(entry => entry.path === path.join(root, 'pnpm-workspace.yaml')));
   assert.ok(inputs.every(entry => entry.reason === 'membership' || entry.reason === 'structure'));
+});
+
+test('an outside pnpm lockfile symlink preserves the standalone npm target', async t => {
+  const root = await tempDir(t);
+  const member = path.join(root, 'packages/app');
+  const lockfile = path.join(root, 'pnpm-lock.yaml');
+  await files(root, {
+    'package.json': manifest(),
+    'packages/app/package.json': manifest(),
+    'pnpm-workspace.yaml': 'packages: ["packages/*"]\n',
+    'shared-lock.yaml': 'lockfileVersion: 9\n',
+  });
+  await symlink('shared-lock.yaml', lockfile);
+  const input = { projectDir: member, folderPath: member, packageManager: 'npm' };
+  const result = await resolveMutationTarget({ ...input, inferOutsidePnpmWorkspace: true });
+  assert.deepEqual(result, await resolveMutationTarget(input));
+  assert.deepEqual(projectInputs(result).filter(input => input.path === lockfile), [
+    { path: lockfile, kind: 'file', reason: 'lockfile', operation: 'lstat', status: 'present' },
+  ]);
+});
+
+for (const [filename, reason, contents] of [
+  ['pnpm-workspace.yaml', 'membership', 'packages: ["packages/*"]\n'],
+  ['pnpm-lock.yaml', 'lockfile', 'lockfileVersion: 9\n'],
+]) {
+  test(`an outside ${filename} symlink into node_modules leaves observation complete`, async t => {
+    const root = await tempDir(t);
+    const member = path.join(root, 'packages/app');
+    const link = path.join(root, filename);
+    const destination = `node_modules/${filename}`;
+    await files(root, {
+      'package.json': manifest(),
+      'packages/app/package.json': manifest(),
+      'pnpm-workspace.yaml': 'packages: ["packages/*"]\n',
+      'pnpm-lock.yaml': 'lockfileVersion: 9\n',
+      [destination]: contents,
+    });
+    await rm(link);
+    await symlink(destination, link);
+    const input = { projectDir: member, folderPath: member, packageManager: 'npm' };
+    const standalone = await resolveMutationTarget(input);
+    const result = await resolveMutationTarget({ ...input, inferOutsidePnpmWorkspace: true });
+    assert.deepEqual(result, standalone);
+    const inputs = projectInputs(result);
+    assert.deepEqual(inputs.filter(input => input.path === link), [
+      { path: link, kind: 'file', reason, operation: 'lstat', status: 'present' },
+    ]);
+    const scope = { folderPath: member, homeDir: homedir(), casePolicy: () => 'sensitive' };
+    assert.equal((await observedWatchPlan(projectInputs(standalone), { ...scope })).complete, true);
+    const plan = await observedWatchPlan(inputs, scope);
+    assert.equal(plan.complete, true);
+    assert.ok(plan.requests.some(request => request.files.includes(link)));
+    assert.ok(!plan.identities.some(identity => identity.path === path.join(root, destination)));
+  });
+}
+
+test('a workspace file replaced by a symlink after lstat preserves the standalone npm target', {
+  skip: constants.O_NOFOLLOW === undefined,
+}, async t => {
+  const root = await tempDir(t);
+  const member = path.join(root, 'packages/app');
+  const workspace = path.join(root, 'pnpm-workspace.yaml');
+  await files(root, {
+    'package.json': manifest(),
+    'packages/app/package.json': manifest(),
+    'pnpm-workspace.yaml': 'packages: ["packages/*"]\n',
+    'other-workspace.yaml': 'packages: ["packages/*"]\n',
+    'pnpm-lock.yaml': 'lockfileVersion: 9\n',
+  });
+  const input = { projectDir: member, folderPath: member, packageManager: 'npm' };
+  const standalone = await resolveMutationTarget(input);
+  const original = io.lstat;
+  let replaced = false;
+  io.lstat = async (file, ...args) => {
+    const info = await original(file, ...args);
+    if (file === workspace && !replaced) {
+      await rm(workspace);
+      await symlink('other-workspace.yaml', workspace);
+      replaced = true;
+    }
+    return info;
+  };
+  syncBuiltinESMExports();
+  t.after(() => {
+    io.lstat = original;
+    syncBuiltinESMExports();
+  });
+  const result = await resolveMutationTarget({ ...input, inferOutsidePnpmWorkspace: true });
+  assert.equal(replaced, true);
+  assert.deepEqual(result, standalone);
+});
+
+for (const [label, configuration, extra] of [
+  ['a matching workspace', '', {}],
+  ['sharedWorkspaceLockfile false', 'sharedWorkspaceLockfile: false\n', {}],
+  ['a root pnpmfile', '', { '.pnpmfile.cjs': 'throw new Error("Do not run");' }],
+]) {
+  test(`a pnpm root inside the folder with ${label} needs an existing lockfile for pnpm resolution`, async t => {
+    const root = await tempDir(t);
+    const dir = 'packages/app';
+    const member = path.join(root, dir);
+    const lockfile = path.join(member, 'package-lock.json');
+    await files(root, {
+      'package.json': manifest(),
+      'packages/app/package.json': manifest(),
+      'pnpm-workspace.yaml': `packages: ["packages/*"]\n${configuration}`,
+      '.npmrc': 'registry=https://root.example/\n',
+      ...extra,
+    });
+    const platform = { getSetting: (_key, fallback) => fallback, isWorkspaceTrusted: () => true };
+    const env = await environment(t);
+    const folder = { id: 'folder', name: 'fixture', path: root };
+    const load = () => loadProject(platform, { folder, dir, manifestPath: `${dir}/package.json` }, undefined, env);
+    const missing = await load();
+    assert.equal(missing.packageManager, 'npm');
+    assert.equal(missing.mutationTarget.identity, JSON.stringify(['target', 'npm', member, lockfile, '.']));
+    assert.equal(missing.lockfilePath, null);
+    assert.notEqual(missing.registry, 'https://root.example/');
+    assert.ok(!projectInputs(missing).some(input => input.reason === 'pnpm-config' || input.reason === 'pnpmfile'));
+
+    if (label === 'a matching workspace') {
+      await files(root, { 'pnpm-lock.yaml': 'lockfileVersion: 9\n' });
+      const installed = await load();
+      assert.equal(installed.packageManager, 'pnpm');
+      assert.equal(installed.mutationTarget.identity, JSON.stringify(['target', 'pnpm', root, path.join(root, 'pnpm-lock.yaml'), dir]));
+      assert.equal(installed.lockfileText, 'lockfileVersion: 9\n');
+      assert.equal(installed.registry, 'https://root.example/');
+    }
+  });
+}
+
+for (const [label, workspace, dir = 'packages/app'] of [
+  ['a nonmatching list', 'packages: ["other/*"]'],
+  ['an unrelated negation', 'packages: ["other/*", "!other/private"]'],
+  ['an excluding negation', 'packages: ["packages/*", "!packages/app"]'],
+  ['a character class', 'packages: ["packages/*", "packages/[ab]pp"]'],
+  ['a non-final star', 'packages: ["packages/*", "packages/*/sub"]'],
+  ['a trailing slash', 'packages: ["packages/*", "packages/app/"]'],
+  ['malformed YAML', 'packages: ['],
+  ['an unreadable workspace file', null],
+  ['an empty document', ''],
+  ['a differently cased workspace filename', 'packages: ["packages/*"]'],
+  ['a document with no package list', '{}'],
+  ['a package list with no entries', 'packages: []'],
+  ['a non-list packages value', 'packages: packages/*'],
+  ['a scalar catalog', 'packages: ["packages/*"]\ncatalog: 1'],
+  ['an invalid named catalog', 'packages: ["packages/*"]\ncatalogs: {default: null}'],
+  ['a non-string package pattern', 'packages: ["packages/*", 42]'],
+  ['a match under bower_components', 'packages: ["**"]', 'bower_components/app'],
+  ['a match under node_modules', 'packages: ["**"]', 'packages/node_modules/app'],
+]) {
+  test(`an outer pnpm workspace preserves the standalone npm target with ${label}`, async t => {
+    const root = await tempDir(t);
+    const member = path.join(root, dir);
+    const lockfile = path.join(member, 'package-lock.json');
+    const env = await environment(t);
+    await files(root, {
+      'package.json': manifest(),
+      'pnpm-lock.yaml': 'lockfileVersion: 9\n',
+      [`${dir}/package.json`]: manifest(),
+    });
+    if (workspace === null) await mkdir(path.join(root, 'pnpm-workspace.yaml'));
+    else await files(root, { [label === 'a differently cased workspace filename' ? 'PNPM-WORKSPACE.YAML' : 'pnpm-workspace.yaml']: workspace });
+    const platform = { getSetting: (_key, fallback) => fallback, isWorkspaceTrusted: () => true };
+    const folder = { id: 'folder', name: 'fixture', path: member };
+    const project = await loadProject(platform, { folder, dir: '', manifestPath: 'package.json' }, undefined, env, true);
+    assert.equal(project.packageManager, 'npm');
+    assert.equal(project.mutationTarget.identity, JSON.stringify(['target', 'npm', member, lockfile, '.']));
+    assert.equal(project.lockfilePath, null);
+  });
+}
+
+for (const [label, overrides, localManifest, rootManifest, otherManager = null] of [
+  ['a nearer misspelled workspace', { 'packages/pnpm-workspaces.yaml': '{}' }],
+  ['a workspace rooted in the opened folder', { 'packages/app/pnpm-workspace.yaml': 'packages: ["modules/*"]' }],
+  ['a local workspaces field', {}, { workspaces: [] }],
+  ['a local npm declaration', {}, { packageManager: 'npm@10.9.8' }],
+  ['a local unsupported declaration', {}, { packageManager: 'yarn@4.13.0' }, {}, 'yarn'],
+  ['a local npm lockfile', { 'packages/app/package-lock.json': '{}' }],
+  ['a local yarn lockfile', { 'packages/app/yarn.lock': '' }, {}, {}, 'yarn'],
+  ['an npm declaration at the root', {}, {}, { packageManager: 'npm@10.9.8' }],
+  ['a yarn declaration at the root', {}, {}, { packageManager: 'yarn@4.13.0' }],
+]) {
+  test(`an installed outer pnpm workspace preserves the npm target with ${label}`, async t => {
+    const root = await tempDir(t);
+    const member = path.join(root, 'packages/app');
+    await files(root, {
+      'package.json': manifest(rootManifest),
+      'packages/app/package.json': manifest(localManifest),
+      'pnpm-workspace.yaml': 'packages: ["packages/*"]',
+      'pnpm-lock.yaml': 'lockfileVersion: 9\n',
+      ...overrides,
+    });
+    const platform = { getSetting: (_key, fallback) => fallback, isWorkspaceTrusted: () => true };
+    const folder = { id: 'folder', name: 'fixture', path: member };
+    const project = await loadProject(platform, { folder, dir: '', manifestPath: 'package.json' });
+    assert.equal(project.packageManager, 'npm');
+    assert.equal(project.mutationTarget.identity, JSON.stringify(['target', 'npm', member, path.join(member, 'package-lock.json'), '.']));
+    assert.equal(project.otherPackageManager, otherManager);
+    if (label === 'a nearer misspelled workspace') {
+      assert.ok(projectInputs(project).some(input => input.path === path.join(root, 'packages/pnpm-workspaces.yaml') && input.status === 'present'));
+    }
+  });
+}
+
+test('declared managers, npm workspaces and standalone npm keep their existing targets', async t => {
+  const root = await tempDir(t);
+  const dir = 'packages/app';
+  const member = path.join(root, dir);
+  await files(root, { 'package.json': manifest(), 'packages/app/package.json': manifest() });
+  const platform = { getSetting: (_key, fallback) => fallback, isWorkspaceTrusted: () => false };
+  const env = await environment(t);
+  const folder = { id: 'folder', name: 'fixture', path: root };
+  const load = () => loadProject(platform, { folder, dir, manifestPath: `${dir}/package.json` }, undefined, env);
+  const check = (project, manager, targetRoot, name, importer, exists = false) => {
+    const lockfile = path.join(targetRoot, name);
+    assert.equal(project.packageManager, manager);
+    assert.equal(project.mutationTarget.identity, JSON.stringify(['target', manager, targetRoot, lockfile, importer]));
+    assert.equal(project.mutationTarget.target.lockfilePath, lockfile);
+    assert.equal(project.lockfilePath, exists ? lockfile : null);
+  };
+  check(await load(), 'npm', member, 'package-lock.json', '.');
+  await files(root, {
+    'pnpm-workspace.yaml': 'packages:\n  - packages/*\n',
+    'packages/app/package.json': manifest({ packageManager: 'npm@10.9.8' }),
+    'packages/app/package-lock.json': '{"lockfileVersion":3}',
+  });
+  check(await load(), 'npm', member, 'package-lock.json', '.', true);
+  await files(root, {
+    'packages/app/package.json': manifest({ packageManager: 'pnpm@9.15.1' }),
+    'pnpm-lock.yaml': 'lockfileVersion: 9\n',
+  });
+  await rm(path.join(member, 'package-lock.json'));
+  check(await load(), 'pnpm', root, 'pnpm-lock.yaml', dir, true);
+  await rm(path.join(root, 'pnpm-lock.yaml'));
+  await files(root, {
+    'package.json': manifest({ workspaces: ['packages/*'] }),
+    'packages/app/package.json': manifest(),
+  });
+  check(await load(), 'npm', root, 'package-lock.json', dir);
 });
 
 test('misnamed .yml refusal retains its probe as the sole file dependency', async t => {

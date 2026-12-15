@@ -40,6 +40,13 @@ export function dashboardRender(t) {
   return {
     replay(messages) { act(() => { for (const message of messages)
       dom.window.dispatchEvent(new dom.window.MessageEvent('message', { data: message })); }); },
+    openUpgradeReview() {
+      for (const label of ['Manage', 'Upgrade review']) {
+        const button = [...dom.window.document.querySelectorAll('button')].find(node => node.textContent.trim() === label);
+        assert.ok(button, `Expected ${label} button`);
+        act(() => button.click());
+      }
+    },
     upgradesDisabled() {
       const buttons = () => [...dom.window.document.querySelectorAll('button')];
       if (!buttons().some(button => button.textContent.trim() === 'Review upgrade')) {

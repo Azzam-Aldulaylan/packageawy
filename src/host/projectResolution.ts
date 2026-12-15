@@ -29,6 +29,7 @@ import { parseManifest } from '../core/manifest/parse.js';
 import type { PerformanceRecorder } from '../core/performance/measurement.js';
 import { NOOP_PERFORMANCE_RECORDER } from '../core/performance/measurement.js';
 import type { PackageManagerKind, ResolvedRegistry } from '../core/types.js';
+import { isRecord } from '../core/validation.js';
 import type { DiscoveredProjectCandidate, ProjectCandidateSource } from '../core/workspace/scan.js';
 import {
   DEFAULT_EXCLUDED_DIRS,
@@ -251,9 +252,11 @@ export async function loadProject(
   performance: PerformanceRecorder = NOOP_PERFORMANCE_RECORDER,
   /** Test seam. Production reads the real environment, home directory and Node installations. */
   environment?: MutationTargetEnvironment,
-  strict = false
+  strict = false,
+  /** Rollback rechecks the existing target even if the install removed the local lockfile. */
+  skipOutsidePnpmInference = false
 ): Promise<ResolvedProject> {
-  return recordProjectInputs(() => readProject(platform, candidate, performance, environment, strict));
+  return recordProjectInputs(() => readProject(platform, candidate, performance, environment, strict, skipOutsidePnpmInference));
 }
 
 async function readProject(
@@ -262,7 +265,8 @@ async function readProject(
   performance: PerformanceRecorder = NOOP_PERFORMANCE_RECORDER,
   /** Test seam. Production reads the real environment, home directory and Node installations. */
   environment?: MutationTargetEnvironment,
-  strict = false
+  strict = false,
+  skipOutsidePnpmInference = false
 ): Promise<ResolvedProject> {
   const base = candidate.folder.path;
   const root = candidate.dir === '' ? base : path.join(base, candidate.dir);
@@ -285,12 +289,17 @@ async function readProject(
   endLockfileDiscovery({ found: lockfile !== null });
   const packageManager =
     (lockfile === null ? null : packageManagerForLockfile(lockfile.name)) ?? preferredPackageManager;
+  const noManagerSignal = !skipOutsidePnpmInference && lockfile === null &&
+    manifest.packageManager === null && otherPackageManager === null;
+  const localManifest: unknown = noManagerSignal ? JSON.parse(manifestText) : null;
 
   const endTargetResolution = performance.start('mutation target resolution');
   const mutationTarget = await resolveMutationTarget({
     projectDir: root,
     folderPath: base,
     packageManager,
+    inferOutsidePnpmWorkspace: isRecord(localManifest) &&
+      !Object.hasOwn(localManifest, 'workspaces') && !Object.hasOwn(localManifest, 'packageManager'),
     throwOnUnexpectedError: strict,
     ...(environment === undefined ? {} : { environment }),
   });

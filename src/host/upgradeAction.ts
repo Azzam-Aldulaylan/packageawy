@@ -19,6 +19,8 @@ import type { AttributedAdvisory, PackageRow, UnresolvableReason } from '../core
 import { rowHasUpdate } from './summaryMetrics.js';
 import type { UpdateKind } from './updateClassification.js';
 import { classifyRowUpdate } from './updateClassification.js';
+import { WORKSPACE_ROOT_INSTRUCTION } from './partialResultsCopy.js';
+import type { SupportedPackageManager } from './webviewProtocol.js';
 
 export const UPGRADE_TOOLTIP =
   'Runs compatibility preflight, then a transactional npm/pnpm upgrade in a visible console after confirmation.';
@@ -68,8 +70,16 @@ const UNRESOLVABLE_EXPLANATION: Record<UnresolvableReason, string> = {
  */
 export function noUpgradeExplanation(
   row: PackageRow,
-  updateResolutionAvailable: boolean
+  updateResolutionAvailable: boolean,
+  workspaceRootOutsideFolder?: SupportedPackageManager
 ): { text: string; refresh: boolean } {
+  if (workspaceRootOutsideFolder !== undefined) {
+    const status = row.current !== null ? '' :
+      row.unresolvable === undefined || row.unresolvable === 'no-lockfile'
+        ? 'The installed version is unknown.'
+        : UNRESOLVABLE_EXPLANATION[row.unresolvable];
+    return { text: status === '' ? WORKSPACE_ROOT_INSTRUCTION : `${status} ${WORKSPACE_ROOT_INSTRUCTION}`, refresh: false };
+  }
   if (row.current === null) {
     if (row.unresolvable === 'no-lockfile') {
       return { text: `${UNRESOLVABLE_EXPLANATION['no-lockfile']} Install dependencies, then refresh.`, refresh: true };

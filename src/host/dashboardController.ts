@@ -51,7 +51,6 @@ import type { PackageManagerKind, PackageRow, ResolvedRegistry } from '../core/t
 import { validateBulkRemoveRequest, validateBulkUpgradeRequest, validateUpgradeRequest } from '../core/upgrade/validate.js';
 import type { BuildInfo } from './dashboardData.js';
 import { toHostToWebviewMessage } from './dashboardData.js';
-import { readOnlyReasonFor } from './packageManagerSupport.js';
 import { targetFingerprintField } from './mutationTarget.js';
 import type { MutationTargetResolution } from './mutationTarget.js';
 import type { HostToWebviewMessage, ProtocolError, SelectedProjectInfo } from './webviewProtocol.js';
@@ -314,11 +313,6 @@ export class DashboardController {
     return this.options.root;
   }
 
-  /** Why dependency changes are off for this project, or undefined when npm or pnpm owns it. */
-  private readOnlyReason(): string | undefined {
-    return readOnlyReasonFor(this.options);
-  }
-
   /** Host-only source state used to build preflight and transaction inputs. */
   get upgradeSource(): {
     manifestText: string;
@@ -476,7 +470,7 @@ export class DashboardController {
         this.options.canChangeProject,
         this.options.buildInfo,
         this.lastGeneratedAt,
-        this.readOnlyReason()
+        this.options
       )
     );
   }
@@ -489,7 +483,7 @@ export class DashboardController {
     if (released && sink !== undefined && this.isEligible() && this.lastResult !== undefined) {
       this.postSnapshot(sink, toHostToWebviewMessage(this.lastResult,
         { isEmpty: this.lastResult.rows.length === 0, isStale: false }, this.options.projectInfo,
-        this.options.canChangeProject, this.options.buildInfo, this.lastGeneratedAt, this.readOnlyReason()));
+        this.options.canChangeProject, this.options.buildInfo, this.lastGeneratedAt, this.options));
     }
   }
   displayValidationTime(): string | undefined { return this.displayedValidatedAt; }
@@ -522,7 +516,7 @@ export class DashboardController {
     }
     this.postSnapshot(sink, toHostToWebviewMessage(this.lastResult,
       { isEmpty: this.lastResult.rows.length === 0, isStale: !this.hasCurrentResult() }, this.options.projectInfo,
-      this.options.canChangeProject, this.options.buildInfo, this.lastGeneratedAt, this.readOnlyReason()));
+      this.options.canChangeProject, this.options.buildInfo, this.lastGeneratedAt, this.options));
   }
 
   /**
@@ -902,7 +896,7 @@ export class DashboardController {
           this.options.canChangeProject,
           this.options.buildInfo,
           this.lastGeneratedAt,
-          this.readOnlyReason()
+          this.options
         )
       );
       this.enrichOfferedVersions(sink);
@@ -1172,7 +1166,7 @@ export class DashboardController {
           this.options.canChangeProject,
           this.options.buildInfo,
           generatedAt,
-          this.readOnlyReason()
+          this.options
         )
       );
       this.enrichOfferedVersions(sink);

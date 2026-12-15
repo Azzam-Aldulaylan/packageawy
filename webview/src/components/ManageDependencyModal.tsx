@@ -11,6 +11,7 @@ import type {
   RemoveAnalysisPresentation,
   RemoveProgressPhase,
   RemoveResultPresentation,
+  SupportedPackageManager,
   UpgradeAnalysisPresentation,
   UpgradeResultPresentation,
 } from '../../../src/host/webviewProtocol.js';
@@ -259,6 +260,7 @@ export function ManageDependencyModal({
   actionsDisabled,
   upgradeDisabled,
   updateResolutionAvailable,
+  workspaceRootOutsideFolder,
   advisoriesAvailable,
   advisoriesOff = false,
   blockClose,
@@ -296,6 +298,7 @@ export function ManageDependencyModal({
   /** Upgrade-only gate for incomplete Stage-1 update/advisory data. */
   upgradeDisabled: boolean;
   updateResolutionAvailable: boolean;
+  workspaceRootOutsideFolder?: SupportedPackageManager | undefined;
   advisoriesAvailable: boolean;
   /** The project turned the advisory check off. Panels say so instead of reporting missing data. */
   advisoriesOff?: boolean;
@@ -401,7 +404,7 @@ export function ManageDependencyModal({
   const autoReviewStarted = useRef(false);
   const startingUpgradeReview = activeTab === 'upgrade' && !autoReviewStarted.current &&
     !upgrade.active && upgradeResult === null && upgrade.error === null &&
-    !upgradeDisabled && row.upgradeTo !== null && upgrade.targetVersion !== null;
+    workspaceRootOutsideFolder === undefined && !upgradeDisabled && row.upgradeTo !== null && upgrade.targetVersion !== null;
   useEffect(() => {
     if (activeTab !== 'upgrade') {
       autoReviewStarted.current = false;
@@ -414,9 +417,11 @@ export function ManageDependencyModal({
   }, [activeTab, startingUpgradeReview, upgrade]);
 
   const startUpgradeReview = (_packageName: string, target: string): void => {
-    autoReviewStarted.current = true;
-    upgrade.onTargetChange(target);
-    if (!upgrade.active || upgrade.targetVersion !== target) upgrade.onAnalyze(target);
+    if (workspaceRootOutsideFolder === undefined) {
+      autoReviewStarted.current = true;
+      upgrade.onTargetChange(target);
+      if (!upgrade.active || upgrade.targetVersion !== target) upgrade.onAnalyze(target);
+    }
     onChangeTab('upgrade');
   };
   const startRemovalReview = (_packageName: string): void => {
@@ -546,6 +551,7 @@ export function ManageDependencyModal({
         onRefreshDashboard={upgrade.onRefreshDashboard}
         refreshDisabled={upgrade.refreshDisabled ?? upgradeDisabled}
         updateResolutionAvailable={quarantineDerivedData ? false : updateResolutionAvailable}
+        workspaceRootOutsideFolder={workspaceRootOutsideFolder}
         onChangeTab={onChangeTab}
         onOpenAdvisory={onOpenAdvisory}
         onOpenUsageReference={onOpenUsageReference}
@@ -589,9 +595,9 @@ export function ManageDependencyModal({
   const showUpgradeIdleNote = activeTab === 'upgrade' && upgradeResult === null &&
     !upgrade.active && !startingUpgradeReview && !upgrade.busy &&
     upgrade.analysis === null && upgrade.error === null &&
-    row.upgradeTo !== null && upgrade.targetVersion !== null;
+    workspaceRootOutsideFolder === undefined && row.upgradeTo !== null && upgrade.targetVersion !== null;
   const upgradeOwnsNavigation = activeTab === 'upgrade' && upgradeResult === null &&
-    (upgrade.active || startingUpgradeReview) && upgrade.targetVersion !== null;
+    workspaceRootOutsideFolder === undefined && (upgrade.active || startingUpgradeReview) && upgrade.targetVersion !== null;
 
   const worstSeverity = row.worstSeverity;
   const usageChecking = usage === undefined || usage.phase === 'analyzing';

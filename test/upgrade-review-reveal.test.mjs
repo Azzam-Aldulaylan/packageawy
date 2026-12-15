@@ -1006,6 +1006,31 @@ test('dependency findings keep reading order, aligned edges and group spacing at
 });
 
 
+for (const entry of ['overview action', 'review tab']) test(`Manage ${entry} shows the workspace instruction without starting upgrade analysis`, async t => {
+  const view = appHarness(t);
+  const message = snapshot();
+  message.data.workspaceRootOutsideFolder = 'npm';
+  view.event(message);
+  view.find('Dashboard').props.onOpenManage(row.name); view.render();
+  const dom = await reviewDom(t);
+  const draw = async () => {
+    const props = view.find('ManageDependencyModal').props;
+    await dom.render(createElement(ManageDependencyModal, { ...props, upgrade: { ...props.upgrade, targetState: { phase: 'idle' } } }));
+  };
+  await draw();
+  const action = entry === 'overview action'
+    ? [...dom.container.querySelectorAll('button')].find(button => button.textContent.trim() === 'Review upgrade')
+    : dom.document.getElementById('manage-tab-upgrade');
+  assert.ok(action);
+  await act(() => action.click()); view.render();
+  await draw();
+  assert.equal(dom.container.querySelector('.review-panel__empty-status')?.textContent,
+    'Open the workspace root to check installed versions and which changes are available.');
+  assert.equal(dom.container.querySelector('.analysis-loading'), null);
+  assert.doesNotMatch(dom.container.textContent, /Analyze upgrade/);
+  assert.equal(view.sent.filter(message => message.type === 'upgrade').length, 0);
+});
+
 for (const entry of ['overview action', 'review tab']) test(`Manage ${entry} starts upgrade analysis and visibly waits for its final summary`, async t => {
   const view = appHarness(t);
   view.event(snapshot());
