@@ -13,6 +13,11 @@ All notable changes to Packageawy are listed here. The format follows [Keep a Ch
 - Refresh allows more time to choose a project without showing "Not available right now".
 - Refresh shows the project you picked, also when an earlier result arrives first.
 - Overlapping registry checks prevent older requests from replacing newer cached version data.
+- The upgrade result stays visible while the dashboard refreshes.
+- After a rollback, the backup screen says your dependency files are restored and lets you review the saved files before deleting the backup.
+- A workspace member opened on its own points you to the workspace root. In a pnpm workspace, Packageawy does not run npm in that member.
+- The dashboard names a registry that uses HTTP and explains that Packageawy only connects to registries over HTTPS.
+- In JetBrains IDEs, the install console shows package manager colors and prompts without raw escape codes.
 
 ## [1.0.5] - 2026-12-10
 
