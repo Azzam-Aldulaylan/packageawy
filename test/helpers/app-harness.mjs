@@ -72,7 +72,7 @@ export function appHarness(t, options = {}) {
     module, exports: module.exports, require, __react: { ...React, ...hooks },
     requestAnimationFrame: callback => { frames.set(++frameId, callback); return frameId; },
     cancelAnimationFrame: id => frames.delete(id),
-    window, document, queueMicrotask, Date: options.Date ?? Date, performance: options.performance ?? performance,
+    window, document, URL, queueMicrotask, Date: options.Date ?? Date, performance: options.performance ?? performance,
     setTimeout: options.setTimeout ?? setTimeout, clearTimeout: options.clearTimeout ?? clearTimeout,
     console: { ...console, warn: (...args) => warnings.push(args) },
     acquireVsCodeApi: () => ({ postMessage(message) {

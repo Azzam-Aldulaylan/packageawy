@@ -33,6 +33,10 @@ test('VS Code outer-frame delivery renders and acknowledges a ready snapshot', t
 
 test('the injected JetBrains receiver exact MessageEvent shape renders and acknowledges ready', async t => {
   const view = appHarness(t), message = ready();
+  message.data.availability = {
+    updates: 'partial', advisories: 'complete', unavailableUpdatePackages: ['@scope/name'],
+    insecureRegistries: [{ registryHost: '[::1]', packages: ['@scope/name'] }],
+  };
   const kotlin = await readFile(new URL('../jetbrains/src/main/kotlin/io/github/azzamaldulaylan/packageawy/webview/WebviewHtml.kt', import.meta.url), 'utf8');
   // Execute the actual injected receiver, rather than duplicating its event
   // options in a fake. There is no JCEF browser-level test harness in this repo.
@@ -49,6 +53,7 @@ test('the injected JetBrains receiver exact MessageEvent shape renders and ackno
   assert.equal(delivered.origin, '');
   assert.equal(delivered.source, null);
   assertRendered(view, message);
+  assert.deepEqual(view.find('Dashboard').props.data.availability, message.data.availability);
 });
 
 test('a well-formed unknown status from an outer frame still pauses new changes', t => {

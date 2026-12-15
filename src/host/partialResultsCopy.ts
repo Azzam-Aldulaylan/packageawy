@@ -53,9 +53,24 @@ export function dashboardReadOnlyReason(data: DashboardData): string | undefined
 export function partialResultsText(data: DashboardData): string | null {
   const sentences: string[] = [];
   if (data.availability.updates === 'partial') {
-    // Sign-in registries get their own info banner, so only count the rest here.
-    const signIn = (data.availability.signInRequired ?? []).reduce((sum, group) => sum + group.packages.length, 0);
-    const unavailable = data.availability.unavailableUpdatePackages.length - signIn;
+    const { insecureRegistries = [], signInRequired = [], unavailableUpdatePackages } = data.availability;
+    const insecurePackages = insecureRegistries.flatMap((group) => group.packages);
+    if (insecurePackages.length > 0) {
+      const hosts = insecureRegistries.map((group) => group.registryHost);
+      const count = insecurePackages.length;
+      if (count === 1) {
+        sentences.push(`Updates for ${insecurePackages[0]} are unavailable. Its registry, ${hosts[0]}, uses HTTP.`);
+      } else if (hosts.length === 1) {
+        sentences.push(`Updates for ${count} packages are unavailable because their registry, ${hosts[0]}, uses HTTP.`);
+      } else {
+        const listed = hosts.slice(0, 3).join(', ');
+        const others = hosts.length > 3 ? ` and ${hosts.length - 3} more` : '';
+        sentences.push(`Updates for ${count} packages are unavailable because their registries use HTTP (${listed}${others}).`);
+      }
+      sentences.push('Packageawy only connects to registries over HTTPS.');
+    }
+    const explained = new Set([...insecurePackages, ...signInRequired.flatMap((group) => group.packages)]);
+    const unavailable = unavailableUpdatePackages.filter((name) => !explained.has(name)).length;
     if (unavailable > 0) {
       sentences.push(
         `${unavailable} package update check${unavailable === 1 ? '' : 's'} unavailable. See the Packageawy log for the reason.`

@@ -18,6 +18,7 @@ import semver from 'semver';
 import type { AuditRunner } from './audit/npmAudit.js';
 import { runNpmAudit, mapFixAvailableToDirectDependencies, auditUnavailableReasonFor } from './audit/npmAudit.js';
 import type { AuditUnavailableReason, DiagnosticArea } from './diagnostics.js';
+import { registryHost, versionListFailureFromFetch } from './diagnostics.js';
 import { worstSeverity, resolveUpgradeTarget } from './advisories/aggregate.js';
 import { advisoryCoverageByRoot, attributeAdvisories } from './advisories/attribution.js';
 import { attachPatchedVersions, distinctFlaggedPackages } from './advisories/remediation.js';
@@ -313,6 +314,7 @@ export async function buildPackageRows(
   const versionsByName = new Map<string, VersionInfo>();
   const unavailableUpdatePackages: string[] = [];
   const signInPackagesByHost = new Map<string, string[]>();
+  const insecurePackagesByHost = new Map<string, string[]>();
   versionNodes.forEach((node, i) => {
     const result = settled[i];
     // A per-package failure is simply an absent entry: that row renders with
@@ -322,13 +324,14 @@ export async function buildPackageRows(
       return;
     }
     unavailableUpdatePackages.push(node.name);
-    if (result?.error.code !== 'CANCELLED' && signal?.aborted !== true) {
+    const code = result?.error.code ?? 'UNKNOWN';
+    const registryUrl = registryFor(node.registryName ?? node.name);
+    if (code !== 'CANCELLED' && signal?.aborted !== true) {
       options.onDiagnostic?.({
         area: 'update-check',
-        code: result?.error.code ?? 'UNKNOWN',
+        code,
         packageName: node.name,
-        // Aliases are fetched under their registry name, so name that registry.
-        registryUrl: registryFor(node.registryName ?? node.name),
+        registryUrl,
       });
     }
     const host = result?.error.code === 'REGISTRY_AUTH_REQUIRED' ? result.error.registryHost : undefined;
@@ -336,6 +339,13 @@ export async function buildPackageRows(
       const packages = signInPackagesByHost.get(host) ?? [];
       packages.push(node.name);
       signInPackagesByHost.set(host, packages);
+    }
+    if (versionListFailureFromFetch(code, registryUrl) === 'insecure-registry') {
+      const hostname = registryHost(registryUrl);
+      if (hostname === undefined) return;
+      const packages = insecurePackagesByHost.get(hostname) ?? [];
+      packages.push(node.name);
+      insecurePackagesByHost.set(hostname, packages);
     }
   });
   throwIfAborted(signal);
@@ -484,6 +494,10 @@ export async function buildPackageRows(
   };
   if (signInPackagesByHost.size > 0) {
     availability.signInRequired = [...signInPackagesByHost]
+      .map(([registryHost, packages]) => ({ registryHost, packages }));
+  }
+  if (insecurePackagesByHost.size > 0) {
+    availability.insecureRegistries = [...insecurePackagesByHost]
       .map(([registryHost, packages]) => ({ registryHost, packages }));
   }
   const result: BuildPackageRowsResult = { rows, availability, hygieneFindings };

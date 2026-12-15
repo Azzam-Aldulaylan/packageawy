@@ -6,6 +6,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
+import { buildPackageRows } from '../out/core/pipeline.js';
+import { NodeHttpClient } from '../out/core/registry/http.js';
+import { MemoryEtagStore } from '../out/core/registry/versions.js';
+import { isScanDataAvailability } from '../out/core/validation.js';
 import { partialResultsText } from '../out/host/partialResultsCopy.js';
 
 const COMPLETE = { updates: 'complete', advisories: 'complete', unavailableUpdatePackages: [] };
@@ -39,6 +43,72 @@ test('update checks keep their count, and sign-in registries are left to their o
     null,
     'only sign-in packages: nothing for this banner'
   );
+});
+
+const httpGroup = (registryHost, ...packages) => ({ registryHost, packages });
+const httpAvailability = (...insecureRegistries) => ({
+  ...COMPLETE,
+  updates: 'partial',
+  unavailableUpdatePackages: insecureRegistries.flatMap((group) => group.packages),
+  insecureRegistries,
+});
+
+test('one HTTP registry failure names the affected package and host', () => {
+  const availability = httpAvailability(httpGroup('127.0.0.1', '@scope/name'));
+  assert.equal(partialResultsText(data({ availability })),
+    'Updates for @scope/name are unavailable. Its registry, 127.0.0.1, uses HTTP. Packageawy only connects to registries over HTTPS.');
+});
+
+test('several packages on one HTTP registry are counted together', () => {
+  const availability = httpAvailability(httpGroup('npm.example.com', 'a', 'b', 'c'));
+  assert.equal(partialResultsText(data({ availability })),
+    'Updates for 3 packages are unavailable because their registry, npm.example.com, uses HTTP. Packageawy only connects to registries over HTTPS.');
+});
+
+test('several HTTP registries share one explanation', () => {
+  const availability = httpAvailability(httpGroup('npm.example.com', 'a', 'b'), httpGroup('[::1]', 'c'));
+  assert.equal(partialResultsText(data({ availability })),
+    'Updates for 3 packages are unavailable because their registries use HTTP (npm.example.com, [::1]). Packageawy only connects to registries over HTTPS.');
+});
+
+test('mixed failures point to the log only for unexplained checks', () => {
+  const availability = {
+    ...httpAvailability(httpGroup('npm.example.com', 'a', 'b')),
+    unavailableUpdatePackages: ['a', 'b', 'private', 'missing'],
+    signInRequired: [{ registryHost: 'private.example.com', packages: ['private'] }],
+  };
+  assert.equal(partialResultsText(data({ availability })),
+    'Updates for 2 packages are unavailable because their registry, npm.example.com, uses HTTP. Packageawy only connects to registries over HTTPS. 1 package update check unavailable. See the Packageawy log for the reason.');
+});
+
+test('the scan groups refused HTTP lookups by sanitized hostname and follows alias routing', async () => {
+  const result = await buildPackageRows({
+    root: '/app',
+    manifestText: JSON.stringify({ dependencies: { '@scope/name': '^1.0.0', compat: 'npm:@scope/real@^1.0.0', other: '^1.0.0' } }),
+    lockfileText: JSON.stringify({ lockfileVersion: 1, dependencies: {
+      '@scope/name': { version: '1.0.0' }, compat: { version: 'npm:@scope/real@1.2.3' }, other: { version: '1.0.0' },
+    } }),
+    registry: 'http://user:secret@[2001:0db8::1]:8080/private?auth=token',
+    resolvedRegistry: {
+      url: 'http://user:secret@[2001:0db8::1]:8080/private?auth=token', source: 'project-npmrc',
+      scoped: { '@scope': 'http://operator:password@NPM.example.com:8443/repository?key=credential' },
+    },
+    etagStore: new MemoryEtagStore(),
+    publicAdvisoryCheck: false,
+    httpClient: new NodeHttpClient(),
+  });
+  assert.equal(isScanDataAvailability(result.availability), true);
+  assert.deepEqual(result.availability.insecureRegistries, [
+    httpGroup('npm.example.com', '@scope/name', 'compat'),
+    httpGroup('[2001:db8::1]', 'other'),
+  ]);
+});
+
+test('cached and webview HTTP groups accept only sanitized hostnames', () => {
+  for (const host of ['http://npm.example.com', 'user:secret@npm.example.com', 'npm.example.com:8080',
+    'npm.example.com/private', 'npm.example.com?key=token', '[2001:db8::1]:8080', '[:::]']) {
+    assert.equal(isScanDataAvailability(httpAvailability(httpGroup(host, 'a'))), false, host);
+  }
 });
 
 test('a failed advisory fetch names its code', () => {
