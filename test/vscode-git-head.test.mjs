@@ -80,3 +80,19 @@ test('unrelated repository lifecycle events do not rebind freshly wrapped API re
     assert.equal(calls, 1);
   } finally { watcher.dispose(); }
 });
+
+test('the Git adapter distinguishes a moved HEAD from discovery and tracking updates', async () => {
+  const s = fixture();
+  const changes = [];
+  const watcher = await watchGitHead('/work/app/package.json', changed => changes.push(changed));
+  try {
+    const repo = repository('/work');
+    s.api.repositories.push(repo);
+    s.opened.fire();
+    repo.state.HEAD.upstream = { remote: 'origin', name: 'a' };
+    repo.changed.fire();
+    repo.state.HEAD.name = 'another-branch';
+    repo.changed.fire();
+    assert.deepEqual(changes, [false, false, true]);
+  } finally { watcher.dispose(); }
+});

@@ -582,12 +582,12 @@
   {
     "id": "upgradeTransaction.ts#5",
     "file": "src/host/upgradeTransaction.ts",
-    "line": 562,
+    "line": 591,
     "func": "rollback",
     "mode": "propagate",
-    "allowed": "none",
-    "decision": "Only the listed condition is ordinary. Every other error propagates or settles unknown and fences.",
-    "fsMode": "Strict mutation or parse boundary"
+    "allowed": "installInputRead",
+    "decision": "An expected filesystem error while rechecking outside install inputs stops rollback as a conflict. Unexpected errors propagate.",
+    "fsMode": "Outside install-input recheck before rollback"
   },
   {
     "id": "upgradeTransaction.ts#6",
@@ -632,7 +632,27 @@
   {
     "id": "upgradeTransaction.ts#10",
     "file": "src/host/upgradeTransaction.ts",
-    "line": 958,
+    "line": 744,
+    "func": "executeTransaction",
+    "mode": "propagate",
+    "allowed": "installInputRead",
+    "decision": "An expected filesystem error while capturing the baseline refuses the transaction before writing dependency files. Unexpected errors propagate.",
+    "fsMode": "Install-input baseline capture"
+  },
+  {
+    "id": "upgradeTransaction.ts#11",
+    "file": "src/host/upgradeTransaction.ts",
+    "line": 898,
+    "func": "executeTransaction",
+    "mode": "propagate",
+    "allowed": "installInputRead",
+    "decision": "An expected filesystem error while rechecking after refresh retains recovery as an input conflict. Unexpected errors propagate.",
+    "fsMode": "Install-input recheck after refresh"
+  },
+  {
+    "id": "upgradeTransaction.ts#12",
+    "file": "src/host/upgradeTransaction.ts",
+    "line": 972,
     "func": "runUpgradeTransaction",
     "mode": "propagate",
     "allowed": "none",

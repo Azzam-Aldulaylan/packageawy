@@ -71,6 +71,7 @@ export type InstallExecutionResult = (
  */
 export interface InstallExecutionContext {
   compareAndSwap(path: string, expected: FileState, replacement: FileState): Promise<CompareAndSwapResult>;
+  inputsChanged(): Promise<boolean>;
 }
 
 export interface UpgradeInstallExecutor {
@@ -164,7 +165,7 @@ export type InstallResult =
 export type VerificationResult =
   | {
       status: 'not-run';
-      reason: 'not-configured' | 'manifest-stage-failed' | 'file-stage-failed' | 'install-failed' | 'cancelled' | 'unknown';
+      reason: 'not-configured' | 'manifest-stage-failed' | 'file-stage-failed' | 'install-failed' | 'install-inputs-changed' | 'cancelled' | 'unknown';
     }
   | VerificationExecutionResult;
 
@@ -189,6 +190,7 @@ export type TransactionReason =
   | 'verification-not-configured'
   | 'verification-failed'
   | 'install-failed'
+  | 'install-inputs-changed'
   | 'cancelled'
   | 'snapshot-failed'
   | 'pre-mutation-refused'
@@ -213,6 +215,8 @@ export interface UpgradeTransactionResult {
    * of every allowlisted file, so the host can offer a later guarded restore.
    */
   keptSnapshot?: readonly TransactionFileSnapshot[];
+  /** Checks again if the host rereads project state before showing a kept result. */
+  recheckInstallInputs?: () => Promise<UpgradeTransactionResult | undefined>;
 }
 
 export interface TransactionFileSnapshot {
@@ -244,6 +248,8 @@ export interface UpgradeTransactionOptions {
    */
   fileStages?: readonly { path: string; expectedContents: Uint8Array; contents: Uint8Array }[];
   install: UpgradeInstallExecutor;
+  /** Captures workspace inputs and HEAD before writing dependency files. */
+  captureInstallInputs?: () => Promise<() => Promise<boolean>>;
   verifier?: UpgradeVerifier;
   /** Defaults to rollback when omitted. */
   verificationFailureDecider?: VerificationFailureDecider;
@@ -564,8 +570,9 @@ async function rollback(
   entries: readonly ExpectedEntry[],
   files: UpgradeTransactionFileAdapter,
   beforeRestore?: () => Promise<string | null>,
-  journal?: UpgradeTransactionOptions['journal']
-): Promise<RollbackResult> {
+  journal?: UpgradeTransactionOptions['journal'],
+  outsideInputsChanged?: () => Promise<boolean>
+): Promise<RollbackResult | undefined> {
   await journal?.record('rollback', 'intent');
   const results: RollbackFileResult[] = [];
   const precheck = () => precheckRestore(entries.map(entry => ({
@@ -578,19 +585,13 @@ async function rollback(
   let issues = await precheck();
   if (issues.length > 0) return { status: issues.some(issue => issue.status === 'failed') ? 'failed' : 'conflict', files: issues };
 
-  if (beforeRestore !== undefined && entries.length > 0) {
-    let refusal: string | null;
-    try {
-      refusal = await beforeRestore();
-    } catch (cause) {
-      throw cause;
-    }
-    if (refusal !== null) {
-      return { status: 'failed', files: entries.map((entry) => ({ path: entry.snapshot.path, status: 'failed', message: refusal })) };
-    }
-  }
-
-  issues = await precheck();
+  const refusal = entries.length > 0 ? await beforeRestore?.() : null;
+  issues = refusal == null ? await precheck() :
+    entries.map(entry => ({ path: entry.snapshot.path, status: 'failed', message: refusal }));
+  if (await outsideInputsChanged?.().catch((cause: unknown) => {
+    if (!isExpectedFsError(cause, 'installInputRead')) throw cause;
+    return true;
+  })) return undefined;
   if (issues.length > 0) return { status: issues.some(issue => issue.status === 'failed') ? 'failed' : 'conflict', files: issues };
 
   for (const entry of entries) {
@@ -737,6 +738,16 @@ async function executeTransaction(
     return { completion: 'not-started', reason: 'pre-mutation-refused', refusal, snapshot: snapshotResult, ...notRun };
   }
 
+  let outsideInputsChanged: (() => Promise<boolean>) | undefined;
+  try {
+    outsideInputsChanged = await options.captureInstallInputs?.();
+  } catch (cause) {
+    if (!isExpectedFsError(cause, 'installInputRead')) throw cause;
+    return {
+      completion: 'not-started', reason: 'pre-mutation-refused', snapshot: snapshotResult, ...notRun,
+      refusal: { code: 'INSTALL_INPUTS_UNREADABLE', message: 'Packageawy could not read the project files needed to update dependencies. The update did not start.' },
+    };
+  }
   // Cancellation before the mutating command is a clean stop: nothing needs
   // restoration because this transaction has not changed a file yet.
   if (cancelled(options.signal)) {
@@ -753,6 +764,21 @@ async function executeTransaction(
   const owned = new Map<string, FileState>();
   const fileStages: ExactFileStageResult[] = [];
   const expectedAfterStage: ExpectedEntry[] = [];
+  const retainForInputConflict = (install: InstallResult, verification: VerificationResult): UpgradeTransactionResult => ({
+    completion: 'incomplete', reason: 'install-inputs-changed', snapshot: snapshotResult, manifestStage, fileStages,
+    install, verification, rollback: { status: 'conflict', files: [] }, retentionDecision: 'not-needed',
+  });
+  const restore = async (
+    entries: readonly ExpectedEntry[],
+    result: Pick<UpgradeTransactionResult, 'reason' | 'install' | 'verification' | 'retentionDecision'>
+  ): Promise<UpgradeTransactionResult> => {
+    const restored = await rollback(entries, options.files, options.beforeRestore, options.journal, outsideInputsChanged);
+    if (restored === undefined) return retainForInputConflict(result.install, result.verification);
+    return {
+      completion: completionAfterRollback(restored), snapshot: snapshotResult, manifestStage, fileStages,
+      ...result, rollback: restored,
+    };
+  };
   if (options.manifestStage !== undefined) {
     const staged = await stageManifest(options.manifestStage, snapshot.entries, options.files, options.journal !== undefined);
     manifestStage = staged.result;
@@ -780,23 +806,15 @@ async function executeTransaction(
     const staged = await stageExactFile(fileStage, snapshot.entries, options.files, options.journal !== undefined);
     fileStages.push(staged.result);
     if (!staged.ok) {
-      const rolledBack =
-        expectedAfterStage.length === 0
-          ? { status: 'not-needed' as const }
-          : await rollback(expectedAfterStage, options.files, options.beforeRestore, options.journal);
-      return {
-        completion:
-          rolledBack.status === 'not-needed'
-            ? 'not-started'
-            : completionAfterRollback(rolledBack),
+      const result = {
         reason: 'file-stage-failed',
-        snapshot: snapshotResult,
-        manifestStage,
-        fileStages,
         install: { status: 'not-run' },
         verification: { status: 'not-run', reason: 'file-stage-failed' },
-        rollback: rolledBack,
-        retentionDecision: expectedAfterStage.length === 0 ? 'not-needed' : 'rollback',
+      } as const;
+      if (expectedAfterStage.length > 0) return restore(expectedAfterStage, { ...result, retentionDecision: 'rollback' });
+      return {
+        completion: 'not-started', snapshot: snapshotResult, manifestStage, fileStages, ...result,
+        rollback: { status: 'not-needed' }, retentionDecision: 'not-needed',
       };
     }
     expectedAfterStage.push(staged.expected);
@@ -823,88 +841,89 @@ async function executeTransaction(
         retentionDecision: 'not-needed',
       };
     }
-    const rolledBack = await rollback(expectedAfterStage, options.files, options.beforeRestore, options.journal);
-    return {
-      completion: completionAfterRollback(rolledBack),
+    return restore(expectedAfterStage, {
       reason: 'cancelled',
-      snapshot: snapshotResult,
-      manifestStage,
-      fileStages,
       install: { status: 'not-run' },
       verification: { status: 'not-run', reason: 'cancelled' },
-      rollback: rolledBack,
       retentionDecision: 'rollback',
-    };
+    });
   }
+
+  let changed = false;
+  const inputsChanged = async (): Promise<boolean> => {
+    if (outsideInputsChanged === undefined || changed) return changed;
+    if (await outsideInputsChanged()) {
+      changed = true;
+      return true;
+    }
+    const manifests = snapshot.entries.filter(entry => owned.has(entry.path) || options.unchangedPaths?.includes(entry.path));
+    for (const entry of manifests) {
+      if (!statesEqual(await options.files.read(entry.path), owned.get(entry.path) ?? entry.before)) {
+        changed = true;
+        break;
+      }
+    }
+    return changed;
+  };
 
   // Once install starts it is always awaited. Cancellation is observed only
   // after it reaches this stable boundary, then handled by rollback.
   await options.journal?.record('install', 'intent');
   options.journal?.assertWritable?.();
   const install = await executeInstall(options.install, {
+    inputsChanged,
     compareAndSwap: async (path, expectedState, replacement) => {
       if (!owned.has(path)) {
         throw new Error('Install steps may only write a file this transaction staged.');
       }
       const result = await options.files.compareAndSwap(path, cloneState(expectedState), cloneState(replacement));
       if (result === 'restored') owned.set(path, cloneState(replacement));
+      else if (outsideInputsChanged !== undefined) changed = true;
       return result;
     },
   });
+  const installed = { snapshot: snapshotResult, manifestStage, fileStages, install };
   if (install.status === 'unknown') return {
-    completion: 'unknown', reason: 'unknown', snapshot: snapshotResult, manifestStage, fileStages, install,
+    completion: 'unknown', reason: 'unknown', ...installed,
     verification: { status: 'not-run', reason: 'unknown' }, rollback: { status: 'not-needed' }, retentionDecision: 'not-needed',
   };
   await options.journal?.record('install', 'finished');
+  const keep = (
+    reason: TransactionReason, verification: VerificationResult, retentionDecision: UpgradeTransactionResult['retentionDecision']
+  ): UpgradeTransactionResult => ({
+    completion: 'kept', reason, ...installed,
+    verification, rollback: { status: 'not-needed' }, retentionDecision, keptSnapshot: keptSnapshotOf(snapshot.entries),
+    ...(outsideInputsChanged === undefined ? {} : {
+      recheckInstallInputs: async () => {
+        const changedAfterRefresh = await inputsChanged().catch((cause: unknown) => {
+          if (!isExpectedFsError(cause, 'installInputRead')) throw cause;
+          return true;
+        });
+        return changedAfterRefresh ? retainForInputConflict(install, verification) : undefined;
+      },
+    }),
+  });
   const captured = await captureExpectedStates(snapshot.entries, options.files, options.journal !== undefined);
   const expected = withOwnedStates(captured, owned, options.unchangedPaths);
+  if (await inputsChanged()) return retainForInputConflict(install, { status: 'not-run', reason: 'install-inputs-changed' });
 
   if (install.status !== 'succeeded') {
-    const rolledBack = await rollback(expected, options.files, options.beforeRestore, options.journal);
-    return {
-      completion: completionAfterRollback(rolledBack),
-      reason: install.status === 'cancelled' || cancelled(options.signal) ? 'cancelled' : 'install-failed',
-      snapshot: snapshotResult,
-      manifestStage,
-      fileStages,
-      install,
-      verification: {
-        status: 'not-run',
-        reason: install.status === 'cancelled' || cancelled(options.signal) ? 'cancelled' : 'install-failed',
-      },
-      rollback: rolledBack,
+    const reason = install.status === 'cancelled' || cancelled(options.signal) ? 'cancelled' : 'install-failed';
+    return restore(expected, {
+      reason, install, verification: { status: 'not-run', reason },
       retentionDecision: 'rollback',
-    };
+    });
   }
 
   if (cancelled(options.signal)) {
-    const rolledBack = await rollback(expected, options.files, options.beforeRestore, options.journal);
-    return {
-      completion: completionAfterRollback(rolledBack),
-      reason: 'cancelled',
-      snapshot: snapshotResult,
-      manifestStage,
-      fileStages,
-      install,
-      verification: { status: 'not-run', reason: 'cancelled' },
-      rollback: rolledBack,
+    return restore(expected, {
+      reason: 'cancelled', install, verification: { status: 'not-run', reason: 'cancelled' },
       retentionDecision: 'rollback',
-    };
+    });
   }
 
   if (options.verifier === undefined) {
-    return {
-      completion: 'kept',
-      reason: 'verification-not-configured',
-      snapshot: snapshotResult,
-      manifestStage,
-      fileStages,
-      install,
-      verification: { status: 'not-run', reason: 'not-configured' },
-      rollback: { status: 'not-needed' },
-      retentionDecision: 'not-needed',
-      keptSnapshot: keptSnapshotOf(snapshot.entries),
-    };
+    return keep('verification-not-configured', { status: 'not-run', reason: 'not-configured' }, 'not-needed');
   }
 
   // Verification also reaches a stable boundary before cancellation can
@@ -913,39 +932,18 @@ async function executeTransaction(
   options.journal?.assertWritable?.();
   const verification = await executeVerification(options.verifier);
   if (verification.status === 'unknown') return {
-    completion: 'unknown', reason: 'unknown', snapshot: snapshotResult, manifestStage, fileStages, install,
+    completion: 'unknown', reason: 'unknown', ...installed,
     verification, rollback: { status: 'not-needed' }, retentionDecision: 'not-needed',
   };
   await options.journal?.record('verification', 'finished');
+  if (await inputsChanged()) return retainForInputConflict(install, verification);
 
   if (cancelled(options.signal) || verification.status === 'cancelled') {
-    const rolledBack = await rollback(expected, options.files, options.beforeRestore, options.journal);
-    return {
-      completion: completionAfterRollback(rolledBack),
-      reason: 'cancelled',
-      snapshot: snapshotResult,
-      manifestStage,
-      fileStages,
-      install,
-      verification,
-      rollback: rolledBack,
-      retentionDecision: 'rollback',
-    };
+    return restore(expected, { reason: 'cancelled', install, verification, retentionDecision: 'rollback' });
   }
 
   if (verification.status === 'passed') {
-    return {
-      completion: 'kept',
-      reason: 'verified',
-      snapshot: snapshotResult,
-      manifestStage,
-      fileStages,
-      install,
-      verification,
-      rollback: { status: 'not-needed' },
-      retentionDecision: 'not-needed',
-      keptSnapshot: keptSnapshotOf(snapshot.entries),
-    };
+    return keep('verified', verification, 'not-needed');
   }
 
   await options.journal?.record('decision', 'intent');
@@ -955,33 +953,16 @@ async function executeTransaction(
     options.signal
   );
   await options.journal?.record('decision', 'finished');
+  if (await inputsChanged()) return retainForInputConflict(install, verification);
   if (retention.decision === 'keep' && !cancelled(options.signal)) {
-    return {
-      completion: 'kept',
-      reason: 'verification-failed',
-      snapshot: snapshotResult,
-      manifestStage,
-      fileStages,
-      install,
-      verification,
-      rollback: { status: 'not-needed' },
-      retentionDecision: 'keep',
-      keptSnapshot: keptSnapshotOf(snapshot.entries),
-    };
+    return keep('verification-failed', verification, 'keep');
   }
 
-  const rolledBack = await rollback(expected, options.files, options.beforeRestore, options.journal);
-  return {
-    completion: completionAfterRollback(rolledBack),
+  return restore(expected, {
     reason: cancelled(options.signal) ? 'cancelled' : 'verification-failed',
-    snapshot: snapshotResult,
-    manifestStage,
-    fileStages,
-    install,
-    verification,
-    rollback: rolledBack,
+    install, verification,
     retentionDecision: retention.status,
-  };
+  });
 }
 
 export async function runUpgradeTransaction(options: UpgradeTransactionOptions): Promise<UpgradeTransactionResult> {

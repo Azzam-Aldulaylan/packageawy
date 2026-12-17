@@ -195,7 +195,8 @@ export interface HostPlatform {
   /** Calls `listener` when a file matching `glob` under `baseDir` is created, changed or deleted. */
   watchFiles(baseDir: string, glob: string, listener: (filePath: string) => void, filter?: FileWatchFilter): FileWatcher;
   /** Undefined when HEAD cannot be observed for `projectPath`. */
-  watchGitHead(projectPath: string, onHeadChanged: () => void): Promise<Disposable | undefined>;
+  /** False identifies an observation change without a branch or commit change. */
+  watchGitHead(projectPath: string, onHeadChanged: (headMoved?: boolean) => void): Promise<Disposable | undefined>;
 
   /** Shows cancellable progress while `task` runs. */
   withProgress<T>(title: string, task: (progress: ProgressReporter, token: CancellationToken) => Promise<T>): Promise<T>;

@@ -2,6 +2,8 @@ import type { UpgradeTransactionResult } from './upgradeTransaction.js';
 import type { ProtocolError, UpgradeResultPresentation } from './webviewProtocol.js';
 import { manualReinstallNote } from './manualReinstallCopy.js';
 
+export const UPGRADE_INPUTS_CHANGED_MESSAGE = 'Project files changed while Packageawy was updating dependencies, so the result was not confirmed. Your files were left as they are and the backup was kept. Check the lockfile before you continue.';
+
 /** The sole application-state gate: task success alone never authorizes "applied". */
 export function classifyUpgradeApplication(
   completion: UpgradeTransactionResult['completion'],
@@ -47,6 +49,10 @@ export function describeUpgradeTransactionOutcome(
   transaction: UpgradeTransactionResult,
   appliedStateConfirmed = true
 ): UpgradeCompletionPresentation {
+  if (transaction.reason === 'install-inputs-changed') {
+    return { kind: 'error', error: { code: 'INSTALL_INPUTS_CHANGED', message: UPGRADE_INPUTS_CHANGED_MESSAGE } };
+  }
+  if (transaction.refusal !== undefined) return { kind: 'error', error: transaction.refusal };
   // Rollback status takes precedence over completion. This avoids ever
   // overstating restoration if a malformed or future result combines an
   // optimistic completion value with a conflict/I/O failure.

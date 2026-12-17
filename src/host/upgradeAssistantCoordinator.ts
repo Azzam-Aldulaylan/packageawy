@@ -98,8 +98,9 @@ import { ToolchainOperation } from './toolchainOperation.js';
 import { createNodeUpgradeTransactionFileAdapter } from './nodeUpgradeTransactionFiles.js';
 import { PNPM_NOT_FOUND_MESSAGE } from './pnpmResolver.js';
 import { materializeUpgradeSecurityGraph } from './upgradeSecurityGraph.js';
-import { readPnpmWorkspaceLayout } from './pnpmWorkspaceLayout.js';
+import { readInstallWorkspaceFingerprint, readPnpmWorkspaceLayout } from './pnpmWorkspaceLayout.js';
 import type { PnpmWorkspaceLayout } from './pnpmWorkspaceLayout.js';
+import { readGitHeadIdentity } from './gitHeadState.js';
 import type { HostPlatform, WorkspaceFolder } from './platform/hostPlatform.js';
 import type { DiscoveredProject, ResolvedProject } from './projectResolution.js';
 import { loadProject } from './projectResolution.js';
@@ -127,6 +128,7 @@ import {
   describeRemovedPackages,
   describeRemoveTransactionOutcome,
   describeUpgradeTransactionOutcome,
+  UPGRADE_INPUTS_CHANGED_MESSAGE,
 } from './upgradeAssistantOutcome.js';
 import { createRangePreservingInstall } from './rangePreservingInstall.js';
 import { UpgradeExecutionSession } from './upgradeRunner.js';
@@ -147,6 +149,7 @@ import { smartCleanupProjectCapability } from './smartCleanupProjectCapability.j
 import { dependencyChangeRefusal, requireMutationTarget } from './packageManagerSupport.js';
 import { mutationTargetIdentity, resolveMutationTarget, targetFingerprintField } from './mutationTarget.js';
 import type { MutationTargetResolution } from './mutationTarget.js';
+import type { MutationTarget } from './mutationTarget.js';
 import { canonicalProjectRoot, projectMutationLocks, type ProjectMutationLocks } from './projectMutationLock.js';
 import { buildSmartCleanupCompletionReport } from './smartCleanupCompletionReport.js';
 import type {
@@ -241,6 +244,7 @@ export interface UpgradeAssistantCoordinatorOptions {
   etagStore: EtagStore;
   ensureController(strict?: boolean): Promise<DashboardController | undefined>;
   getSelectedProject(): DiscoveredProject | undefined;
+  gitHeadGeneration?(): number;
   getSmartCleanupDeprecationEvidence?(): {
     deprecatedPackages: readonly string[];
     installedVersions: Readonly<Record<string, string>>;
@@ -1127,6 +1131,20 @@ export class UpgradeAssistantCoordinator {
       await handle.fail('The reinstall could not be settled.');
       return { completion: 'unknown' };
     }
+  }
+
+  private async captureInstallInputs(project: ResolvedProject, target: MutationTarget): Promise<() => Promise<boolean>> {
+    const generation = this.options.gitHeadGeneration?.();
+    const readInputs = () => readInstallWorkspaceFingerprint(target, project.manifestText);
+    const roots = [...new Set([project.root, target.root])];
+    const readHeads = () => Promise.all(roots.map(readGitHeadIdentity));
+    const [workspace, heads] = await Promise.all([readInputs(), readHeads()]);
+    return async () => {
+      if (generation !== this.options.gitHeadGeneration?.()) return true;
+      const [currentWorkspace, currentHeads] = await Promise.all([readInputs(), readHeads()]);
+      return workspace !== currentWorkspace || heads.some((head, index) => head !== currentHeads[index]) ||
+        generation !== this.options.gitHeadGeneration?.();
+    };
   }
 
   /** A known result settles explicitly; unexpected exits use fail instead. */
@@ -3091,6 +3109,7 @@ export class UpgradeAssistantCoordinator {
         allowlistedPaths: [manifestPath, lockfilePath],
         unchangedPaths: [manifestPath],
         files: transactionFiles,
+        captureInstallInputs: () => this.captureInstallInputs(disk, diskTarget.target),
         beforeRestore,
         fileStages: [{
           path: lockfilePath,
@@ -3273,7 +3292,7 @@ export class UpgradeAssistantCoordinator {
           this.options.sink.postMessage({
             status: 'remediation-error',
             package: stored.packageName,
-            error: {
+            error: transaction.refusal ?? {
               code: transaction.reason.toUpperCase().replaceAll('-', '_'),
               message: 'The transitive fix could not start, so no dependency changes were applied.',
             },
@@ -3309,13 +3328,15 @@ export class UpgradeAssistantCoordinator {
       const manifestConflict = transaction.rollback.status === 'conflict' && transaction.rollback.files.some(
         file => file.path === manifestPath && file.status === 'conflict'
       );
+      const inputsChanged = transaction.reason === 'install-inputs-changed';
       const result: TransitiveRemediationApplyResult = {
         ...(transaction.completion === 'kept' && handle.journal !== undefined ? { undoId: handle.journal.owner.transactionId } : {}),
         ...(stored.verificationScripts.length === 0 ? { noProjectChecks: true } : {}),
         checks: projectChecks(transaction, checkSnapshot, disk.packageManager),
         outcome,
-        message:
-          manifestConflict
+        message: inputsChanged
+          ? UPGRADE_INPUTS_CHANGED_MESSAGE
+          : manifestConflict
             ? `package.json changed while the fix was installing. Your edit was kept and the fix was not rolled back. ${manualReinstallNote(disk.packageManager)}`
             : outcome === 'verified'
               ? 'The transitive vulnerabilities were resolved without changing the direct dependency.'
@@ -3355,7 +3376,7 @@ export class UpgradeAssistantCoordinator {
         result,
       });
 
-      if (manifestConflict) {
+      if (inputsChanged || manifestConflict) {
         this.options.deferManifestConflictRefresh?.();
         return;
       }
@@ -3627,10 +3648,11 @@ export class UpgradeAssistantCoordinator {
       }
       completion = 'unknown';
       this.session.journal = handle.journal;
-      const transaction = await runUpgradeTransaction({
+      let transaction = await runUpgradeTransaction({
         ...(handle.journal === undefined ? {} : { journal: handle.journal }),
         allowlistedPaths,
         files: handle.journal?.adapter() ?? files,
+        captureInstallInputs: () => this.captureInstallInputs(disk, diskTarget.target),
         beforeRestore: this.restoreGuard(selected, source.packageManager, disk.mutationTarget.identity),
         manifestStage: {
           path: manifestPath,
@@ -3682,16 +3704,23 @@ export class UpgradeAssistantCoordinator {
           classification: null,
         })),
       };
-      if (this.options.readAndApplyMutationLocalState === undefined) {
-        finalProject = await this.refreshAfterCompletion(() => this.projectLoader(selected, true));
-      } else {
-        const localRead = await this.refreshAfterCompletion(() => this.options.readAndApplyMutationLocalState!());
-        finalProject = localRead?.project;
-        structurallyCurrent = localRead?.structurallyCurrent === true;
+      if (transaction.reason !== 'install-inputs-changed') {
+        if (this.options.readAndApplyMutationLocalState === undefined) {
+          finalProject = await this.refreshAfterCompletion(() => this.projectLoader(selected, true));
+        } else {
+          const localRead = await this.refreshAfterCompletion(() => this.options.readAndApplyMutationLocalState!());
+          finalProject = localRead?.project;
+          structurallyCurrent = localRead?.structurallyCurrent === true;
+        }
+        transaction = await transaction.recheckInstallInputs?.() ?? transaction;
+        completion = transaction.completion;
       }
-      if (finalProject !== undefined) appliedState = inspectAppliedUpgradeState(finalProject, proposal.changes);
+      const inputsChanged = transaction.reason === 'install-inputs-changed';
+      if (inputsChanged) this.options.deferManifestConflictRefresh?.();
+      else if (finalProject !== undefined) appliedState = inspectAppliedUpgradeState(finalProject, proposal.changes);
 
       const usedTargetedRefresh =
+        !inputsChanged &&
         finalProject !== undefined &&
         this.options.readAndApplyMutationLocalState !== undefined &&
         this.options.refreshMutationEnrichmentInBackground !== undefined;
@@ -3718,7 +3747,7 @@ export class UpgradeAssistantCoordinator {
         structurallyCurrent && appliedState.confirmed
       );
 
-      if (transaction.install.status === 'succeeded' || application === 'rolled-back') {
+      if (inputsChanged || transaction.install.status === 'succeeded' || application === 'rolled-back') {
         this.options.sink.postMessage({
           status: 'upgrade-result',
           result: {
@@ -3738,6 +3767,8 @@ export class UpgradeAssistantCoordinator {
           },
         });
       }
+
+      if (inputsChanged) return;
 
       await this.refreshAfterCompletion(async () => {
         if (usedTargetedRefresh) {
