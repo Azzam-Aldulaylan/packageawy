@@ -28,6 +28,9 @@ All notable changes to Packageawy are listed here. The format follows [Keep a Ch
 - Confirming an upgrade while project data is refreshing keeps the review open so you can try again.
 - Recovery names the operation when explaining what happens if you delete the backup.
 - A project with no dependencies no longer shows a missing lockfile notice.
+- Incomplete recovery explains how to keep repaired files and gives reinstall advice when files were restored.
+- Transitive fix review shows the npm or pnpm command that uses the reviewed lockfile.
+- Removing a single dependency shows Apply dependency removal in the terminal title.
 
 ## [1.0.5] - 2026-12-10
 
