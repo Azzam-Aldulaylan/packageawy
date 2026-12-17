@@ -4,6 +4,7 @@ import { ChangeResult } from './ChangeResult.js';
 import { useContext } from 'react';
 import { DependencyChangeContext } from './DependencyChangeStatus.js';
 import type { ReactElement } from 'react';
+import { buildLockfileReconciliationArgs } from '../../../src/core/upgrade/plan.js';
 
 import type {
   TransitiveRemediationAdvisorySummary,
@@ -108,6 +109,8 @@ function AdvisoryList({
 
 function SafetyFacts({ plan, selectable }: { plan: TransitiveRemediationPlanSummary; selectable: boolean }): ReactElement {
   const { selected } = useVerificationOptIn(plan.analysisId, plan.verification);
+  const installCommand = plan.packageManager === null ? null
+    : [plan.packageManager, ...buildLockfileReconciliationArgs(plan.packageManager, { ignoreScripts: false })].join(' ');
   return (
     <div className="transitive-review__facts">
       <section>
@@ -137,7 +140,8 @@ function SafetyFacts({ plan, selectable }: { plan: TransitiveRemediationPlanSumm
               : 'Security rescan only. No project verification scripts configured.'}
         </p>
         <p>
-          Installed packages will be reconciled to the reviewed lockfile. Lifecycle scripts are{' '}
+          {installCommand === null ? null : <>Packageawy runs <code>{installCommand}</code> using the reviewed lockfile.{' '}</>}
+          Lifecycle scripts are{' '}
           {plan.lifecycleScriptsEnabled ? 'enabled' : 'disabled'}.
         </p>
       </section>
