@@ -10,6 +10,7 @@ import { collectProjectCompatibilityEvidence } from '../out/host/projectCompatib
 import { canonicalProjectRoot, ProjectMutationLocks } from '../out/host/projectMutationLock.js';
 import { inspectRecovery } from '../out/host/recovery/inspection.js';
 import { RecoveryJournal } from '../out/host/recovery/journal.js';
+import { choices } from './helpers/recovery.mjs';
 import { appHarness } from './helpers/app-harness.mjs';
 import { deferred, panel } from './helpers/dashboard-startup.mjs';
 import { makeCoordinator } from './helpers/removal-project.mjs';
@@ -645,12 +646,15 @@ test('cancelling a staged fix before dispatch reports that the install did not s
   assert.equal(await readFile(f.lockfilePath, 'utf8'), f.exactLock);
 });
 
-test('reopening a changed upgrade loads the recovery backup without an Undo upgrade action', async t => {
+test('recovery after manual repair waits for file choices and preserves the backup', async t => {
   const f = await heldUpgrade(t);
   await writeFile(f.siblingPath, siblingManifest('7.0.0'));
   const result = await f.finish();
   const target = f.coordinator.reservation.held.journal.storage.target;
   f.close();
+  await writeFile(f.manifestPath, memberManifest('^1.0.0'));
+  await writeFile(f.siblingPath, siblingManifest('6.0.0'));
+  await writeFile(f.lockfilePath, f.beforeLock);
   const read = await inspectRecovery(target);
   assert.equal(read.view.state, 'incomplete');
   assert.equal(read.view.files.length, 2);
@@ -666,7 +670,22 @@ test('reopening a changed upgrade loads the recovery backup without an Undo upgr
   view.event(f.posted.findLast(event => event.status === 'ready' && 'data' in event));
   await recovery.inspect();
   assert.equal(reopened.messages.findLast(event => event.status === 'recovery')?.recovery.state, 'incomplete');
+  const banner = view.elements().find(element => element.props.value?.blocked === true && element.props.value?.openRecovery)?.props.value;
+  assert.match(banner?.message, /^Select Start recovery to review the saved files\. If you already repaired the project, choose Keep current for each file and select Apply file choices\./);
+  assert.doesNotMatch(banner.message, /reinstall|pnpm install/i);
   assert.equal(view.elements().some(element => element.props['data-undo-location'] === 'dashboard'), false);
   assert.equal(result.undoId, undefined);
   assert.equal(reopened.coordinator.cleanupBackups.size, 0);
+  await recovery.start(true, read.view.claim);
+  const opened = reopened.messages.findLast(event => event.status === 'recovery')?.recovery;
+  assert.equal(opened.canApply, true);
+  await recovery.apply(choices(opened));
+  const completed = reopened.messages.findLast(event => event.status === 'recovery')?.recovery;
+  assert.equal(completed.state, 'completed');
+  assert.equal(completed.files.length, read.view.files.length);
+  assert.deepEqual(completed.files.map(file => [file.current, file.backup]), read.view.files.map(file => [file.current, file.backup]));
+  assert.ok(completed.files.every(file => file.progress === 'keep'));
+  assert.deepEqual(reopened.prompts, []);
+  assert.deepEqual(reopened.commands, []);
+  assert.equal((await inspectRecovery(target)).view.state, 'completed');
 });

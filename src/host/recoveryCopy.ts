@@ -11,6 +11,7 @@ export const RECOVERY_MESSAGES = {
   foreign: 'This folder holds a Packageawy backup made for another location. Nothing was restored. To make dependency changes here, move the .packageawy-recovery folder out of this project by hand and then refresh Packageawy. Keep it if you may need the backup.',
   open: 'Review each file. Packageawy stops restoring if it sees that a file changed.',
   incomplete: 'Restoring files is not complete. The backup and files moved aside during restore are kept.',
+  incompleteReview: 'Select Start recovery to review the saved files. If you already repaired the project, choose Keep current for each file and select Apply file choices.',
   completed: 'File choices are complete. Review the result before deleting the backup.',
   restoredRollback: 'Dependency files restored. Review the saved files and delete the backup to resume dependency changes.',
   confirmDiscard: 'Some files do not match the backup. Keeping the current files and deleting the backup cannot be undone. Confirm this separately to continue.',

@@ -85,6 +85,7 @@ export async function inspectRecovery(target: RecoveryTarget, hooks: StorageHook
   result.journal = journal;
   const ids = new Set<string>();
   const paths = new Set<string>();
+  let restoredFile = false;
   for (const file of data.files) {
     try {
       if (ids.has(file.backup.id) || paths.has(file.backup.path)) throw new RecoveryError(RECOVERY_MESSAGES.unsafe);
@@ -104,6 +105,7 @@ export async function inspectRecovery(target: RecoveryTarget, hooks: StorageHook
           : !displaced && matches(file.move.before, current) ? 'not started' : 'unknown';
       }
       const backup = data.outcome === 'removing' ? undefined : await journal.backupState(file.backup);
+      if (progress === 'restored' && (file.restoreChangedFile !== false || file.progress !== progress)) restoredFile = true;
       view.files.push({ id: file.backup.id, path: file.backup.path, existed: file.backup.existed,
         backup: file.backup.sha256 ?? 'absent', current: current.exists ? hash(current.contents) : 'absent',
         backupPreview: backup?.exists ? preview(backup.contents) : '', currentPreview: current.exists ? preview(current.contents) : '', progress });
@@ -126,7 +128,7 @@ export async function inspectRecovery(target: RecoveryTarget, hooks: StorageHook
   }
   if (view.state === 'completed' && (data.step === 'recovery-completion' || data.recoveryReinstall !== undefined)) view.reinstall = data.recoveryReinstall ?? 'not-run';
   if (data.outcome === 'rolled-back' && !view.restoredRollback) delete view.reinstall;
-  if (data.outcome === 'recovery-incomplete' || data.outcome === 'rollback-incomplete') {
+  if ((data.outcome === 'recovery-incomplete' || data.outcome === 'rollback-incomplete') && restoredFile) {
     view.message += ` ${manualReinstallNote(recoveryPackageManager(target.allowlistedPaths))}`;
   }
   if (isClaim(await storage.json('claim.json')) && view.state === 'blocked') view.message = RECOVERY_MESSAGES.blocked;

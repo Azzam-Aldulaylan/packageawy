@@ -66,7 +66,7 @@ export function RecoveryScreen({ recovery, send, close, changesBlocked = false, 
   const change = operation === undefined ? undefined
     : ({ cleanup: 'cleanup', removal: 'removal', upgrade: 'upgrade', remediation: 'transitive fix' })[operation];
   const changeName = change ?? 'change';
-  const reinstallMessage = recovery.reinstall === undefined ? null : ({
+  const reinstallMessage = recovery.reinstall === undefined || (recovery.reinstall === 'not-run' && restored.length === 0 && !restoredRollback) ? null : ({
     'not-run': 'Reinstall did not run. Run your package manager install command before using the project.',
     skipped: 'Reinstall was skipped. Run your package manager install command before using the project.',
     succeeded: 'Reinstall completed. You can check the project now.',

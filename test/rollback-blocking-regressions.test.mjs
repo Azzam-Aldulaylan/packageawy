@@ -284,7 +284,7 @@ for (const manager of ['npm', 'pnpm']) {
     });
   }
 
-  for (const operation of ['cleanup', 'upgrade']) test(`${manager} ${operation === 'cleanup' ? 'Smart Cleanup' : 'recovery'} conflicted restore and reopened incomplete result include the shared manual note`, async t => {
+  for (const operation of ['cleanup', 'upgrade']) test(`${manager} ${operation === 'cleanup' ? 'Smart Cleanup' : 'recovery'} conflict before any restore omits reinstall advice`, async t => {
     const f = await recoveryFixture(t, { operation });
     if (manager === 'pnpm') {
       await fs.rename(f.lockfile, path.join(f.root, 'pnpm-lock.yaml'));
@@ -296,22 +296,24 @@ for (const manager of ['npm', 'pnpm']) {
     const selected = choices(await session.presentation(), 'restore');
     await fs.writeFile(f.lockfile, 'outside edit');
     await assert.rejects(session.apply(selected), error => {
-      assert.ok(error.message.endsWith(note(manager)), error.message);
+      assert.match(error.message, /Dependency file changed/);
+      assert.doesNotMatch(error.message, /reinstall/i);
       return true;
     });
     const view = (await f.inspect()).view;
     assert.equal(view.state, 'incomplete');
-    assert.ok(view.message.endsWith(note(manager)), view.message);
+    assert.doesNotMatch(view.message, /reinstall/i);
   });
 
-  for (const operation of ['cleanup', 'upgrade']) test(`${manager} ${operation === 'cleanup' ? 'Smart Cleanup' : 'recovery'} failed restore result includes the shared manual note`, async t => {
-    const f = await recoveryFixture(t, { operation });
+  for (const restoreManifest of [false, true]) test(`${manager} incomplete recovery ${restoreManifest ? 'offers reinstall after a file changes' : 'omits reinstall when a file already matched'}`, async t => {
+    const f = await recoveryFixture(t);
     if (manager === 'pnpm') {
       await fs.rename(f.lockfile, path.join(f.root, 'pnpm-lock.yaml'));
       f.lockfile = path.join(f.root, 'pnpm-lock.yaml');
       f.target.allowlistedPaths = [f.manifest, f.lockfile];
     }
     await f.prepare();
+    if (restoreManifest) await fs.writeFile(f.manifest, 'installed manifest');
     await fs.writeFile(f.lockfile, 'installed bytes');
     const session = await f.open({ fs: { ...fs, async rename(source, destination) {
       if (source === f.lockfile) throw Object.assign(new Error('sharing violation'), { code: 'EPERM' });
@@ -323,7 +325,8 @@ for (const manager of ['npm', 'pnpm']) {
     coordinator.session = session;
     await coordinator.apply(choices(await session.presentation(), 'restore'));
     assert.equal(messages.at(-1).recovery.state, 'incomplete');
-    assert.ok(messages.at(-1).recovery.message.endsWith(note(manager)), messages.at(-1).recovery.message);
+    assert.equal(messages.at(-1).recovery.message.endsWith(note(manager)), restoreManifest);
+    assert.equal((await f.inspect()).view.message.endsWith(note(manager)), restoreManifest);
   });
 
   test(`${manager} unavailable frozen offer uses the identical manual note`, async t => {
@@ -343,6 +346,7 @@ for (const manager of ['npm', 'pnpm']) {
       f.target.allowlistedPaths = [f.manifest, f.lockfile];
     }
     const journal = await f.prepare();
+    await fs.writeFile(f.manifest, 'installed manifest');
     journal.data.files[1].backup.path = '../outside.json';
     await journal.save();
     const session = await f.open();
