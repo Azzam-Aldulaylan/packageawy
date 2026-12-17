@@ -3971,6 +3971,7 @@ export class UpgradeAssistantCoordinator {
       });
 
       const toolchain = this.session.createToolchainOperation(controller.root, discovery.abort.signal);
+      const singleRemoval = stored.smartCleanupRequestId === undefined && stored.eligibilities.length === 1;
       const prepared = await this.session.prepareManifestReconciliation({
         toolchain,
         cwd: controller.root,
@@ -3978,6 +3979,7 @@ export class UpgradeAssistantCoordinator {
         ignoreScripts: stored.ignoreScripts,
         packageManager: source.packageManager,
         workspaceMember: diskTarget.target.workspaceMember,
+        ...(singleRemoval ? { taskTitle: 'Packageawy: Apply dependency removal' } : {}),
       });
       if (!prepared.ok) {
         this.options.sink.postMessage({
