@@ -161,6 +161,12 @@ test('a removal shown in the Manage dialog skips the notification', async (t) =>
   assert.deepEqual(fixture.warnings, []);
 });
 
+test('the terminal title identifies a single dependency removal', async t => {
+  const fixture = makeCoordinator(await makeProject(t));
+  await removeReact(fixture, { resultInDialog: true });
+  assert.deepEqual(fixture.commands, [{ command: 'install', title: 'Packageawy: Apply dependency removal' }]);
+});
+
 test('a removal started elsewhere still shows the notification', async (t) => {
   const fixture = makeCoordinator(await makeProject(t));
   await removeReact(fixture, {});

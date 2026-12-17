@@ -164,6 +164,7 @@ test('Smart Cleanup recovery offers frozen reinstall only after a successful res
   await f.coordinator.recovery.apply(choices(f.messages.at(-1).recovery, 'restore'));
   assert.equal(f.prompts.length, 1);
   assert.deepEqual(f.commands, ['install', 'ci']);
+  assert.equal(f.requests.find(request => request.args.includes('install')).title, 'Packageawy: Reconcile cleanup changes');
   assert.equal(f.requests.at(-1).cwd, project.root);
   assert.equal(f.coordinator.isMutationBusy(), true, 'restoration and reinstall keep recovery ownership until dismissal');
 });
