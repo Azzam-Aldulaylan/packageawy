@@ -658,6 +658,11 @@ export type SmartCleanupExecutionCapability =
 // type, defined once in core so both boundaries share it.
 export type { ProtocolError };
 
+export const UPGRADE_CONFIRM_REFRESHING = {
+  code: 'PROJECT_REFRESHING',
+  message: 'Project data is refreshing. Try again when it finishes.',
+} as const;
+
 /**
  * the currently selected project. Only ever an opaque `id`, a display
  * `label` and a workspace-folder-relative `manifestPath`, never an absolute
@@ -827,7 +832,8 @@ type HostMessagePayload =
    * Analysis failures echo requestId. Execution failures echo analysisId.
    * Optional ids preserve handling for older or otherwise untracked errors.
    */
-  | { status: 'upgrade-error'; package: string; error: ProtocolError; requestId?: string; analysisId?: string }
+  | { status: 'upgrade-error'; package: string; error: ProtocolError; requestId?: string; analysisId?: string; rejectionStage?: string }
+  | { status: 'upgrade-confirm-retry'; package: string; analysisId: string; error: typeof UPGRADE_CONFIRM_REFRESHING; rejectionStage: 'eligibility' | 'observation' }
   /**
    * One of the (at most two) genuinely-observable analysis phases has
    * started, never a fabricated progress step. See spec §20. `requestId`
@@ -996,7 +1002,7 @@ export const REPLY_FLOWS = {
   dashboard: { progress: ['loading', 'scan-progress', 'stale'], terminal: ['ready', 'empty', 'partial-error', 'fatal-error', 'refresh-failed'] },
   'upgrade-targets': { progress: ['upgrade-targets-loading'], terminal: ['upgrade-targets', 'upgrade-targets-error'] },
   'upgrade-analysis': { progress: ['upgrade-analyzing', 'upgrade-analysis-partial', 'upgrade-targets-loading', 'upgrade-targets', 'upgrade-targets-error'], terminal: ['upgrade-analysis', 'upgrade-error'] },
-  'upgrade-change': { progress: ['dependency-task'], terminal: ['upgrade-result', 'upgrade-error', 'upgrade-analysis-stale'] },
+  'upgrade-change': { progress: ['dependency-task'], terminal: ['upgrade-result', 'upgrade-error', 'upgrade-confirm-retry', 'upgrade-analysis-stale'] },
   'remove-analysis': { progress: ['remove-analyzing'], terminal: ['remove-analysis', 'remove-error'] },
   'remove-change': { progress: ['remove-progress', 'dependency-task'], terminal: ['remove-result', 'remove-error'] },
   'remediation-analysis': { progress: ['remediation-analyzing'], terminal: ['remediation-result', 'remediation-plan', 'remediation-error', 'remediation-unavailable'] },
@@ -1047,6 +1053,7 @@ export const HOST_MESSAGE_STATUSES = {
   'upgrade-result': true,
   'upgrade-enrichment-result': true,
   'upgrade-error': true,
+  'upgrade-confirm-retry': true,
   'upgrade-analyzing': true,
   'upgrade-analysis-partial': true,
   'upgrade-analysis': true,
@@ -2720,12 +2727,21 @@ function isHostPayload(value: unknown): boolean {
   }
   if (status === 'upgrade-error') {
     return (
-      hasOnlyKeys(value, ['status', 'package', 'error', 'requestId', 'analysisId']) &&
+      hasOnlyKeys(value, ['status', 'package', 'error', 'requestId', 'analysisId', 'rejectionStage']) &&
+      (value['rejectionStage'] === undefined || isNonEmptyString(value['rejectionStage'])) &&
       (value['requestId'] === undefined || isNonEmptyString(value['requestId'])) &&
       (value['analysisId'] === undefined || isNonEmptyString(value['analysisId'])) &&
       isNonEmptyString(value['package']) &&
       isProtocolError(value['error'])
     );
+  }
+  if (status === 'upgrade-confirm-retry') {
+    const error = value['error'];
+    return hasOnlyKeys(value, ['status', 'package', 'error', 'analysisId', 'rejectionStage']) &&
+      isNonEmptyString(value['package']) && isNonEmptyString(value['analysisId']) &&
+      (value['rejectionStage'] === 'eligibility' || value['rejectionStage'] === 'observation') &&
+      isProtocolError(error) && error.code === UPGRADE_CONFIRM_REFRESHING.code &&
+      error.message === UPGRADE_CONFIRM_REFRESHING.message;
   }
   if (status === 'upgrade-analyzing') {
     const phase = value['phase'];

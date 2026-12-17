@@ -180,6 +180,7 @@ export function UpgradeAnalysisModal({
   targetVersion,
   currentVersion = 'Unknown',
   error = null,
+  confirmRefreshing = false,
   analysis,
   busy,
   hardStale,
@@ -200,6 +201,7 @@ export function UpgradeAnalysisModal({
   targetVersion: string;
   currentVersion?: string;
   error?: string | null;
+  confirmRefreshing?: boolean;
   analysis: UpgradeAnalysisPresentation | null;
   advisoriesOff?: boolean;
   busy: boolean;
@@ -333,7 +335,7 @@ export function UpgradeAnalysisModal({
           ) : null}
           {busy && analysis !== null ? <ChangeApplyingLoading loadingRef={loadingRef} label={upgradeApplyingLabel(coordinated && analysis.smartPlan !== null ? analysis.smartPlan.changes : analysis.changes)} /> : <UpgradeAnalysisBody
             error={error}
-            onRetry={error === null ? undefined : onRefresh}
+            onRetry={error === null || confirmRefreshing ? undefined : onRefresh}
             retryDisabled={busy}
             packageName={packageName}
             targetVersion={targetVersion}

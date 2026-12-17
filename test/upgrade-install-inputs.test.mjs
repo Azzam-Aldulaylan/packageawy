@@ -197,6 +197,55 @@ for (const [name, changed, change, setup] of [
   assert.equal(f.coordinator.reservation.held.journal.data.outcome, 'rollback-incomplete');
 });
 
+for (const sourceChanged of [false, true]) test(`confirm during structural refresh with ${sourceChanged ? 'edited' : 'identical'} inputs`, async t => {
+  const f = await heldUpgrade(t, { manager: 'npm', hold: 'none', start: false, verify: 'build' });
+  const stored = f.coordinator.analysis;
+  const generation = f.controller.beginRevalidation();
+  assert.ok(f.controller.updateProjectSnapshot({ ...f.controller.upgradeSource, root: f.controller.root }, generation).structurallyCurrent);
+  const entered = deferred(), release = deferred();
+  const get = f.current.httpClient.get;
+  f.current.httpClient.get = async (...args) => {
+    entered.resolve();
+    await release.promise;
+    return get(...args);
+  };
+  const refreshing = f.controller.refreshInBackground(f.current.sink);
+  t.after(async () => { release.resolve(); await refreshing; });
+  await Promise.race([entered.promise, refreshing.then(() => assert.fail('The refresh must wait for the registry'))]);
+  const confirm = id => f.current.handleRequest({ type: 'confirm-upgrade', analysisId: stored.id,
+    request: { id, epoch: f.current.requests.epoch } });
+  if (sourceChanged) await writeFile(f.manifestPath, memberManifest('^2.0.0'));
+  const requestId = sourceChanged ? 'edited-while-refreshing' : 'identical-while-refreshing';
+  await confirm(requestId);
+  const reply = f.posted.find(event => event.delivery?.context?.id === requestId);
+  assert.deepEqual(f.commands, []);
+  assert.equal(await readFile(f.lockfilePath, 'utf8'), f.beforeLock);
+  assert.equal(f.coordinator.reservation.held, undefined);
+  if (sourceChanged) {
+    assert.equal(reply?.status, 'upgrade-error');
+    assert.equal(reply?.error.code, 'STALE_SOURCE');
+    assert.equal(f.coordinator.analysis, undefined);
+    assert.ok(f.logs.some(line => line.includes('reply-sent reason=upgrade-error code=STALE_SOURCE rejection=source')));
+    return;
+  }
+
+  assert.equal(reply?.status, 'upgrade-confirm-retry');
+  assert.equal(reply.error.code, 'PROJECT_REFRESHING');
+  assert.equal(reply.error.message, 'Project data is refreshing. Try again when it finishes.');
+  assert.equal(f.coordinator.analysis, stored);
+  assert.ok(f.logs.some(line => line.includes('reply-sent reason=upgrade-confirm-retry code=PROJECT_REFRESHING rejection=eligibility')));
+  assert.equal(await readFile(f.manifestPath, 'utf8'), memberManifest('^1.0.0'));
+  release.resolve();
+  await refreshing;
+  assert.equal(f.coordinator.analysis, stored);
+  await confirm('after-refresh');
+  assert.deepEqual(f.commands, ['install', 'restyle', 'verify']);
+  const result = f.posted.findLast(event => event.status === 'upgrade-result')?.result;
+  assert.equal(result?.application, 'applied');
+  assert.equal(result?.verification, 'passed');
+  assert.equal(result.checks.find(check => check.kind === 'script' && check.status === 'passed')?.scriptName, 'build');
+});
+
 test('the conflict lists three paths and counts added and removed files', async t => {
   const f = await heldUpgrade(t);
   await writeFile(f.manifestPath, `${memberManifest('1.0.1')}\n`);
@@ -211,6 +260,88 @@ test('the conflict lists three paths and counts added and removed files', async 
   assert.equal(result.undoId, undefined);
 });
 
+test('confirmation keeps the review when a replacement observation outlasts the wait', async t => {
+  const f = await heldUpgrade(t, { manager: 'npm', hold: 'none', start: false });
+  const stored = f.coordinator.analysis;
+  const observation = f.current.observation;
+  observation.setRefreshPending(true);
+  t.after(() => observation.setRefreshPending(false));
+  const requestId = 'observation-wait-expired';
+  const confirm = f.current.handleRequest({ type: 'confirm-upgrade', analysisId: stored.id,
+    request: { id: requestId, epoch: f.current.requests.epoch } });
+  observation.cancel();
+  observation.clock.advance(OBSERVATION_ACTION_WAIT_MS);
+  await confirm;
+  const reply = f.posted.find(event => event.delivery?.context?.id === requestId);
+  assert.equal(reply?.status, 'upgrade-confirm-retry');
+  assert.equal(reply.rejectionStage, 'observation');
+  assert.equal(f.coordinator.analysis, stored);
+  assert.deepEqual(f.commands, []);
+});
+
+for (const type of ['confirm-upgrade', 'use-smart-plan']) {
+  for (const changed of [false, true]) test(`${type} rechecks ${changed ? 'edited' : 'identical'} inputs after a replacement observation`, async t => {
+    const f = await heldUpgrade(t, { manager: 'npm', hold: 'none', start: false });
+    const stored = f.coordinator.analysis;
+    if (type === 'use-smart-plan') stored.smartPlanProposal = stored.proposal;
+    const observation = f.current.observation;
+    const revision = observation.revision;
+    observation.setRefreshPending(true);
+    t.after(() => observation.setRefreshPending(false));
+    const requestId = `${type}-after-${changed ? 'edited' : 'identical'}-replacement`;
+    const confirmed = f.current.handleRequest({ type, analysisId: stored.id,
+      request: { id: requestId, epoch: f.current.requests.epoch } });
+    await writeFile(f.manifestPath, memberManifest(changed ? '^2.0.0' : '^1.0.0'));
+    const reloaded = f.current.reloadAndScan();
+    assert.ok(observation.revision > revision);
+    observation.setRefreshPending(false);
+    await Promise.all([reloaded, confirmed]);
+    const reply = f.posted.findLast(event => event.delivery?.context?.id === requestId);
+    if (changed) {
+      assert.equal(reply?.status, 'upgrade-error');
+      assert.equal(reply.error.code, 'STALE_SOURCE');
+      assert.equal(f.coordinator.analysis, undefined);
+      assert.deepEqual(f.commands, []);
+    } else {
+      assert.equal(reply?.status, 'upgrade-result', JSON.stringify(reply));
+      assert.equal(reply.result.application, 'applied');
+    }
+  });
+}
+
+test('a lockfile edit during compatibility evidence collection invalidates a refreshing confirmation', async t => {
+  const f = await heldUpgrade(t, { manager: 'npm', hold: 'none', start: false });
+  const stored = f.coordinator.analysis;
+  const selected = f.current.selectedProject;
+  const evidence = await collectProjectCompatibilityEvidence({
+    platform: f.platform, folder: selected.folder, dir: selected.dir,
+    manifestText: stored.snapshot.manifestText, packageName: stored.eligibility.packageName,
+  });
+  stored.projectCompatibilityEvidenceFingerprint = evidence.evidenceFingerprint;
+  const entered = deferred(), release = deferred();
+  const findFiles = f.platform.findFiles;
+  f.platform.findFiles = async search => {
+    entered.resolve();
+    await release.promise;
+    return findFiles(search);
+  };
+  f.controller.validateBulkUpgradeRequest = () => ({ ok: false, reason: 'change-rejected', changeReason: 'revalidating' });
+  const requestId = 'confirm-during-evidence';
+  const confirming = f.current.handleRequest({ type: 'confirm-upgrade', analysisId: stored.id,
+    request: { id: requestId, epoch: f.current.requests.epoch } });
+  t.after(async () => { release.resolve(); await confirming; });
+  await Promise.race([entered.promise, confirming.then(() => assert.fail('Confirmation must wait for evidence'))]);
+  await writeFile(f.lockfilePath, f.styledLock);
+  f.current.onWatchedFileEvent('lockfile');
+  release.resolve();
+  await confirming;
+  const reply = f.posted.findLast(event => event.delivery?.context?.id === requestId);
+  assert.equal(reply?.status, 'upgrade-error');
+  assert.equal(reply.error.code, 'STALE_SOURCE');
+  assert.equal(reply.rejectionStage, 'source');
+  assert.equal(f.coordinator.analysis, undefined);
+  assert.deepEqual(f.commands, []);
+});
 
 test('ordinary upgrade keeps version ranges and Undo after byte-identical saves and install writes', async t => {
   const f = await heldUpgrade(t);
