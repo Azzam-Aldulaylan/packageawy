@@ -23,8 +23,11 @@ All notable changes to Packageawy are listed here. The format follows [Keep a Ch
 - Registry names in dashboard notices include the port when it is not the default.
 - Change results say when no project checks are set up, instead of reading like a failed check.
 - An invalid package.json or lockfile is named in the error, which points to Retry.
-- If project files or the Git branch change while an upgrade or fix is installing, Packageawy no longer reports it as done. It leaves your files as they are, keeps the backup, and does not offer Undo.
-- A project with no dependencies no longer suggests running an install to create a lockfile.
+- If project files or the Git branch change while an upgrade or fix is installing, Packageawy no longer reports it as done. It names what changed, keeps the backup, does not offer Undo, and says to run your install command.
+- If that install stops or fails, the result names any package.json that still contains the change and points to recovery.
+- Confirming an upgrade while project data is refreshing keeps the review open so you can try again.
+- Recovery names the operation when explaining what happens if you delete the backup.
+- A project with no dependencies no longer shows a missing lockfile notice.
 
 ## [1.0.5] - 2026-12-10
 
