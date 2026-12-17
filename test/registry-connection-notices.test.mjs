@@ -68,7 +68,7 @@ test('registry transport reasons survive a scan and cache replay with safe hosts
   ]);
   assert.equal(cached.availability.signInRequired, undefined);
   assert.doesNotMatch(JSON.stringify(cached.availability), /private|\/path|SELF_SIGNED|ECONNREFUSED|ENOTFOUND/);
-  const fallback = 'Could not connect to registry.example:8444. Check that the registry is running and reachable. Could not connect to [::1]:8445 to check for updates. 1 package update check unavailable. See the Packageawy log for the reason.';
+  const fallback = 'The connection to registry.example:8444 was refused. Check that the registry is running on that port. Could not connect to [::1]:8445 to check for updates. 1 package update check unavailable. See the Packageawy log for the reason.';
   const map = (snapshot, resolvedRegistry) => {
     const data = toDashboardData(snapshot, project, false, buildInfo, buildInfo.builtAt, { resolvedRegistry });
     assert.ok(isHostToWebviewMessage({ status: 'stale', data }));
