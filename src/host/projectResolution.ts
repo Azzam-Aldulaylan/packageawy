@@ -84,6 +84,7 @@ export interface ResolvedProject {
   importerId: string;
   /** Set when the project is managed by Yarn, Bun, or an unrecognized package manager: shown read-only. */
   otherPackageManager?: OtherPackageManager | null;
+  omitLockfileInstallHint?: true;
   /**
    * The directory and exact lockfile a dependency change writes, or why
    * changes are refused. Every mutation path reads this, never `lockfilePath`.
@@ -109,6 +110,10 @@ async function readIfExists(absolutePath: string, strict = false, reason: Projec
     if (!(strict ? isExpectedFsError(cause, 'read') : isFsError(cause))) throw cause;
     return undefined;
   }
+}
+
+async function hasNoPnpmWorkspaceFile(root: string): Promise<boolean> {
+  return await readIfExists(path.join(root, 'pnpm-workspace.yaml'), false, 'membership') === undefined;
 }
 
 /**
@@ -325,6 +330,18 @@ async function readProject(
   const importerRelative = path.relative(lockfileRoot, root).split(path.sep).join('/');
   const importerId = importerRelative === '' ? '.' : importerRelative;
 
+  let omitLockfileInstallHint: true | undefined;
+  if (lockfilePath === null && manifest.dependencies.length === 0 && manifest.workspaces.length === 0 &&
+      otherPackageManager !== 'yarn' && otherPackageManager !== 'bun') {
+    const declarations: unknown = noManagerSignal ? localManifest : JSON.parse(manifestText);
+    if (isRecord(declarations) && ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'].every(field => {
+      const block = declarations[field];
+      return block === undefined || (isRecord(block) && Object.keys(block).length === 0);
+    }) && await hasNoPnpmWorkspaceFile(root)) {
+      omitLockfileInstallHint = true;
+    }
+  }
+
   const configuration = await resolveRegistryConfiguration(platform, root, lockfileRoot, strict);
   return {
     root,
@@ -339,6 +356,7 @@ async function readProject(
     lockfileRoot,
     importerId,
     otherPackageManager,
+    ...(omitLockfileInstallHint === true ? { omitLockfileInstallHint } : {}),
     mutationTarget,
   };
 }

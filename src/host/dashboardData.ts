@@ -37,7 +37,10 @@ export interface BuildInfo {
   builtAt: string;
 }
 
-type DashboardSource = ChangeSource & { resolvedRegistry?: ResolvedRegistry };
+type DashboardSource = ChangeSource & {
+  resolvedRegistry?: ResolvedRegistry;
+  omitLockfileInstallHint?: true | undefined;
+};
 
 /**
  * `generatedAt` is a parameter rather than always `Date.now()` because a
@@ -81,6 +84,7 @@ export function toDashboardData(
     const manager = changeSource.otherPackageManager;
     if (manager === 'yarn' || manager === 'bun') data.otherPackageManager = manager;
     if (changeSource.resolvedRegistry?.projectTlsSettings === true) data.projectTlsSettings = true;
+    if (changeSource.omitLockfileInstallHint === true && data.rows.length === 0) data.omitLockfileInstallHint = true;
     const readOnlyReason = readOnlyReasonFor(changeSource);
     if (readOnlyReason !== undefined) data.readOnlyReason = readOnlyReason;
     const target = changeSource.mutationTarget;

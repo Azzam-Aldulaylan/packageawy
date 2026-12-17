@@ -713,6 +713,8 @@ export interface DashboardData {
   projectTlsSettings?: true;
   /** No lockfile was found within the opened folder. */
   lockfileMissing?: boolean;
+  /** The project has no declared dependencies or workspace configuration. */
+  omitLockfileInstallHint?: true;
   /** The package manager of a member whose workspace root is above the opened folder. */
   workspaceRootOutsideFolder?: SupportedPackageManager;
   /** Why dependency changes are unavailable. */
@@ -1273,6 +1275,7 @@ function isDashboardData(value: unknown): value is DashboardData {
     isAbsentOr(value['otherPackageManager'], (v) => v === 'yarn' || v === 'bun') &&
     isAbsentOr(value['projectTlsSettings'], (v) => v === true) &&
     isAbsentOr(value['lockfileMissing'], (v) => typeof v === 'boolean') &&
+    isAbsentOr(value['omitLockfileInstallHint'], (v) => v === true) &&
     isAbsentOr(value['workspaceRootOutsideFolder'], (v) => v === 'npm' || v === 'pnpm') &&
     isAbsentOr(value['readOnlyReason'], isNonEmptyString) &&
     Array.isArray(hygieneFindings) &&
