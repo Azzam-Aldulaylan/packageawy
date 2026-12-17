@@ -1,4 +1,4 @@
-import type { WebviewToHostMessage } from './webviewProtocol.js';
+import { UPGRADE_CONFIRM_REFRESHING, type WebviewToHostMessage } from './webviewProtocol.js';
 import { projectChecks, snapshotProjectScripts } from './projectChecks.js';
 import { describeRejection } from '../core/upgrade/validate.js';
 import { isExpectedFsError } from './expectedFsError.js';
@@ -3448,6 +3448,10 @@ export class UpgradeAssistantCoordinator {
   ): Promise<void> {
     const stored = this.analysis;
     const now = Date.now();
+    const packageName = stored?.eligibility.packageName ?? 'unknown';
+    const rejectConfirm = (rejectionStage: string, error: ProtocolError): void => {
+      this.options.sink.postMessage({ status: 'upgrade-error', analysisId, package: packageName, rejectionStage, error });
+    };
     const lookup = resolveAnalysisForExecution({
       stored:
         stored === undefined
@@ -3463,33 +3467,24 @@ export class UpgradeAssistantCoordinator {
       wantsSmartPlan,
     });
     if (!lookup.ok || stored === undefined) {
-      this.options.sink.postMessage({
-        status: 'upgrade-error', analysisId,
-        package: stored?.eligibility.packageName ?? 'unknown',
-        error: ANALYSIS_LOOKUP_ERRORS[lookup.ok ? 'STALE_ANALYSIS' : lookup.reason],
-      });
+      rejectConfirm('analysis', ANALYSIS_LOOKUP_ERRORS[lookup.ok ? 'STALE_ANALYSIS' : lookup.reason]);
       // The stored review holds no reservation, so an expired one is only dropped.
       if (stored !== undefined && now >= stored.expiresAt) this.analysis = undefined;
       return;
     }
     if (requiresSecurityAcknowledgement(stored.security) && optIn.securityAcknowledged !== true) {
-      this.options.sink.postMessage({
-        status: 'upgrade-error', analysisId, package: stored.eligibility.packageName,
-        error: { code: 'SECURITY_ACKNOWLEDGEMENT_REQUIRED',
-          message: 'Acknowledge the known vulnerabilities added by this upgrade before continuing.' },
+      rejectConfirm('security', {
+        code: 'SECURITY_ACKNOWLEDGEMENT_REQUIRED',
+        message: 'Acknowledge the known vulnerabilities added by this upgrade before continuing.',
       });
       return;
     }
     const handle = this.reserveMutation(stored.eligibility.packageName, 'upgrade-error', analysisId);
     if (handle === undefined) return;
     if (!handle.ok) {
-      this.options.sink.postMessage({
-        status: 'upgrade-error', analysisId,
-        package: stored.eligibility.packageName,
-        error: {
-          code: 'UPGRADE_IN_PROGRESS',
-          message: 'Another dependency change is already in progress for this project.',
-        },
+      rejectConfirm('reservation', {
+        code: 'UPGRADE_IN_PROGRESS',
+        message: 'Another dependency change is already in progress for this project.',
       });
       return;
     }
@@ -3500,11 +3495,8 @@ export class UpgradeAssistantCoordinator {
     const proposal = wantsSmartPlan ? (stored.smartPlanProposal ?? stored.proposal) : stored.proposal;
     const executionSourceGeneration = this.sourceGeneration.capture();
 
-    // Single-use: cleared now, regardless of outcome, so a retry always goes
-    // through a fresh handleAnalyzeUpgrade.
-    this.analysis = undefined;
-
     let completion: TransactionCompletion = 'not-started';
+    let canRetry = false;
     const discovery = { id: analysisId, abort: new AbortController() };
     this.activeApplyDiscovery = discovery;
     try {
@@ -3522,16 +3514,12 @@ export class UpgradeAssistantCoordinator {
       // appeared since the review is reported as itself.
       const diskTarget = requireMutationTarget(disk);
       if (!diskTarget.ok) {
-        this.options.sink.postMessage({ status: 'upgrade-error', analysisId, package: stored.eligibility.packageName, error: diskTarget.error });
+        rejectConfirm('mutation-target', diskTarget.error);
         return;
       }
       const sourceStillMatches = disk.root === controller.root && resolvedProjectSourceMatches(disk, stored.snapshot) &&
         await reviewWorkspaceStillMatches(disk, stored.workspaceLayoutFingerprint, discovery.abort.signal, true);
       discovery.abort.signal.throwIfAborted();
-      const rechecked = controller.validateBulkUpgradeRequest(
-        stored.requests,
-        stored.publishedTargetsByPackage
-      );
       const currentProjectEvidence = sourceStillMatches && stored.projectCompatibilityEvidenceFingerprint !== null
         ? await collectProjectCompatibilityEvidence({
             platform: this.options.platform,
@@ -3548,19 +3536,26 @@ export class UpgradeAssistantCoordinator {
         stored.projectCompatibilityEvidenceFingerprint,
         currentProjectEvidence?.evidenceFingerprint ?? null
       );
-      if (!sourceStillMatches || !projectEvidenceStillMatches || !rechecked.ok) {
+      discovery.abort.signal.throwIfAborted();
+      const rechecked = controller.validateBulkUpgradeRequest(stored.requests, stored.publishedTargetsByPackage);
+      const sourceChanged = !sourceStillMatches || !projectEvidenceStillMatches || this.analysis !== stored ||
+        !this.sourceGeneration.isCurrent(executionSourceGeneration);
+      if (!sourceChanged && !rechecked.ok && rechecked.reason === 'change-rejected' && rechecked.changeReason === 'revalidating') {
+        canRetry = true;
         this.options.sink.postMessage({
-          status: 'upgrade-error', analysisId,
-          package: stored.eligibility.packageName,
-          error: {
-            code: 'STALE_SOURCE',
-            message: 'Project dependency or analyzed source files changed while the analysis was open. Refresh and try again.',
-          },
+          status: 'upgrade-confirm-retry', analysisId, package: packageName,
+          error: UPGRADE_CONFIRM_REFRESHING, rejectionStage: 'eligibility',
         });
         return;
       }
-      // `stored` was detached from this.analysis above, so the accepted
-      // opt-in only affects this one run.
+      if (sourceChanged || !rechecked.ok) {
+        rejectConfirm(sourceChanged ? 'source' : 'eligibility', {
+          code: 'STALE_SOURCE',
+          message: 'Project dependency or analyzed source files changed while the analysis was open. Refresh and try again.',
+        });
+        return;
+      }
+      this.analysis = undefined;
       await applyVerificationOptIn(this.options.platform, stored, {
         currentSetting: this.getUpgradeConfiguration().verificationScripts,
         manifestText: disk.manifestText,
@@ -3619,11 +3614,7 @@ export class UpgradeAssistantCoordinator {
           });
       for (const candidate of [prepared, preparedRestyle]) {
         if (candidate === null || candidate.ok) continue;
-        this.options.sink.postMessage({
-          status: 'upgrade-error', analysisId,
-          package: stored.eligibility.packageName,
-          error: { code: candidate.code, message: candidate.message },
-        });
+        rejectConfirm('install-preparation', { code: candidate.code, message: candidate.message });
         return;
       }
       if (!prepared.ok || (preparedRestyle !== null && !preparedRestyle.ok)) return;
@@ -3637,22 +3628,14 @@ export class UpgradeAssistantCoordinator {
 
       if (this.activeApplyDiscovery === discovery) this.activeApplyDiscovery = undefined;
       if (!this.sourceGeneration.isCurrent(executionSourceGeneration)) {
-        this.options.sink.postMessage({
-          status: 'upgrade-error', analysisId,
-          package: stored.eligibility.packageName,
-          error: {
-            code: 'STALE_SOURCE',
-            message: 'Project files changed before the upgrade could begin. Refresh and try again.',
-          },
+        rejectConfirm('source-generation', {
+          code: 'STALE_SOURCE',
+          message: 'Project files changed before the upgrade could begin. Refresh and try again.',
         });
         return;
       }
       if (this.changesPaused()) {
-        this.options.sink.postMessage({
-          status: 'upgrade-error', analysisId,
-          package: stored.eligibility.packageName,
-          error: { code: CHANGES_PAUSED_CODE, message: CHANGES_PAUSED_TEXT },
-        });
+        rejectConfirm('admission', { code: CHANGES_PAUSED_CODE, message: CHANGES_PAUSED_TEXT });
         return;
       }
       if (!await handle.beginMutation({
@@ -3660,11 +3643,7 @@ export class UpgradeAssistantCoordinator {
         identity: disk.mutationTarget.identity, allowlistedPaths: allowlistedPaths,
         operation: 'upgrade', hostKind: this.options.platform.hostKind ?? 'vscode',
       })) {
-        this.options.sink.postMessage({
-          status: 'upgrade-error', analysisId,
-          package: stored.eligibility.packageName,
-          error: handle.refusal === undefined ? CHANGE_STOPPED_ERROR : { code: 'RECOVERY_BLOCKED', message: handle.refusal },
-        });
+        rejectConfirm('mutation', handle.refusal === undefined ? CHANGE_STOPPED_ERROR : { code: 'RECOVERY_BLOCKED', message: handle.refusal });
         return;
       }
       completion = 'unknown';
@@ -3844,6 +3823,7 @@ export class UpgradeAssistantCoordinator {
       }
     } finally {
       if (this.activeApplyDiscovery === discovery) this.activeApplyDiscovery = undefined;
+      if (!canRetry && this.analysis === stored) this.analysis = undefined;
       await this.endReservation(handle, completion);
     }
   }

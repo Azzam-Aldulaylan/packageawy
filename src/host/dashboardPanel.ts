@@ -218,6 +218,7 @@ export class DashboardPanel {
   private automaticUsageForce = false;
   /** Incremented at the start of every `reloadAndScan` call. See that method's doc comment for the race it closes. */
   private reloadGeneration = 0;
+  private projectSelectionRevision = 0;
 
   private readonly timers: import('./branchChangeCoordinator.js').BranchTimerScheduler;
   private readonly queuedActions = new QueuedObservationActions();
@@ -832,7 +833,14 @@ export class DashboardPanel {
   }
 
   private async postWebviewMessage(message: HostToWebviewMessage): Promise<void> {
-    if (message.delivery?.kind === 'reply') this.requests.trace(message.delivery.context, 'reply-sent', message.status);
+    if (message.delivery?.kind === 'reply') {
+      const { context } = message.delivery;
+      const confirmRejected = (context.action === 'confirm-upgrade' || context.action === 'use-smart-plan') &&
+        (message.status === 'upgrade-error' || message.status === 'upgrade-confirm-retry');
+      this.requests.trace(context, 'reply-sent', confirmRejected
+        ? `${message.status} code=${message.error.code} rejection=${message.rejectionStage ?? 'request'}`
+        : message.status);
+    }
     const posted = await this.channel.postMessage(message);
     if (posted === false) throw new Error('The webview did not accept the message.');
   }
@@ -959,8 +967,10 @@ export class DashboardPanel {
   }
 
   private async handleOtherMessage(message: Exclude<WebviewToHostMessage, { type: 'ready' }>): Promise<void> {
+    const confirmation = message.type === 'confirm-upgrade' || message.type === 'use-smart-plan';
     if (this.queuedActions.needsWait(message) && !await this.queuedActions.admit(message, this.observation,
-      () => [this.selectedProject, this.reloadGeneration, this.startupGeneration, this.requests.epoch, this.requests.epochRetired, this.disposed, this.backgroundStopped],
+      () => [this.selectedProject?.id, this.startupGeneration, this.requests.epoch, this.requests.epochRetired, this.disposed, this.backgroundStopped,
+        ...(confirmation ? [this.projectSelectionRevision, this.gitHeadGeneration] : [this.selectedProject, this.reloadGeneration])],
       () => this.requestTarget(message), reply => this.sink.postMessage(reply))) return;
     if (message.type === 'reveal-check-terminal') { await this.upgradeCoordinator.revealCheckTerminal(message.commandId); return; }
     if (message.type === 'inspect-recovery') {
@@ -1349,6 +1359,7 @@ export class DashboardPanel {
     const previousProjectId = previous.project?.id;
     const sameProjectReload = isSameProjectReload(previousProjectId, candidate.id);
     if (!sameProjectReload) {
+      this.projectSelectionRevision += 1;
       this.smartCleanupSourceGeneration += 1;
       this.usageCoordinator.invalidateProjectSource(previousProjectId);
       this.usageCoordinator.invalidateProjectSource(candidate.id);

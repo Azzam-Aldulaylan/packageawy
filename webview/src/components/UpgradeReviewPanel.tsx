@@ -214,6 +214,7 @@ export function UpgradeReviewPanel({
   now,
   busy,
   error,
+  confirmRefreshing = false,
   disabled,
   usage,
   advisoriesAvailable,
@@ -248,6 +249,7 @@ export function UpgradeReviewPanel({
   now: number;
   busy: boolean;
   error: string | null;
+  confirmRefreshing?: boolean;
   disabled: boolean;
   usage: UsageRequestState | undefined;
   advisoriesAvailable: boolean;
@@ -323,12 +325,12 @@ export function UpgradeReviewPanel({
         <StatusBanner
           tone="error"
           className="upgrade-review__error"
-          action={{
+          {...(confirmRefreshing ? {} : { action: {
             label: 'Retry',
             onClick: onRefresh,
             disabled: busy || disabled,
             icon: <IconRefresh />,
-          }}
+          } })}
         >
           {error}
         </StatusBanner>

@@ -121,7 +121,7 @@ import type { PendingRead } from './pendingRequests.js';
 import { ReadRequestNotice } from './components/ReadRequestNotice.js';
 import { vscode, requestIdentity, pendingRequests, watchReadRequests } from './vscodeApi.js';
 import { unavailableChange, applyStatusAnswer, type ChangeDisplayState } from './changeDisplayState.js';
-import { isOperationRequest } from '../../src/host/webviewProtocol.js';
+import { isOperationRequest, UPGRADE_CONFIRM_REFRESHING } from '../../src/host/webviewProtocol.js';
 import { failedRequestSettlement } from '../../src/host/failedRequestSettlement.js';
 
 function formatTime(iso: string): string {
@@ -855,6 +855,15 @@ export function App(): ReactElement {
             pendingEnrichmentDashboardMessageRef.current = null;
             if (enrichedDashboard !== null && 'data' in enrichedDashboard) setMessage(enrichedDashboard);
           }
+          return;
+        }
+
+        case 'upgrade-confirm-retry': {
+          if (incoming.analysisId !== analysisIdRef.current) return;
+          const owner = upgradeAnalysisOwnersRef.current.get(incoming.analysisId);
+          if (owner?.dismissed) return;
+          setConfirmBusy(false);
+          setUpgradeError({ origin: owner?.origin ?? null, package: incoming.package, ...incoming.error });
           return;
         }
 
@@ -1875,6 +1884,7 @@ export function App(): ReactElement {
 
   const requestConfirmUpgrade = useCallback((securityAcknowledged = false) => {
     if (analysis === null) return;
+    setUpgradeError(null);
     setConfirmBusy(true);
     vscode.postMessage({
       type: 'confirm-upgrade',
@@ -1886,6 +1896,7 @@ export function App(): ReactElement {
 
   const requestUseSmartPlan = useCallback((securityAcknowledged = false) => {
     if (analysis === null) return;
+    setUpgradeError(null);
     setConfirmBusy(true);
     vscode.postMessage({
       type: 'use-smart-plan',
@@ -3068,6 +3079,8 @@ export function App(): ReactElement {
                     upgradeError?.origin === 'manage-dependency' && upgradeError.package === row.name
                       ? upgradeError.message
                       : null,
+                  confirmRefreshing: upgradeError?.origin === 'manage-dependency' && upgradeError.package === row.name &&
+                    upgradeError.code === UPGRADE_CONFIRM_REFRESHING.code,
                   onAnalyze: (target) => requestUpgradeFromManage(row.name, target),
                   onTargetChange: (target) => changeManageUpgradeTarget(row.name, target),
                   onConfirm: requestConfirmUpgrade,
@@ -3176,6 +3189,7 @@ export function App(): ReactElement {
           targetVersion={activeTarget}
           currentVersion={data?.rows.find((row) => row.name === activeUpgrade)?.current ?? activeUpgradeChanges[0]?.currentVersion ?? 'Unknown'}
           error={upgradeError?.origin !== 'manage-dependency' ? upgradeError?.message ?? null : null}
+          confirmRefreshing={upgradeError?.origin !== 'manage-dependency' && upgradeError?.code === UPGRADE_CONFIRM_REFRESHING.code}
           analysis={analysis}
           pendingChanges={activeUpgradeChanges}
           publisherLtsByPackage={publisherLtsByPackage}

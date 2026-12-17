@@ -60,6 +60,7 @@ interface UpgradeReviewState {
   hardStale: boolean;
   busy: boolean;
   error: string | null;
+  confirmRefreshing?: boolean;
   onAnalyze: (target: string) => void;
   onTargetChange: (target: string) => void;
   onConfirm: (securityAcknowledged?: boolean) => void;
@@ -539,6 +540,7 @@ export function ManageDependencyModal({
         now={now}
         busy={upgrade.busy}
         error={upgrade.error}
+        confirmRefreshing={upgrade.confirmRefreshing ?? false}
         disabled={upgradeDisabled}
         usage={usage}
         advisoriesAvailable={quarantineDerivedData ? false : advisoriesAvailable}

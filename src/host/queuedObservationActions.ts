@@ -1,6 +1,6 @@
 import type { DashboardObservation } from './dashboardObservation.js';
 import { failedRequestSettlement } from './failedRequestSettlement.js';
-import { REQUEST_FAMILIES, type HostToWebviewMessage, type WebviewToHostMessage } from './webviewProtocol.js';
+import { REQUEST_FAMILIES, UPGRADE_CONFIRM_REFRESHING, type HostToWebviewMessage, type WebviewToHostMessage } from './webviewProtocol.js';
 
 const actions = new Set(['upgrade', 'bulk-upgrade', 'load-upgrade-targets', 'analyze-cleanup',
   'confirm-upgrade', 'use-smart-plan', 'bulk-remove', 'confirm-remove', 'smart-cleanup-remove',
@@ -27,11 +27,21 @@ export class QueuedObservationActions {
     post: (reply: HostToWebviewMessage) => void): Promise<boolean> {
     const family = REQUEST_FAMILIES[message.type];
     const revision = this.revisions.get(family);
+    const confirmation = message.type === 'confirm-upgrade' || message.type === 'use-smart-plan';
     const owner = ownership(), attempt = observation.revision, packageName = target();
     await observation.waitForActions();
     const current = ownership();
-    if (!observation.pending && attempt === observation.revision && revision === this.revisions.get(family) &&
-        owner.length === current.length && owner.every((value, index) => value === current[index])) return true;
+    const sameOwner = (confirmation || attempt === observation.revision) && revision === this.revisions.get(family) &&
+      owner.length === current.length && owner.every((value, index) => value === current[index]);
+    if (sameOwner && !observation.pending) return true;
+    if (confirmation) {
+      const correlation = { analysisId: message.analysisId, package: packageName ?? 'unknown', rejectionStage: 'observation' } as const;
+      post(sameOwner && packageName !== undefined && packageName !== 'unknown' && target() === packageName
+        ? { ...correlation, status: 'upgrade-confirm-retry', error: UPGRADE_CONFIRM_REFRESHING }
+        : { ...correlation, status: 'upgrade-error',
+          error: { code: 'STALE_SOURCE', message: 'Project data changed while this request was waiting. Try again.' } });
+      return false;
+    }
     const reply = failedRequestSettlement(message, packageName, {
       code: 'STALE_SOURCE', message: 'Project data changed while this request was waiting. Try again.',
     });
