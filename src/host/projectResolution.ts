@@ -330,8 +330,10 @@ async function readProject(
   const importerRelative = path.relative(lockfileRoot, root).split(path.sep).join('/');
   const importerId = importerRelative === '' ? '.' : importerRelative;
 
+  const standalone = mutationTarget.ok ? !mutationTarget.target.workspaceMember : mutationTarget.standalone === true;
   let omitLockfileInstallHint: true | undefined;
-  if (lockfilePath === null && manifest.dependencies.length === 0 && manifest.workspaces.length === 0 &&
+  if (lockfilePath === null && standalone &&
+      manifest.dependencies.length === 0 && manifest.workspaces.length === 0 &&
       otherPackageManager !== 'yarn' && otherPackageManager !== 'bun') {
     const declarations: unknown = noManagerSignal ? localManifest : JSON.parse(manifestText);
     if (isRecord(declarations) && ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'].every(field => {

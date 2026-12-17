@@ -147,7 +147,7 @@ test('reloadControllerFromDisk actually replaces the controller snapshot, new ro
   assert.equal(persisted.rows[0].current, '1.5.0');
 });
 
-test('reloading a manifest updates the install hint when peer dependencies change', async t => {
+test('reloading a manifest updates the missing lockfile notice when declarations change', async t => {
   const root = await tempDir(t);
   const manifestPath = path.join(root, 'package.json');
   await writeFile(manifestPath, '{}');
@@ -165,11 +165,11 @@ test('reloading a manifest updates the install hint when peer dependencies chang
 
   const initial = recordingSink();
   await controller.handleReady(initial);
-  assert.equal(partialResultsText(initial.posted.findLast(message => message.status === 'empty').data), 'No package-lock.json found.');
+  assert.equal(partialResultsText(initial.posted.findLast(message => message.status === 'empty').data), null);
 
   for (const [manifest, expected] of [
     [{ peerDependencies: { 'clean-pkg': '^1.0.0' } }, 'No package-lock.json found. Run npm install, then refresh.'],
-    [{}, 'No package-lock.json found.'],
+    [{ name: 'app' }, null],
   ]) {
     await writeFile(manifestPath, JSON.stringify(manifest));
     const sink = recordingSink();

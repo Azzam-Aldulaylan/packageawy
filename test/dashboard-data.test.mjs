@@ -21,7 +21,7 @@ import { DashboardObservation } from '../out/host/dashboardObservation.js';
 import { projectInputs } from '../out/host/projectInputDependencies.js';
 import { loadProject } from '../out/host/projectResolution.js';
 import { dashboardRender } from './helpers/dashboard-render.mjs';
-import { files, manifest, tempDir } from './helpers/mutation-target-fixtures.mjs';
+import { environment, files, manifest, tempDir } from './helpers/mutation-target-fixtures.mjs';
 import { panelExactWatch } from './helpers/panel-exact-watch.mjs';
 
 const ROW = {
@@ -103,7 +103,7 @@ const lockfileNotice = 'No package-lock.json found.';
 const installHint = 'Run npm install, then refresh.';
 const workspaceMember = { 'packages/member/package.json': manifest({ dependencies: { 'clean-pkg': '^1.0.0' } }) };
 
-for (const [label, rootManifest, extraFiles, expectedInstall] of [
+for (const [label, rootManifest, extraFiles, expectedInstall, dir = ''] of [
   ['an empty manifest', {}, {}, false],
   ['a manifest with only a name', { name: 'app' }, {}, false],
   ['empty dependency sections', { dependencies: {}, devDependencies: {}, optionalDependencies: {}, peerDependencies: {} }, {}, false],
@@ -115,13 +115,17 @@ for (const [label, rootManifest, extraFiles, expectedInstall] of [
     ...workspaceMember,
     'pnpm-workspace.yaml': 'packages:\n  - packages/*\n',
   }, true],
+  ['an empty npm workspace member', { workspaces: ['packages/*'] }, {
+    'packages/member/package.json': '{}',
+    'packages/sibling/package.json': manifest({ dependencies: { 'clean-pkg': '^1.0.0' } }),
+  }, true, 'packages/member'],
 ]) {
   test(`the missing npm lockfile notice for ${label}`, async t => {
     const root = await tempDir(t);
     await files(root, { 'package.json': JSON.stringify(rootManifest), ...extraFiles });
     const folder = { id: root, name: 'app', path: root };
     const project = await loadProject({ getSetting: (_key, fallback) => fallback, isWorkspaceTrusted: () => false },
-      { id: 'app', folder, dir: '', manifestPath: 'package.json' });
+      { id: 'app', folder, dir, manifestPath: dir === '' ? 'package.json' : `${dir}/package.json` });
     const result = await buildPackageRows({
       ...project, lockfileMissing: true, etagStore: new MemoryEtagStore(),
       httpClient: {
@@ -135,14 +139,48 @@ for (const [label, rootManifest, extraFiles, expectedInstall] of [
     const render = dashboardRender(t);
     render.replay([message]);
     const pageText = render.text();
-    assert.ok(pageText.includes(`Showing partial results: ${lockfileNotice}`));
+    assert.equal(pageText.includes(`Showing partial results: ${lockfileNotice}`), expectedInstall);
     assert.equal(pageText.includes(installHint), expectedInstall);
     if (!expectedInstall) {
+      assert.doesNotMatch(pageText, /Showing partial results/);
       assert.ok(pageText.includes('No dependencies found'));
       assert.ok(pageText.includes("This project doesn't declare any dependencies yet."));
     }
   });
 }
+
+for (const [layout, workspace] of [
+  ['standalone', {}],
+  ['workspace member', { 'pnpm-workspace.yaml': 'packages:\n  - packages/*\n' }],
+  ['uncertain membership', { 'pnpm-workspace.yaml': 'packages: [\n' }],
+]) test(`the missing pnpm lockfile notice for an empty project with ${layout} and lockfile disabled`, async t => {
+  const root = await tempDir(t);
+  const dir = 'packages/member';
+  const manifestPath = `${dir}/package.json`;
+  await files(root, {
+    ...workspace,
+    [manifestPath]: JSON.stringify({ packageManager: 'pnpm@10.0.0' }),
+    [`${dir}/.npmrc`]: 'lockfile=false\n',
+  });
+  const project = await loadProject({ getSetting: (_key, fallback) => fallback, isWorkspaceTrusted: () => false },
+    { id: 'app', folder: { id: root, name: 'app', path: root }, dir, manifestPath }, undefined, await environment(t));
+  assert.equal(project.mutationTarget.ok, false);
+  assert.equal(project.mutationTarget.refusal.code, 'LOCKFILE_UNDETERMINED');
+  assert.equal(project.omitLockfileInstallHint, layout === 'standalone' ? true : undefined);
+  const result = await buildPackageRows({
+    ...project, lockfileMissing: true, etagStore: new MemoryEtagStore(),
+    httpClient: {
+      async get() { assert.fail('The scan must skip update lookups without a lockfile'); },
+      async post() { assert.fail('The scan must skip advisory lookups without a lockfile'); },
+    },
+  });
+  const message = toHostToWebviewMessage({ ...result, packageManager: 'pnpm', lockfileMissing: true },
+    { isEmpty: true, isStale: false }, PROJECT, CAN_CHANGE_PROJECT, BUILD_INFO, AT, project);
+  const render = dashboardRender(t);
+  render.replay([message]);
+  if (layout === 'standalone') assert.doesNotMatch(render.text(), /Showing partial results|Run pnpm install/);
+  else assert.match(render.text(), /Showing partial results: No pnpm-lock.yaml found. Run pnpm install, then refresh\./);
+});
 
 test('a FetchError is flattened to a plain code/message pair', () => {
   // A FetchError does not survive structured cloning with its prototype, and

@@ -33,7 +33,7 @@ export const PNPM_CONFIG_DEPENDENCIES_REASON =
   'This project loads pnpm configuration plugins, which can change where pnpm writes the lockfile. Changes are unavailable.';
 
 export type PnpmSettingsRefusal =
-  | { code: 'LOCKFILE_UNDETERMINED'; reason: string }
+  | { code: 'LOCKFILE_UNDETERMINED'; reason: string; lockfileDisabled?: true }
   | { code: 'PNPMFILE'; reason: string }
   | { code: 'PNPM_CONFIG_DEPENDENCIES'; reason: string };
 
@@ -96,7 +96,7 @@ function isDefault(value: unknown, allowed: SettingDefault, platform: NodeJS.Pla
   return separated === allowed.value;
 }
 
-function undetermined(detail: string): PnpmSettingsRefusal {
+function undetermined(detail: string): Extract<PnpmSettingsRefusal, { code: 'LOCKFILE_UNDETERMINED' }> {
   return { code: 'LOCKFILE_UNDETERMINED', reason: `${LOCKFILE_UNDETERMINED_REASON} ${detail}` };
 }
 
@@ -115,7 +115,9 @@ function settingRefusal(
   const allowed = LOCKFILE_SETTING_DEFAULTS.get(name) ?? null;
   // A value pnpm would expand from the environment is unknown here, so it counts as set.
   if (value === undefined || !isDefault(value, allowed, platform)) {
-    return undetermined(`Setting found: ${name} in ${source}.`);
+    const refusal = undetermined(`Setting found: ${name} in ${source}.`);
+    return (name === 'lockfile' || name === 'use-lockfile') && String(value).trim().toLowerCase() === 'false'
+      ? { ...refusal, lockfileDisabled: true } : refusal;
   }
   return null;
 }
