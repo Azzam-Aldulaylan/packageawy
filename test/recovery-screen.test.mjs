@@ -196,11 +196,42 @@ test('undo review explains its limits and keeps further changes available until 
 
 test('the undo review keeps its title after claiming the backup', () => {
   const f = fixture('undo-available');
+  f.props.recovery.undoOperation = 'removal';
+  f.props.recovery.operation = 'upgrade';
   f.render();
   f.props.recovery = { ...f.props.recovery, state: 'open', canApply: true };
   const html = renderToStaticMarkup(f.render());
-  assert.match(html, />Undo cleanup<\/h1>/);
+  assert.match(html, />Undo removal<\/h1>/);
   assert.doesNotMatch(html, /Dependency recovery/);
+});
+
+for (const [operation, name] of [
+  ['upgrade', 'upgrade'],
+  ['remediation', 'transitive fix'],
+  ['removal', 'removal'],
+  ['cleanup', 'cleanup'],
+]) test(`reopened recovery describes the saved ${name}`, async t => {
+  const storage = await recoveryFixture(t, { operation });
+  const journal = await storage.prepare();
+  await journal.finish('incomplete');
+  const session = await storage.open();
+  const f = fixture();
+  f.props.recovery = await session.presentation();
+  assert.equal(f.props.recovery.operation, operation);
+  assert.equal(f.props.recovery.undoOperation, undefined);
+  assert.ok(isHostToWebviewMessage({ status: 'recovery', recovery: f.props.recovery }));
+  const html = renderToStaticMarkup(f.render());
+  assert.ok(html.includes(`The ${name} will stay for files you did not restore. Deleting the backup cannot be undone.`));
+  assert.ok(html.includes(`saved a backup of your dependency files before the ${name}.`));
+  assert.match(html, />Dependency recovery<\/h1>/);
+});
+
+test('recovery with no known operation describes keeping the current files', () => {
+  const f = fixture('open');
+  assert.ok(isHostToWebviewMessage({ status: 'recovery', recovery: f.props.recovery }));
+  assert.equal(isHostToWebviewMessage({ status: 'recovery', recovery: { ...f.props.recovery, operation: 'unknown' } }), false);
+  const html = renderToStaticMarkup(f.render());
+  assert.match(html, /Files you did not restore will stay as they are\. Deleting the backup cannot be undone\./);
 });
 
 test('Undo defaults to restore but still requires approval to remove a file created by the change', () => {

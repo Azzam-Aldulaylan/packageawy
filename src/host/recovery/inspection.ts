@@ -66,6 +66,7 @@ export async function inspectRecovery(target: RecoveryTarget, hooks: StorageHook
   let data: Journal;
   if (isJournal(raw) && raw.transactionId === owner.transactionId && raw.ownerToken === owner.ownerToken) {
     data = raw;
+    view.operation = raw.operation;
   } else {
     view.state = 'invalid'; view.message = RECOVERY_MESSAGES.invalid;
     data = { version: 1, transactionId: owner.transactionId, ownerToken: owner.ownerToken, claimToken: null, sequence: 0, operation: target.operation, phase: 'recovery', step: 'incomplete', outcome: 'recovery-incomplete', files: [] };
