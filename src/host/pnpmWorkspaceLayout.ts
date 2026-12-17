@@ -18,8 +18,10 @@ import * as path from 'node:path';
 
 import { load as loadYaml, YAMLException } from 'js-yaml';
 
-import { classifySpecifier } from '../core/manifest/parse.js';
+import { classifySpecifier, parseManifest } from '../core/manifest/parse.js';
+import { matchWorkspacePatterns } from '../core/workspace/patterns.js';
 import { isExpectedFsError, isFsError } from './expectedFsError.js';
+import type { MutationTarget } from './mutationTarget.js';
 import { throwIfAborted } from './npmResolverAsync.js';
 import type { IsolatedWorkspaceLayout } from './resolverVerifier.js';
 
@@ -29,6 +31,7 @@ export interface PnpmWorkspaceLayout extends IsolatedWorkspaceLayout {
 }
 
 const WORKSPACE_MANIFEST = 'pnpm-workspace.yaml';
+const PNPM_MANIFEST_NAMES = ['package.json', 'package.yaml', 'package.json5'];
 const NPMRC = '.npmrc';
 const MAX_DEPTH = 16;
 const MAX_DIRECTORY_READS = 5000;
@@ -176,23 +179,27 @@ function manifestProblem(text: string, baseDir: string, relative: string): strin
 }
 
 /**
- * Visits lock-root-relative directories that hold a package.json. Hidden
- * directories are included, node_modules and .git are not. Symlinks are
- * followed only inside the workspace.
+ * Visits directories with package manifests relative to the lockfile root.
+ * The walk skips node_modules and .git and follows symlinks inside the workspace.
  */
 async function visitManifestDirs(
   realRoot: string,
   reasons: string[],
   strict: boolean,
   budget: ReadBudget,
-  onManifest: (relative: string) => Promise<void>,
-  signal?: AbortSignal
+  onManifest: (relative: string, names: readonly string[]) => Promise<void> | void,
+  options: {
+    signal?: AbortSignal | undefined;
+    manifestNames?: readonly string[];
+    includeDirectory?: (relative: string) => boolean;
+  } = {}
 ): Promise<void> {
   let manifests = 0;
   const seen = new Set<string>();
+  const manifestNames = options.manifestNames ?? ['package.json'];
   let reads = 0;
   const visit = async (relative: string, depth: number): Promise<void> => {
-    throwIfAborted(signal);
+    throwIfAborted(options.signal);
     if (budget.exhausted) return;
     let real: string;
     let entries;
@@ -210,17 +217,21 @@ async function visitManifestDirs(
       rethrowWorkspaceError(cause, strict);
       return void reasons.push(`${relative || 'The workspace root'} could not be read.`);
     }
-    for (const entry of entries) {
-      if (entry.name === 'package.json5' || entry.name === 'package.yaml') {
-        reasons.push(`${relative === '' ? '' : `${relative}/`}${entry.name} is a manifest format the review does not stage.`);
+    if (options.manifestNames === undefined) {
+      for (const entry of entries) {
+        if (entry.name === 'package.json5' || entry.name === 'package.yaml') {
+          reasons.push(`${relative === '' ? '' : `${relative}/`}${entry.name} is a manifest format the review does not stage.`);
+        }
       }
     }
-    if (entries.some((entry) => entry.name === 'package.json' && !entry.isDirectory())) {
+    const dir = relative || '.';
+    const names = entries.filter(entry => manifestNames.includes(entry.name) && !entry.isDirectory()).map(entry => entry.name);
+    if (names.length > 0 && options.includeDirectory?.(dir) !== false) {
       if (++manifests > MAX_MANIFESTS) return void reasons.push('The workspace has more packages than the review can stage.');
-      await onManifest(relative === '' ? '.' : relative);
+      await onManifest(dir, names);
     }
     for (const entry of entries) {
-      throwIfAborted(signal);
+      throwIfAborted(options.signal);
       if (budget.exhausted) return;
       if (entry.name === 'node_modules' || entry.name === '.git') continue;
       // A symlink is walked only when it points at a directory. File links do not shape membership.
@@ -382,9 +393,8 @@ export async function readPnpmWorkspaceLayout(input: {
   const files: { path: string; text: string }[] = [];
   if (workspaceText !== undefined) files.push({ path: WORKSPACE_MANIFEST, text: workspaceText });
   for (const pnpmfile of ['.pnpmfile.cjs', '.pnpmfile.mjs']) {
-    if (await readContained(realRoot, pnpmfile, reasons, strict, budget) !== undefined) {
-      reasons.push(`The workspace has ${pnpmfile}, whose hooks only a real install runs.`);
-    }
+    const text = await readContained(realRoot, pnpmfile, reasons, strict, budget);
+    if (text !== undefined) reasons.push(`The workspace has ${pnpmfile}, whose hooks only a real install runs.`);
   }
   // pnpm also reads the .npmrc of the project it runs in, which the staged copy runs from the root instead.
   const memberNpmrc = input.importerId === '.' ? undefined : await readContained(realRoot, `${input.importerId}/${NPMRC}`, reasons, strict, budget);
@@ -401,23 +411,87 @@ export async function readPnpmWorkspaceLayout(input: {
       const problem = manifestProblem(text, dir, relative);
       if (problem !== undefined) reasons.push(problem);
       files.push({ path: relative, text });
-    }, input.signal);
+    }, { signal: input.signal });
   } catch (cause) {
     if (input.signal?.aborted) return undefined;
     throw cause;
   }
   if (input.signal?.aborted) return undefined;
 
-  const hash = createHash('sha256');
-  // Availability and the whole .npmrc count too, so any change there stales a review.
-  for (const part of [...reasons, npmrc ?? '', memberNpmrc ?? '']) hash.update(part).update('\u0000');
-  for (const file of [...files].sort((left, right) => left.path.localeCompare(right.path))) {
-    hash.update(file.path).update('\u0000').update(file.text).update('\u0000');
-  }
   return {
     importerId: input.importerId,
     files,
-    fingerprint: hash.digest('hex'),
+    fingerprint: workspaceFingerprint(files, [npmrc ?? '', memberNpmrc ?? '', ...[...reasons].sort()]),
     ...(reasons[0] === undefined ? {} : { unavailableReason: reasons[0] }),
   };
+}
+
+function workspaceFingerprint(files: readonly { path: string; text: string }[], inputs: readonly string[]): string {
+  const hash = createHash('sha256');
+  for (const part of inputs) hash.update(part).update('\u0000');
+  for (const file of [...files].sort((left, right) => left.path.localeCompare(right.path))) {
+    hash.update(file.path).update('\u0000').update(file.text).update('\u0000');
+  }
+  return hash.digest('hex');
+}
+
+/** Fingerprints workspace definitions, hooks and manifests other than the selected package.json. */
+export async function readInstallWorkspaceFingerprint(target: MutationTarget, manifestText: string): Promise<string | undefined> {
+  const root = await realpath(target.root).catch((cause: unknown) => {
+    rethrowWorkspaceError(cause, true);
+    return undefined;
+  });
+  if (root === undefined) return undefined;
+  const files: { path: string; text: string }[] = [];
+  const reasons: string[] = [];
+  const budget: ReadBudget = { bytes: 0, exhausted: false };
+  const read = async (relative: string): Promise<string | undefined> => {
+    const text = await readContained(root, relative, reasons, true, budget);
+    if (text !== undefined) files.push({ path: relative, text });
+    return text;
+  };
+  const manifests: string[] = [];
+  let patterns: string[] = [];
+  if (target.packageManager === 'pnpm') {
+    const workspace = await read(WORKSPACE_MANIFEST);
+    for (const dir of new Set(['.', target.importerId])) {
+      for (const hook of ['.pnpmfile.cjs', '.pnpmfile.mjs']) await read(path.posix.join(dir, hook));
+    }
+    if (target.workspaceMember || workspace !== undefined) manifests.push(...PNPM_MANIFEST_NAMES);
+    if (workspace !== undefined) {
+      try {
+        const packages = asRecord(loadYaml(workspace))?.['packages'];
+        patterns = Array.isArray(packages) ? packages.filter((entry): entry is string => typeof entry === 'string') : ['**'];
+      } catch (cause) {
+        if (!(cause instanceof YAMLException)) throw cause;
+      }
+    }
+  } else {
+    const rootManifest = target.workspaceMember ? await read('package.json') : manifestText;
+    try {
+      if (rootManifest !== undefined) patterns = parseManifest(rootManifest).workspaces;
+    } catch (cause) {
+      if (!(cause instanceof SyntaxError)) throw cause;
+    }
+  }
+  if (patterns.length > 0) {
+    await visitManifestDirs(root, reasons, true, budget, (dir, names) => {
+      for (const name of names) manifests.push(path.posix.join(dir, name));
+    }, {
+      manifestNames: target.packageManager === 'pnpm' ? PNPM_MANIFEST_NAMES : ['package.json'],
+      // An unsupported pattern makes every directory with a manifest count.
+      includeDirectory: dir => dir !== '.' && matchWorkspacePatterns(patterns, dir).result !== 'excluded',
+    });
+  }
+  const selectedManifest = path.posix.join(target.importerId, 'package.json');
+  for (const relative of manifests.sort()) {
+    if (relative === selectedManifest) continue;
+    if (budget.exhausted) break;
+    if (files.length >= MAX_MANIFESTS) {
+      reasons.push('The workspace has too many packages to check.');
+      break;
+    }
+    await read(relative);
+  }
+  return workspaceFingerprint(files, reasons.sort());
 }

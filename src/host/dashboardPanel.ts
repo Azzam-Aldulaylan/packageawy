@@ -262,6 +262,7 @@ export class DashboardPanel {
   private gitHeadWatcher: Disposable | undefined;
   private gitWatchedProjectPath: string | undefined;
   private gitWatcherSetupGeneration = 0;
+  private gitHeadGeneration = 0;
   private branchProjectPickerCancellation: CancellationTokenSource | undefined;
   private readonly fileChangeCoordinator = new FileChangeCoordinator({
     isBusy: () => this.upgradeCoordinator.isMutationBusy(),
@@ -340,6 +341,7 @@ export class DashboardPanel {
       etagStore: this.etagStore,
       ensureController: (strict) => this.ensureController(strict),
       getSelectedProject: () => this.selectedProject,
+      gitHeadGeneration: () => this.gitHeadGeneration,
       mutationRoot: () => {
         const controller = this.controller;
         if (controller === undefined) return undefined;
@@ -1917,7 +1919,9 @@ export class DashboardPanel {
     this.gitWatcherSetupGeneration += 1;
     const setupGeneration = this.gitWatcherSetupGeneration;
     // The Git adapter also waits for repositories discovered after activation.
-    fireAndForget(this.platform.watchGitHead(manifestPath, () => this.onGitHeadChanged()).then((watcher) => {
+    fireAndForget(this.platform.watchGitHead(manifestPath, (headMoved) => {
+      if (setupGeneration === this.gitWatcherSetupGeneration) this.onGitHeadChanged(headMoved);
+    }).then((watcher) => {
       if (this.disposed || this.backgroundStopped || setupGeneration !== this.gitWatcherSetupGeneration) {
         watcher?.dispose();
         return;
@@ -1927,8 +1931,9 @@ export class DashboardPanel {
     }), this.onBackgroundError('git-watcher', false));
   }
 
-  private onGitHeadChanged(): void {
+  private onGitHeadChanged(headMoved = true): void {
     if (this.disposed || this.backgroundStopped) return;
+    if (headMoved) this.gitHeadGeneration += 1;
     this.observation.cancel();
     this.branchProjectPickerCancellation?.cancel();
     // Supersede an in-flight reload immediately. The debounced reconciliation

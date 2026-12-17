@@ -4,6 +4,8 @@ const expectedCodes = {
   missingFile: ['ENOENT'],
   exclusiveCreate: ['EEXIST'],
   read: ['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'EISDIR'],
+  // An unreadable install input is enough to refuse the install or stop a restore.
+  installInputRead: ['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'EISDIR', 'ELOOP', 'EIO'],
   canonicalize: ['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM', 'ELOOP'],
   restoreRename: ['ENOENT', 'EEXIST', 'EXDEV', 'EACCES', 'EPERM', 'EBUSY', 'ENOTEMPTY', 'EISDIR', 'ENOTDIR', 'EROFS'],
   cleanup: ['ENOENT', 'EACCES', 'EPERM', 'EBUSY', 'ENOTEMPTY'],

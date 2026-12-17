@@ -46,6 +46,7 @@ export function projectChecks(transaction: UpgradeTransactionResult, snapshot: r
       status: script.present === false ? 'no-script' : script.present === null || (script.selected && (verification.status === 'unknown' || verification.status === 'cancelled')) ? 'unknown' : 'not-run',
       reason: script.present === false ? `No ${script.scriptName} script in package.json.` : script.present === null ? 'The script definition in package.json is not a string.' : !script.selected ? 'Not selected.'
         : verification.status === 'not-run' && verification.reason === 'install-failed' ? 'Stopped after install failed.'
+          : verification.status === 'not-run' && verification.reason === 'install-inputs-changed' ? 'Stopped because project files changed.'
           : verification.status === 'not-run' && verification.reason === 'cancelled' ? 'Cancelled before this script started.'
           : verification.status === 'cancelled' ? 'Verification was cancelled before this command result was observed.'
             : verification.status === 'unknown' ? 'The command result was not observed.' : 'Stopped after an earlier failure.',

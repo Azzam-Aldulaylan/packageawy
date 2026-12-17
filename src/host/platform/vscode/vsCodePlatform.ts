@@ -323,7 +323,7 @@ export class VsCodePlatform implements HostPlatform {
     return vsCodeFileWatcher(request.parent, '*', listener, undefined, request);
   }
 
-  watchGitHead(projectPath: string, onHeadChanged: () => void): Promise<Disposable | undefined> {
+  watchGitHead(projectPath: string, onHeadChanged: (headMoved?: boolean) => void): Promise<Disposable | undefined> {
     return watchGitHead(projectPath, onHeadChanged);
   }
 
