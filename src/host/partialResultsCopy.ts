@@ -75,7 +75,7 @@ export function partialResultsText(data: DashboardData): string | null {
         const certificate = `Packageawy could not verify the HTTPS certificate for ${registryHost}.`;
         sentences.push(data.projectTlsSettings === true ? `${certificate} Its update checks do not use npm's cafile setting.` : certificate);
       } else if (reason === 'refused') {
-        sentences.push(`Could not connect to ${registryHost}. Check that the registry is running and reachable.`);
+        sentences.push(`The connection to ${registryHost} was refused. Check that the registry is running on that port.`);
       } else {
         sentences.push(`Could not connect to ${registryHost} to check for updates.`);
       }
