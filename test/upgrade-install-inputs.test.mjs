@@ -4,9 +4,12 @@ import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { OBSERVATION_ACTION_WAIT_MS } from '../out/host/dashboardObservation.js';
 import { readInstallWorkspaceFingerprint, readPnpmWorkspaceLayout } from '../out/host/pnpmWorkspaceLayout.js';
+import { collectProjectCompatibilityEvidence } from '../out/host/projectCompatibility/projectEvidenceCollector.js';
 import { canonicalProjectRoot, ProjectMutationLocks } from '../out/host/projectMutationLock.js';
 import { inspectRecovery } from '../out/host/recovery/inspection.js';
+import { RecoveryJournal } from '../out/host/recovery/journal.js';
 import { appHarness } from './helpers/app-harness.mjs';
 import { deferred, panel } from './helpers/dashboard-startup.mjs';
 import { makeCoordinator } from './helpers/removal-project.mjs';
@@ -14,9 +17,12 @@ import { withoutFsync } from './helpers/without-fsync.mjs';
 
 withoutFsync();
 
-const message = 'Project files changed while Packageawy was updating dependencies, so the result was not confirmed. Your files were left as they are and the backup was kept. Check the lockfile before you continue.';
+const reconciliationMessage = (changed, manager = 'pnpm') =>
+  `${changed} The lockfile may no longer match your dependency files. The backup was kept. Review the current files, then run ${manager} install from the workspace root.`;
+const savedManifest = 'a/package.json still contains the staged change. Select Start recovery on the dashboard to review the saved manifest. The backup was kept.';
+const savedFiles = 'Select Start recovery on the dashboard to review the saved dependency files. The backup was kept.';
 const eligibility = { packageName: 'clean-pkg', currentVersion: '1.0.0', targetVersion: '1.0.1', classification: 'prod' };
-const memberManifest = range => JSON.stringify({ name: 'a', dependencies: { 'clean-pkg': range }, scripts: { test: 'node test.js' } });
+const memberManifest = range => JSON.stringify({ name: 'a', dependencies: { 'clean-pkg': range }, scripts: { test: 'node test.js', build: 'node build.js' } });
 const siblingManifest = version => JSON.stringify({ name: 'b', dependencies: { 'is-number': version } });
 const workspaceYaml = 'packages:\n  - "*"\n';
 
@@ -38,11 +44,13 @@ function lockfile(manager, specifier, version) {
 
 async function heldUpgrade(t, {
   manager = 'pnpm', hold = 'install', verify = false, useGit = false, remediation = false,
-  siblingFormat = 'json', configureCoordinator,
+  siblingFormat = 'json', configureCoordinator, writeInstallLock = true, start = true,
 } = {}) {
   const held = deferred(), release = deferred();
   let headChanged;
+  const logs = [];
   const s = await panel(t, { projects: ['a', 'b'], early: false, configurePlatform(platform) {
+    platform.log = line => logs.push(line);
     platform.watchGitHead = async (_project, listener) => {
       headChanged = listener;
       return { dispose() {} };
@@ -66,7 +74,9 @@ async function heldUpgrade(t, {
   const headPath = path.join(s.root, '.git/HEAD');
   if (useGit) {
     await mkdir(path.dirname(headPath));
-    await writeFile(headPath, 'a'.repeat(40));
+    await mkdir(path.join(s.root, '.git/refs/heads'), { recursive: true });
+    await writeFile(path.join(s.root, '.git/refs/heads/main'), 'a'.repeat(40));
+    await writeFile(headPath, useGit === 'branch' ? 'ref: refs/heads/main\n' : 'a'.repeat(40));
   }
   if (useGit === 'nested') {
     const gitDir = path.join(s.root, '.git/modules/a');
@@ -86,11 +96,12 @@ async function heldUpgrade(t, {
     lockfileRoot: s.root, importerId: 'a', manifestText: snapshot.manifestText,
   }) : undefined;
   const coordinator = s.current.upgradeCoordinator;
-  controller.validateBulkUpgradeRequest = () => ({ ok: true, upgrades: [eligibility] });
+  if (start) controller.validateBulkUpgradeRequest = () => ({ ok: true, upgrades: [eligibility] });
+  const script = typeof verify === 'string' ? verify : 'test';
   coordinator.analysis = { id: 'upgrade', requests: [{ package: 'clean-pkg', target: '1.0.1' }],
     eligibility, snapshot, proposal: { changes: [eligibility] }, workspaceLayoutFingerprint: layout?.fingerprint ?? null,
     compatibilityStatus: 'compatible', smartPlanProposal: null, security: null, ignoreScripts: true,
-    verificationScripts: verify ? [{ id: 'package-script:test', scriptName: 'test' }] : [], suggestedScriptNames: [],
+    verificationScripts: verify ? [{ id: `package-script:${script}`, scriptName: script }] : [], suggestedScriptNames: [],
     projectCompatibilityEvidenceFingerprint: null, expiresAt: Date.now() + 60_000 };
   if (remediation) coordinator.remediationPlans.set('fix', {
     id: 'fix', packageName: 'clean-pkg', snapshot, before: {}, targetAdvisories: [],
@@ -102,7 +113,7 @@ async function heldUpgrade(t, {
   const commands = [], prompts = [];
   s.platform.showModalWarning = async (...args) => { prompts.push(args); return undefined; };
   s.platform.runProcess = async request => {
-    const command = request.args.includes('test') ? 'verify' : request.args.includes('--lockfile-only') || request.args.includes('--package-lock-only') ? 'restyle' : 'install';
+    const command = request.args.includes(script) ? 'verify' : request.args.includes('--lockfile-only') || request.args.includes('--package-lock-only') ? 'restyle' : 'install';
     commands.push(command);
     let exitCode = 0;
     if (command === hold) {
@@ -112,7 +123,7 @@ async function heldUpgrade(t, {
     if (command === 'install') {
       await mkdir(path.join(s.root, 'node_modules/clean-pkg'), { recursive: true });
       await writeFile(path.join(s.root, 'node_modules/clean-pkg/package.json'), '{"version":"1.0.1"}');
-      await writeFile(lockfilePath, exactLock);
+      if (writeInstallLock) await writeFile(lockfilePath, exactLock);
     } else if (command === 'restyle') {
       await writeFile(lockfilePath, styledLock);
     }
@@ -128,10 +139,10 @@ async function heldUpgrade(t, {
     };
   }
   configureCoordinator?.(coordinator, siblingPath);
-  const running = s.current.handle(remediation ? { type: 'confirm-remediation', analysisId: 'fix' } : { type: 'confirm-upgrade', analysisId: 'upgrade' });
+  const running = start ? s.current.handle(remediation ? { type: 'confirm-remediation', analysisId: 'fix' } : { type: 'confirm-upgrade', analysisId: 'upgrade' }) : Promise.resolve();
   t.after(async () => { release.resolve(1); await running; });
-  if (hold !== 'none') await Promise.race([held.promise, running.then(() => assert.fail(JSON.stringify(s.posted.slice(-8))))]);
-  return { ...s, coordinator, running, commands, prompts, manifestPath, siblingPath, workspacePath, lockfilePath,
+  if (start && hold !== 'none') await Promise.race([held.promise, running.then(() => assert.fail(JSON.stringify(s.posted.slice(-8))))]);
+  return { ...s, controller, coordinator, running, commands, prompts, logs, manifestPath, siblingPath, workspacePath, lockfilePath,
     beforeLock, exactLock, styledLock, headPath, headChanged,
     async finish(exitCode = 0) {
       release.resolve(exitCode);
@@ -140,39 +151,66 @@ async function heldUpgrade(t, {
     } };
 }
 
-for (const [name, change, options] of [
-  ['pnpm sibling manifest', f => writeFile(f.siblingPath, siblingManifest('7.0.0')), {}],
-  ['npm sibling manifest', f => writeFile(f.siblingPath, siblingManifest('7.0.0')), { manager: 'npm' }],
-  ['sibling package.yaml', f => writeFile(f.siblingPath, 'name: b\ndependencies:\n  is-number: 7.0.0\n'), { siblingFormat: 'yaml' }],
-  ['sibling package.json5', f => writeFile(f.siblingPath, "{name: 'b', dependencies: {'is-number': '7.0.0'}}"), { siblingFormat: 'json5' }],
-  ['root pnpmfile', f => writeFile(path.join(f.root, '.pnpmfile.cjs'), 'module.exports = {};'), {}],
-  ['member pnpmfile', f => writeFile(path.join(f.root, 'a/.pnpmfile.mjs'), 'export default {};'), {}],
-  ['workspace configuration', f => writeFile(f.workspacePath, `${workspaceYaml}# changed\n`), {}],
-  ['selected manifest', f => writeFile(f.manifestPath, `${memberManifest('1.0.1')}\n`), {}],
-  ['HEAD before the watcher delivers the event', f => writeFile(f.headPath, 'b'.repeat(40)), { useGit: true }],
-  ['HEAD that changed back', async f => {
+function interceptJournalSwap(t, intercept) {
+  const adapter = RecoveryJournal.prototype.adapter;
+  t.mock.method(RecoveryJournal.prototype, 'adapter', function () {
+    const files = adapter.call(this);
+    return { ...files, compareAndSwap: (file, expected, replacement) => intercept(file, replacement,
+      () => files.compareAndSwap(file, expected, replacement)) };
+  });
+}
+
+for (const [name, changed, change, setup] of [
+  ['pnpm sibling manifest', 'b/package.json', f => writeFile(f.siblingPath, siblingManifest('7.0.0')), {}],
+  ['npm sibling manifest', 'b/package.json', f => writeFile(f.siblingPath, siblingManifest('7.0.0')), { manager: 'npm' }],
+  ['sibling package.yaml', 'b/package.yaml', f => writeFile(f.siblingPath, 'name: b\ndependencies:\n  is-number: 7.0.0\n'), { siblingFormat: 'yaml' }],
+  ['sibling package.json5', 'b/package.json5', f => writeFile(f.siblingPath, "{name: 'b', dependencies: {'is-number': '7.0.0'}}"), { siblingFormat: 'json5' }],
+  ['root pnpmfile', '.pnpmfile.cjs', f => writeFile(path.join(f.root, '.pnpmfile.cjs'), 'module.exports = {};'), {}],
+  ['member pnpmfile', 'a/.pnpmfile.mjs', f => writeFile(path.join(f.root, 'a/.pnpmfile.mjs'), 'export default {};'), {}],
+  ['workspace configuration', 'pnpm-workspace.yaml', f => writeFile(f.workspacePath, `${workspaceYaml}# changed\n`), {}],
+  ['selected manifest', 'a/package.json', f => writeFile(f.manifestPath, `${memberManifest('1.0.1')}\n`), {}],
+  ['branch ref', 'The Git branch', f => writeFile(f.headPath, 'ref: refs/heads/other\n'), { useGit: 'branch' }],
+  ['HEAD before the watcher delivers the event', 'The Git commit', f => writeFile(f.headPath, 'b'.repeat(40)), { useGit: true }],
+  ['detached HEAD at the same commit', 'The Git checkout', f => writeFile(f.headPath, 'a'.repeat(40)), { useGit: 'branch' }],
+  ['reattached HEAD at the same commit', 'The Git checkout', f => writeFile(f.headPath, 'ref: refs/heads/main\n'), { useGit: true }],
+  ['HEAD that changed back', 'Project files', async f => {
     await writeFile(f.headPath, 'b'.repeat(40));
     f.headChanged(true);
     await writeFile(f.headPath, 'a'.repeat(40));
     f.headChanged(true);
   }, { useGit: true }],
-  ['sibling manifest during range restyling', f => writeFile(f.siblingPath, siblingManifest('7.0.0')), { hold: 'restyle' }],
-  ['workspace configuration during verification', f => writeFile(f.workspacePath, `${workspaceYaml}# changed\n`), { hold: 'verify', verify: true }],
-  ['sibling manifest during the final project read', f => writeFile(f.siblingPath, siblingManifest('7.0.0')), { hold: 'refresh' }],
+  ['sibling manifest during range restyling', 'b/package.json', f => writeFile(f.siblingPath, siblingManifest('7.0.0')), { hold: 'restyle' }],
+  ['workspace configuration during verification', 'pnpm-workspace.yaml', f => writeFile(f.workspacePath, `${workspaceYaml}# changed\n`), { hold: 'verify', verify: true }],
+  ['sibling manifest during the final project read', 'b/package.json', f => writeFile(f.siblingPath, siblingManifest('7.0.0')), { hold: 'refresh' }],
 ]) test(`upgrade retains the backup when a held command sees a changed ${name}`, async t => {
-  const f = await heldUpgrade(t, options);
+  const f = await heldUpgrade(t, setup);
   await change(f);
   const manifest = await readFile(f.manifestPath);
   const result = await f.finish();
   assert.equal(result?.application, 'unconfirmed', JSON.stringify(f.posted.slice(-8)));
-  assert.equal(result.rollbackMessage, message);
+  assert.equal(result.rollbackMessage, reconciliationMessage(`${changed} changed during the install.`, setup.manager));
   assert.equal(result.undoId, undefined);
   assert.deepEqual(f.prompts, []);
-  assert.deepEqual(f.commands, options.hold === 'verify' ? ['install', 'restyle', 'verify'] : options.hold === undefined ? ['install'] : ['install', 'restyle']);
+  assert.deepEqual(f.commands, setup.hold === 'verify' ? ['install', 'restyle', 'verify'] : setup.hold === undefined ? ['install'] : ['install', 'restyle']);
   assert.deepEqual(await readFile(f.manifestPath), manifest);
-  assert.equal(await readFile(f.lockfilePath, 'utf8'), options.hold === undefined ? f.exactLock : f.styledLock);
+  assert.equal(await readFile(f.lockfilePath, 'utf8'), setup.hold === undefined ? f.exactLock : f.styledLock);
   assert.equal(f.coordinator.reservation.held.journal.data.outcome, 'rollback-incomplete');
 });
+
+test('the conflict lists three paths and counts added and removed files', async t => {
+  const f = await heldUpgrade(t);
+  await writeFile(f.manifestPath, `${memberManifest('1.0.1')}\n`);
+  await rm(f.siblingPath);
+  for (const dir of ['c', 'd', 'e']) {
+    await mkdir(path.join(f.root, dir));
+    await writeFile(path.join(f.root, dir, 'package.json'), JSON.stringify({ name: dir }));
+  }
+  const result = await f.finish();
+  assert.equal(result?.application, 'unconfirmed');
+  assert.equal(result.rollbackMessage, reconciliationMessage('a/package.json, b/package.json, c/package.json and 2 more files changed during the install.'));
+  assert.equal(result.undoId, undefined);
+});
+
 
 test('ordinary upgrade keeps version ranges and Undo after byte-identical saves and install writes', async t => {
   const f = await heldUpgrade(t);
@@ -225,12 +263,14 @@ for (const manager of ['pnpm', 'npm']) {
     await writeFile(path.join(root, 'tools/c/package.json'), siblingManifest('7.0.0'));
     await writeFile(path.join(root, 'packages/a/dist/package.json'), siblingManifest('7.0.0'));
     if (manager === 'pnpm') await writeFile(path.join(root, 'tools/c/package.yaml'), 'name: c\n');
-    assert.equal(await fingerprint(), before);
+    assert.deepEqual(await fingerprint(), before);
     await writeFile(path.join(root, 'tools/b/package.json'), siblingManifest('7.0.0'));
     const afterB = await fingerprint();
-    assert.notEqual(afterB, before);
+    assert.notEqual(afterB.digest, before.digest);
+    assert.deepEqual([...afterB.files.keys()].sort(), [...before.files.keys()].sort());
+    assert.notEqual(afterB.files.get('tools/b/package.json'), before.files.get('tools/b/package.json'));
     await writeFile(path.join(root, 'packages/a/package.json'), memberManifest('^1.0.1'));
-    assert.notEqual(await fingerprint(), afterB);
+    assert.notEqual((await fingerprint()).digest, afterB.digest);
   });
 
   test(`${manager} fingerprints every discovered manifest when a workspace pattern is unsupported`, async t => {
@@ -245,7 +285,7 @@ for (const manager of ['pnpm', 'npm']) {
     );
     const before = await fingerprint();
     await writeFile(outsideManifest, manager === 'pnpm' ? 'name: tools\n' : '{"name":"tools"}');
-    assert.notEqual(await fingerprint(), before);
+    assert.notEqual((await fingerprint()).digest, before.digest);
   });
 }
 
@@ -264,7 +304,7 @@ test('a sibling edit during the restore guard stops a failed install from rollin
   } });
   const result = await f.finish(1);
   assert.equal(result?.application, 'unconfirmed');
-  assert.equal(result.rollbackMessage, message);
+  assert.equal(result.rollbackMessage, `The install failed. b/package.json changed during the install. ${savedManifest}`);
   assert.equal(result.undoId, undefined);
   assert.deepEqual(f.prompts, []);
   assert.equal(await readFile(f.manifestPath, 'utf8'), memberManifest('1.0.1'));
@@ -273,14 +313,28 @@ test('a sibling edit during the restore guard stops a failed install from rollin
 });
 
 test('a branch switch at the lockfile root stops rollback when the member has its own HEAD', async t => {
-  const f = await heldUpgrade(t, { useGit: 'nested' });
+  const f = await heldUpgrade(t, { useGit: 'nested', writeInstallLock: false });
   await writeFile(f.headPath, 'ref: refs/heads/other\n');
-  const result = await f.finish(1);
+  const branchLock = f.beforeLock.replaceAll('6.0.0', '7.0.0');
+  await writeFile(f.lockfilePath, branchLock);
+  const result = await f.finish(130);
   assert.equal(result?.application, 'unconfirmed');
-  assert.equal(result.rollbackMessage, message);
+  assert.equal(result.rollbackMessage, `The install stopped. The Git branch changed during the install. ${savedManifest}`);
   assert.equal(result.undoId, undefined);
-  assert.equal(await readFile(f.lockfilePath, 'utf8'), f.exactLock);
+  assert.equal(await readFile(f.lockfilePath, 'utf8'), branchLock);
   assert.equal(f.coordinator.reservation.held.journal.data.outcome, 'rollback-incomplete');
+
+  const recovery = f.posted.findLast(event => event.status === 'recovery')?.recovery;
+  assert.equal(recovery?.state, 'incomplete');
+  assert.equal(recovery?.operation, 'upgrade');
+  await f.current.handle({ type: 'start-recovery', stopped: true, claim: recovery.claim });
+  const opened = f.posted.findLast(event => event.status === 'recovery')?.recovery;
+  assert.equal(opened?.canApply, true);
+  assert.equal(opened.undoOperation, undefined);
+  const manifest = opened.files.find(file => file.path === 'a/package.json');
+  assert.ok(manifest);
+  assert.match(manifest.backupPreview, /\^1\.0\.0/);
+  assert.match(manifest.currentPreview, /"1\.0\.1"/);
 });
 
 function failSiblingRead(t, siblingPath, when = () => true) {
@@ -328,7 +382,7 @@ test('a fingerprint read error after the final project read keeps the backup wit
   failSiblingRead(t, f.siblingPath);
   const result = await f.finish();
   assert.equal(result?.application, 'unconfirmed');
-  assert.equal(result.rollbackMessage, message);
+  assert.equal(result.rollbackMessage, reconciliationMessage('Project files changed during the install.'));
   assert.equal(result.undoId, undefined);
   assert.equal(await readFile(f.lockfilePath, 'utf8'), f.styledLock);
   assert.equal(f.coordinator.reservation.held.journal.data.outcome, 'rollback-incomplete');
@@ -350,7 +404,7 @@ test('stopping the held process leaves the files alone if a workspace sibling ch
   await writeFile(f.siblingPath, siblingManifest('7.0.0'));
   const result = await f.finish(130);
   assert.equal(result?.application, 'unconfirmed');
-  assert.equal(result.rollbackMessage, message);
+  assert.equal(result.rollbackMessage, `The install stopped. b/package.json changed during the install. ${savedManifest}`);
   assert.equal(result.undoId, undefined);
   assert.deepEqual(f.commands, ['install']);
   assert.deepEqual(f.prompts, []);
@@ -363,12 +417,101 @@ test('a held transitive fix keeps the changed workspace and requires recovery', 
   await writeFile(f.siblingPath, siblingManifest('7.0.0'));
   const result = await f.finish();
   assert.equal(result?.outcome, 'recovery-required', JSON.stringify(f.posted.slice(-8)));
-  assert.equal(result.message, message);
+  assert.equal(result.reason, 'install-inputs-changed');
+  assert.equal(result.message, reconciliationMessage('b/package.json changed during the install.'));
   assert.equal(result.undoId, undefined);
   assert.deepEqual(f.prompts, []);
   assert.equal(await readFile(f.manifestPath, 'utf8'), memberManifest('^1.0.0'));
   assert.equal(await readFile(f.lockfilePath, 'utf8'), f.exactLock);
   assert.equal(f.coordinator.reservation.held.journal.data.outcome, 'rollback-incomplete');
+});
+
+test('a concurrent edit replaces the staged manifest before a failed install', async t => {
+  const f = await heldUpgrade(t);
+  const edited = memberManifest('2.0.0');
+  await writeFile(f.manifestPath, edited);
+  const result = await f.finish(1);
+  assert.equal(result?.application, 'unconfirmed');
+  assert.equal(result.rollbackMessage, `The install failed. a/package.json changed during the install. ${savedFiles}`);
+  assert.equal(result.undoId, undefined);
+  assert.equal(await readFile(f.manifestPath, 'utf8'), edited);
+  assert.equal(await readFile(f.lockfilePath, 'utf8'), f.exactLock);
+});
+
+test('a restyle swap conflict reports a branch switch that also changed the manifest', async t => {
+  const f = await heldUpgrade(t, { useGit: 'branch', hold: 'none', start: false });
+  f.controller.validateBulkUpgradeRequest = () => ({ ok: true, upgrades: [eligibility] });
+  const edited = memberManifest('^2.0.0');
+  interceptJournalSwap(t, async (file, replacement, swap) => {
+    if (file === f.manifestPath && replacement.exists && Buffer.from(replacement.contents).toString() === memberManifest('^1.0.1')) {
+      await writeFile(f.headPath, 'ref: refs/heads/other\n');
+      await writeFile(f.manifestPath, edited);
+    }
+    return swap();
+  });
+  await f.current.handle({ type: 'confirm-upgrade', analysisId: 'upgrade' });
+  const result = f.posted.findLast(event => event.status === 'upgrade-result')?.result;
+  assert.equal(result?.application, 'unconfirmed');
+  assert.equal(result.rollbackMessage, `The install failed. The Git branch changed during the install. ${savedFiles}`);
+  assert.deepEqual(f.commands, ['install']);
+  assert.equal(await readFile(f.manifestPath, 'utf8'), edited);
+  assert.equal(await readFile(f.lockfilePath, 'utf8'), f.exactLock);
+});
+
+test('a failed range pass keeps the styled manifest and both install writes for recovery', async t => {
+  const f = await heldUpgrade(t, { hold: 'restyle' });
+  await writeFile(f.siblingPath, siblingManifest('7.0.0'));
+  const result = await f.finish(1);
+  assert.equal(result?.application, 'unconfirmed');
+  assert.equal(result.rollbackMessage, `The install failed. b/package.json changed during the install. ${savedManifest}`);
+  assert.deepEqual(f.commands, ['install', 'restyle']);
+  assert.equal(result.undoId, undefined);
+  assert.equal(await readFile(f.manifestPath, 'utf8'), memberManifest('^1.0.1'));
+  assert.equal(await readFile(f.lockfilePath, 'utf8'), f.styledLock);
+});
+
+test('a failed transitive fix keeps its saved files and preserves the manifest', async t => {
+  const f = await heldUpgrade(t, { remediation: true });
+  await writeFile(f.siblingPath, siblingManifest('7.0.0'));
+  const result = await f.finish(1);
+  assert.equal(result?.outcome, 'recovery-required');
+  assert.equal(result.message, `The install failed. b/package.json changed during the install. ${savedFiles}`);
+  assert.equal(result.undoId, undefined);
+  assert.equal(await readFile(f.manifestPath, 'utf8'), memberManifest('^1.0.0'));
+  assert.equal(await readFile(f.lockfilePath, 'utf8'), f.exactLock);
+});
+
+test('a failed frozen install preserves a concurrent lockfile edit and names the file', async t => {
+  const f = await heldUpgrade(t, { remediation: true, writeInstallLock: false });
+  assert.equal(await readFile(f.lockfilePath, 'utf8'), f.exactLock);
+  const edited = `${f.exactLock}\n# Concurrent edit\n`;
+  await writeFile(f.lockfilePath, edited);
+  const result = await f.finish(1);
+  assert.equal(result?.outcome, 'recovery-required');
+  assert.equal(result.reason, 'install-inputs-changed');
+  assert.equal(result.message, `The install failed. pnpm-lock.yaml changed during the install. ${savedFiles}`);
+  assert.equal(result.undoId, undefined);
+  assert.equal(await readFile(f.lockfilePath, 'utf8'), edited);
+  assert.equal(f.coordinator.reservation.held.journal.data.outcome, 'rollback-incomplete');
+});
+
+test('cancelling a staged fix before dispatch reports that the install did not start', async t => {
+  const f = await heldUpgrade(t, { remediation: true, useGit: true, start: false });
+  interceptJournalSwap(t, async (file, _replacement, swap) => {
+    const result = await swap();
+    if (file === f.lockfilePath && result === 'restored') {
+      await writeFile(f.headPath, 'b'.repeat(40));
+      await f.current.handle({ type: 'cancel-remediation', analysisId: 'fix' });
+    }
+    return result;
+  });
+  await f.current.handle({ type: 'confirm-remediation', analysisId: 'fix' });
+  const result = f.posted.findLast(event => event.status === 'remediation-apply-result')?.result;
+  assert.equal(result?.outcome, 'recovery-required');
+  assert.equal(result.reason, 'install-inputs-changed');
+  assert.equal(result.message, `The install did not start. The Git commit changed before the install. ${savedFiles}`);
+  assert.deepEqual(f.commands, []);
+  assert.equal(await readFile(f.lockfilePath, 'utf8'), f.exactLock);
 });
 
 test('reopening a changed upgrade loads the recovery backup without an Undo upgrade action', async t => {

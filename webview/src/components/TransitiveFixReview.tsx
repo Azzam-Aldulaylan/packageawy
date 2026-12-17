@@ -351,7 +351,7 @@ export function TransitiveFixReview({
         { label: 'Manifest', value: plan.files.manifestPath },
         { label: 'Lockfile', value: plan.files.lockfilePath },
       ]}>
-      {recovery ? <section className="transitive-review__recovery"><h5>Recover the installed dependency state</h5><p>
+      {recovery && result.reason !== 'install-inputs-changed' ? <section className="transitive-review__recovery"><h5>Recover the installed dependency state</h5><p>
         Select Start recovery and choose which dependency files to keep or restore first.
         {' '}node_modules may not match the dependency files. To reinstall by hand, review the dependency files and run{' '}
         <code>{plan.packageManager} install</code> in the project directory.

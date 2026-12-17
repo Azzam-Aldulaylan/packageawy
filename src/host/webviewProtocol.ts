@@ -261,6 +261,7 @@ export interface TransitiveRemediationApplyResult {
   /** Exact retained transaction, offered only while its validated backup is available. */
   undoId?: string;
   outcome: TransitiveRemediationApplyOutcome;
+  reason?: 'install-inputs-changed';
   message: string;
   verification: 'passed' | 'not-configured' | 'failed' | 'not-run' | 'unavailable';
   rollback: 'not-needed' | 'succeeded' | 'failed' | 'conflict';
@@ -2276,6 +2277,7 @@ function isTransitiveRemediationApplyResult(value: unknown): value is Transitive
     hasOnlyKeys(value, [
       'checks', 'undoId', 'noProjectChecks',
       'outcome',
+      'reason',
       'message',
       'verification',
       'rollback',
@@ -2285,6 +2287,7 @@ function isTransitiveRemediationApplyResult(value: unknown): value is Transitive
     ]) &&
     typeof value['outcome'] === 'string' &&
     TRANSITIVE_REMEDIATION_APPLY_OUTCOMES.has(value['outcome']) &&
+    (value['reason'] === undefined || (value['reason'] === 'install-inputs-changed' && value['outcome'] === 'recovery-required')) &&
     (value['undoId'] === undefined || (isRecoveryId(value['undoId']) && ['verified', 'partial', 'unverified'].includes(value['outcome']))) &&
     isNonEmptyString(value['message']) &&
     isProjectChecks(value['checks']) &&

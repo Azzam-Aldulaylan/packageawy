@@ -435,8 +435,13 @@ function workspaceFingerprint(files: readonly { path: string; text: string }[], 
   return hash.digest('hex');
 }
 
+export interface InstallWorkspaceFingerprint {
+  digest: string;
+  files: ReadonlyMap<string, string>;
+}
+
 /** Fingerprints workspace definitions, hooks and manifests other than the selected package.json. */
-export async function readInstallWorkspaceFingerprint(target: MutationTarget, manifestText: string): Promise<string | undefined> {
+export async function readInstallWorkspaceFingerprint(target: MutationTarget, manifestText: string): Promise<InstallWorkspaceFingerprint | undefined> {
   const root = await realpath(target.root).catch((cause: unknown) => {
     rethrowWorkspaceError(cause, true);
     return undefined;
@@ -493,5 +498,8 @@ export async function readInstallWorkspaceFingerprint(target: MutationTarget, ma
     }
     await read(relative);
   }
-  return workspaceFingerprint(files, reasons.sort());
+  return {
+    digest: workspaceFingerprint(files, reasons.sort()),
+    files: new Map(files.map(file => [file.path, createHash('sha256').update(file.text).digest('hex')])),
+  };
 }

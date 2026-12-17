@@ -128,7 +128,7 @@ import {
   describeRemovedPackages,
   describeRemoveTransactionOutcome,
   describeUpgradeTransactionOutcome,
-  UPGRADE_INPUTS_CHANGED_MESSAGE,
+  installInputsChangedMessage,
 } from './upgradeAssistantOutcome.js';
 import { createRangePreservingInstall } from './rangePreservingInstall.js';
 import { UpgradeExecutionSession } from './upgradeRunner.js';
@@ -140,7 +140,7 @@ import type { RecoveryJournal } from './recovery/journal.js';
 import { OperationReservation, SourceGenerationGuard } from './operationReservation.js';
 import type { OwnerHandle, ReservationRefusal } from './operationReservation.js';
 import { runUpgradeTransaction } from './upgradeTransaction.js';
-import type { TransactionCompletion } from './upgradeTransaction.js';
+import type { InstallInputChange, TransactionCompletion } from './upgradeTransaction.js';
 import { hasProjectScripts, selectVerificationScripts, suggestVerificationScriptNames } from './verificationPolicy.js';
 import { applyVerificationOptIn } from './verificationOptIn.js';
 import type { VerificationOptInRequest } from './verificationOptIn.js';
@@ -1133,17 +1133,36 @@ export class UpgradeAssistantCoordinator {
     }
   }
 
-  private async captureInstallInputs(project: ResolvedProject, target: MutationTarget): Promise<() => Promise<boolean>> {
+  private async captureInstallInputs(project: ResolvedProject, target: MutationTarget): Promise<() => Promise<InstallInputChange | undefined>> {
     const generation = this.options.gitHeadGeneration?.();
     const readInputs = () => readInstallWorkspaceFingerprint(target, project.manifestText);
     const roots = [...new Set([project.root, target.root])];
     const readHeads = () => Promise.all(roots.map(readGitHeadIdentity));
     const [workspace, heads] = await Promise.all([readInputs(), readHeads()]);
     return async () => {
-      if (generation !== this.options.gitHeadGeneration?.()) return true;
       const [currentWorkspace, currentHeads] = await Promise.all([readInputs(), readHeads()]);
-      return workspace !== currentWorkspace || heads.some((head, index) => head !== currentHeads[index]) ||
-        generation !== this.options.gitHeadGeneration?.();
+      const workspaceChanged = workspace?.digest !== currentWorkspace?.digest;
+      let git: InstallInputChange['git'];
+      const changedHeads = heads.map((head, index) => {
+        const current = currentHeads[index] ?? null;
+        if (head === null || current === null) return head !== current;
+        if (head[0] === current[0] && head[1] === current[1] && head[2] === current[2]) return false;
+        if (head[0] === current[0] && head[1] !== current[1] &&
+            head[1].startsWith('refs/heads/') && current[1].startsWith('refs/heads/')) git = 'branch';
+        else if (git !== 'branch') {
+          const commit = head[2] === undefined ? head[1] : head[2];
+          const currentCommit = current[2] === undefined ? current[1] : current[2];
+          if (head[0] === current[0] && head[1] !== current[1] && commit !== null && commit === currentCommit) git ??= 'checkout';
+          else git = 'head';
+        }
+        return true;
+      });
+      if (!workspaceChanged && !changedHeads.includes(true) && generation === this.options.gitHeadGeneration?.()) return undefined;
+      const paths = new Set([...(workspace?.files.keys() ?? []), ...(currentWorkspace?.files.keys() ?? [])]);
+      const changedPaths = workspaceChanged
+        ? [...paths].filter(file => workspace?.files.get(file) !== currentWorkspace?.files.get(file))
+        : [];
+      return { ...(git === undefined ? {} : { git }), paths: changedPaths.map(file => path.join(target.root, file)) };
     };
   }
 
@@ -3115,6 +3134,7 @@ export class UpgradeAssistantCoordinator {
           path: lockfilePath,
           expectedContents: Buffer.from(disk.lockfileText, 'utf8'),
           contents: Buffer.from(stored.proposedLockfileText, 'utf8'),
+          preserveDuringInstall: true,
         }],
         install: {
           execute: async () => {
@@ -3334,8 +3354,9 @@ export class UpgradeAssistantCoordinator {
         ...(stored.verificationScripts.length === 0 ? { noProjectChecks: true } : {}),
         checks: projectChecks(transaction, checkSnapshot, disk.packageManager),
         outcome,
+        ...(inputsChanged ? { reason: 'install-inputs-changed' } : {}),
         message: inputsChanged
-          ? UPGRADE_INPUTS_CHANGED_MESSAGE
+          ? installInputsChangedMessage(transaction, disk.packageManager, diskTarget.target.root)
           : manifestConflict
             ? `package.json changed while the fix was installing. Your edit was kept and the fix was not rolled back. ${manualReinstallNote(disk.packageManager)}`
             : outcome === 'verified'
@@ -3744,7 +3765,8 @@ export class UpgradeAssistantCoordinator {
         stored.eligibility.packageName,
         source.packageManager,
         transaction,
-        structurallyCurrent && appliedState.confirmed
+        structurallyCurrent && appliedState.confirmed,
+        diskTarget.target.root
       );
 
       if (inputsChanged || transaction.install.status === 'succeeded' || application === 'rolled-back') {

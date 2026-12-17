@@ -1,8 +1,36 @@
+import path from 'node:path';
 import type { UpgradeTransactionResult } from './upgradeTransaction.js';
 import type { ProtocolError, UpgradeResultPresentation } from './webviewProtocol.js';
 import { manualReinstallNote } from './manualReinstallCopy.js';
 
-export const UPGRADE_INPUTS_CHANGED_MESSAGE = 'Project files changed while Packageawy was updating dependencies, so the result was not confirmed. Your files were left as they are and the backup was kept. Check the lockfile before you continue.';
+export function installInputsChangedMessage(
+  transaction: UpgradeTransactionResult,
+  packageManager: 'npm' | 'pnpm' | 'yarn' | 'bun',
+  workspaceRoot?: string
+): string {
+  const relative = (file: string): string => workspaceRoot === undefined
+    ? path.basename(file)
+    : path.relative(workspaceRoot, file).split(path.sep).join('/');
+  const files = transaction.installInputChange?.paths.map(relative) ?? [];
+  const shown = files.slice(0, 3);
+  const extra = files.length - shown.length;
+  const timing = transaction.install.status === 'not-run' ? 'before the install' : 'during the install';
+  const changed = transaction.installInputChange?.git === 'branch' ? `The Git branch changed ${timing}.`
+    : transaction.installInputChange?.git === 'head' ? `The Git commit changed ${timing}.`
+      : transaction.installInputChange?.git === 'checkout' ? `The Git checkout changed ${timing}.`
+      : shown.length === 0 ? `Project files changed ${timing}.`
+        : `${shown.join(', ')}${extra > 0 ? ` and ${extra} more file${extra === 1 ? '' : 's'}` : ''} changed ${timing}.`;
+  const backup = 'The backup was kept.';
+  if (transaction.install.status !== 'succeeded') {
+    const install = transaction.install.status === 'not-run' ? 'The install did not start.'
+      : transaction.installStopped ? 'The install stopped.' : 'The install failed.';
+    const recovery = transaction.stagedManifestPath === undefined
+      ? 'Select Start recovery on the dashboard to review the saved dependency files.'
+      : `${relative(transaction.stagedManifestPath)} still contains the staged change. Select Start recovery on the dashboard to review the saved manifest.`;
+    return `${install} ${changed} ${recovery} ${backup}`;
+  }
+  return `${changed} The lockfile may no longer match your dependency files. ${backup} Review the current files, then run ${packageManager} install from the workspace root.`;
+}
 
 /** The sole application-state gate: task success alone never authorizes "applied". */
 export function classifyUpgradeApplication(
@@ -47,10 +75,11 @@ export function describeUpgradeTransactionOutcome(
   packageName: string,
   packageManager: 'npm' | 'pnpm',
   transaction: UpgradeTransactionResult,
-  appliedStateConfirmed = true
+  appliedStateConfirmed = true,
+  workspaceRoot?: string
 ): UpgradeCompletionPresentation {
   if (transaction.reason === 'install-inputs-changed') {
-    return { kind: 'error', error: { code: 'INSTALL_INPUTS_CHANGED', message: UPGRADE_INPUTS_CHANGED_MESSAGE } };
+    return { kind: 'error', error: { code: 'INSTALL_INPUTS_CHANGED', message: installInputsChangedMessage(transaction, packageManager, workspaceRoot) } };
   }
   if (transaction.refusal !== undefined) return { kind: 'error', error: transaction.refusal };
   // Rollback status takes precedence over completion. This avoids ever

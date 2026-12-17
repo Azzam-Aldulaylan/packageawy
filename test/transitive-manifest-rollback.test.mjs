@@ -10,7 +10,9 @@ import { choices } from './helpers/recovery.mjs';
 
 withoutFsync();
 
-const summary = 'Project files changed while Packageawy was updating dependencies, so the result was not confirmed. Your files were left as they are and the backup was kept. Check the lockfile before you continue.';
+const summary = (installStatus, manager) => installStatus === 'succeeded'
+  ? `package.json changed during the install. The lockfile may no longer match your dependency files. The backup was kept. Review the current files, then run ${manager} install from the workspace root.`
+  : 'The install failed. package.json changed during the install. Select Start recovery on the dashboard to review the saved dependency files. The backup was kept.';
 const pnpmLock = 'lockfileVersion: \'9.0\'\nimporters:\n  .:\n    dependencies:\n      react:\n        specifier: ^18.0.0\n        version: 18.2.0\n';
 
 for (const packageManager of ['npm', 'pnpm']) {
@@ -84,7 +86,10 @@ for (const packageManager of ['npm', 'pnpm']) {
       assert.equal(result.outcome, 'recovery-required');
       assert.equal(result.rollback, 'conflict');
       assert.equal(result.verification, 'not-run');
-      assert.equal(result.message, summary);
+      const changedFiles = ['package.json', path.basename(project.lockfilePath)].sort().join(', ');
+      assert.equal(result.message, summary(installStatus, packageManager).replace('package.json changed', `${changedFiles} changed`));
+      assert.equal(result.reason, 'install-inputs-changed');
+      assert.equal(result.undoId, undefined);
       assert.deepEqual(f.prompts, []);
       assert.equal(loadsAfterInstall, 0, 'raw byte comparison and the early conflict must precede project parsing');
       const held = f.coordinator.reservation.held;
@@ -145,7 +150,7 @@ for (const installStatus of ['succeeded', 'failed']) {
     const result = s.posted.findLast(m => m.status === 'remediation-apply-result')?.result;
     assert.equal(result?.outcome, 'recovery-required', JSON.stringify(s.posted.slice(start)));
     assert.equal(result.rollback, 'conflict');
-    assert.equal(result.message, summary);
+    assert.equal(result.message, summary(installStatus, 'npm'));
     assert.equal(coordinator.reservation.held.state, 'retained');
     assert.equal(s.current.controller, controller);
     assert.equal(controller.isEligible(), false);
