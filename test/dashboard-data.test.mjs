@@ -99,6 +99,51 @@ test('Yarn and Bun display manifest-only dependencies with guidance for the dete
   });
 });
 
+const lockfileNotice = 'No package-lock.json found.';
+const installHint = 'Run npm install, then refresh.';
+const workspaceMember = { 'packages/member/package.json': manifest({ dependencies: { 'clean-pkg': '^1.0.0' } }) };
+
+for (const [label, rootManifest, extraFiles, expectedInstall] of [
+  ['an empty manifest', {}, {}, false],
+  ['a manifest with only a name', { name: 'app' }, {}, false],
+  ['empty dependency sections', { dependencies: {}, devDependencies: {}, optionalDependencies: {}, peerDependencies: {} }, {}, false],
+  ...['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'].map(field => [
+    field, { [field]: { 'clean-pkg': '^1.0.0' } }, {}, true,
+  ]),
+  ['an npm workspace root', { workspaces: ['packages/*'] }, workspaceMember, true],
+  ['a workspace root declared in pnpm-workspace.yaml', {}, {
+    ...workspaceMember,
+    'pnpm-workspace.yaml': 'packages:\n  - packages/*\n',
+  }, true],
+]) {
+  test(`the missing npm lockfile notice for ${label}`, async t => {
+    const root = await tempDir(t);
+    await files(root, { 'package.json': JSON.stringify(rootManifest), ...extraFiles });
+    const folder = { id: root, name: 'app', path: root };
+    const project = await loadProject({ getSetting: (_key, fallback) => fallback, isWorkspaceTrusted: () => false },
+      { id: 'app', folder, dir: '', manifestPath: 'package.json' });
+    const result = await buildPackageRows({
+      ...project, lockfileMissing: true, etagStore: new MemoryEtagStore(),
+      httpClient: {
+        async get() { assert.fail('The scan must skip update lookups without a lockfile'); },
+        async post() { assert.fail('The scan must skip advisory lookups without a lockfile'); },
+      },
+    });
+    const message = toHostToWebviewMessage({ ...result, packageManager: project.packageManager, lockfileMissing: true },
+      { isEmpty: result.rows.length === 0, isStale: false }, PROJECT, CAN_CHANGE_PROJECT, BUILD_INFO, AT, project);
+    assert.ok(isHostToWebviewMessage(message));
+    const render = dashboardRender(t);
+    render.replay([message]);
+    const pageText = render.text();
+    assert.ok(pageText.includes(`Showing partial results: ${lockfileNotice}`));
+    assert.equal(pageText.includes(installHint), expectedInstall);
+    if (!expectedInstall) {
+      assert.ok(pageText.includes('No dependencies found'));
+      assert.ok(pageText.includes("This project doesn't declare any dependencies yet."));
+    }
+  });
+}
+
 test('a FetchError is flattened to a plain code/message pair', () => {
   // A FetchError does not survive structured cloning with its prototype, and
   // its internals are not the webview's business either.

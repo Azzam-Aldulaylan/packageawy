@@ -32,6 +32,7 @@ export interface ReloadedProject {
   importerId?: string;
   lockfileName?: 'package-lock.json' | 'npm-shrinkwrap.json' | 'pnpm-lock.yaml' | null;
   otherPackageManager?: 'yarn' | 'bun' | 'unknown' | null;
+  omitLockfileInstallHint?: true;
   /** Re-resolved with every reload, so a topology or settings change reaches eligibility and the banner. */
   mutationTarget?: MutationTargetResolution;
 }
@@ -112,6 +113,7 @@ export async function reloadControllerFromDisk<TCandidate>(
         importerId: project.importerId ?? '.',
         lockfileName: project.lockfileName ?? null,
         otherPackageManager: project.otherPackageManager ?? null,
+        omitLockfileInstallHint: project.omitLockfileInstallHint,
         mutationTarget: project.mutationTarget ?? null,
         projectInfo,
         canChangeProject: params.canChangeProject,

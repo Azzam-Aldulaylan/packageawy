@@ -94,6 +94,7 @@ export interface DashboardControllerOptions {
   lockfileName?: 'package-lock.json' | 'npm-shrinkwrap.json' | 'pnpm-lock.yaml' | null;
   /** Yarn, Bun, or an unrecognized package manager owns this project: every dependency change is refused. */
   otherPackageManager?: OtherPackageManager | null;
+  omitLockfileInstallHint?: true | undefined;
   /** Where a dependency change writes, or why changes are refused. Null or absent refuses every change. */
   mutationTarget?: MutationTargetResolution | null;
   /** Already resolved by the caller via resolveRegistry. */
@@ -190,6 +191,7 @@ export type ProjectSnapshot = Pick<
   | 'importerId'
   | 'lockfileName'
   | 'otherPackageManager'
+  | 'omitLockfileInstallHint'
   | 'mutationTarget'
   | 'registry'
   | 'resolvedRegistry'
@@ -361,7 +363,7 @@ export class DashboardController {
     if (generationAtReadStart !== this.diskReadGenerations.get(snapshot.root)) return { structurallyCurrent: false };
     this.projectLoadFailure = undefined;
     this.validatedAt = new Date().toISOString();
-    this.options = { ...this.options, ...snapshot };
+    this.options = { ...this.options, ...snapshot, omitLockfileInstallHint: snapshot.omitLockfileInstallHint };
     this.declaredDependencies = DashboardController.parseDeclaredDependencies(snapshot.manifestText);
     this.invalidateScan();
     this.optionsGeneration = this.revalidationGeneration;

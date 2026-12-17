@@ -18,7 +18,9 @@ import { MemoryEtagStore } from '../out/core/registry/versions.js';
 import { PersistentProjectCacheStore } from '../out/core/cache/projectCacheStore.js';
 import { reloadControllerFromDisk } from '../out/host/fileChangeReload.js';
 import { discoverProjects, loadProject } from '../out/host/projectResolution.js';
+import { partialResultsText } from '../out/host/partialResultsCopy.js';
 import { buildResolverArgs } from '../out/host/resolverVerifier.js';
+import { tempDir } from './helpers/mutation-target-fixtures.mjs';
 
 const REGISTRY = 'https://registry.npmjs.org';
 
@@ -143,6 +145,41 @@ test('reloadControllerFromDisk actually replaces the controller snapshot, new ro
   // The persisted cache entry itself was overwritten with the fresh scan, not just the in-memory controller.
   const persisted = projectCacheStore.get(cacheKey);
   assert.equal(persisted.rows[0].current, '1.5.0');
+});
+
+test('reloading a manifest updates the install hint when peer dependencies change', async t => {
+  const root = await tempDir(t);
+  const manifestPath = path.join(root, 'package.json');
+  await writeFile(manifestPath, '{}');
+
+  const candidate = { id: 'app', folder: { id: root, name: 'app', path: root }, dir: '', manifestPath: 'package.json' };
+  const platform = { getSetting: (_key, fallback) => fallback, isWorkspaceTrusted: () => false };
+  const cacheKey = 'lockfile-hint-reload';
+  const source = {
+    loadProject: candidate => loadProject(platform, candidate),
+    toProjectInfo: () => ({ id: 'app', label: 'app', manifestPath: 'package.json' }),
+    cacheKeyFor: () => cacheKey,
+  };
+  const { controller } = makeControllerAndStore(cacheKey, await source.loadProject(candidate));
+  t.after(() => controller.dispose());
+
+  const initial = recordingSink();
+  await controller.handleReady(initial);
+  assert.equal(partialResultsText(initial.posted.findLast(message => message.status === 'empty').data), 'No package-lock.json found.');
+
+  for (const [manifest, expected] of [
+    [{ peerDependencies: { 'clean-pkg': '^1.0.0' } }, 'No package-lock.json found. Run npm install, then refresh.'],
+    [{}, 'No package-lock.json found.'],
+  ]) {
+    await writeFile(manifestPath, JSON.stringify(manifest));
+    const sink = recordingSink();
+    const outcome = await reloadControllerFromDisk({
+      candidate, controller, canChangeProject: false, sink, source,
+      generationAtReadStart: controller.beginRevalidation(),
+    });
+    assert.ok(outcome.applied);
+    assert.equal(partialResultsText(sink.posted.findLast(message => message.status === 'empty').data), expected);
+  }
 });
 
 test('a watched project .npmrc peer setting change reaches the controller policy after a file-change reload', async (t) => {
