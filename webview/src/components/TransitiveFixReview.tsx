@@ -48,7 +48,7 @@ function ChangeSummary({ change }: { change: TransitiveRemediationChange }): Rea
       <div className="transitive-review__change-line">
         <code>{change.packageName}</code>
         <span className="transitive-review__version"><code>{versionSet(change.fromVersions, 'Not installed')}</code></span>
-        <span aria-hidden="true">→</span>
+        <span>to</span>
         <span className="transitive-review__version transitive-review__version--target"><code>{versionSet(change.toVersions, 'Removed')}</code></span>
         {change.targeted ? <span className="status-badge">Security target</span> : null}
       </div>
@@ -56,7 +56,7 @@ function ChangeSummary({ change }: { change: TransitiveRemediationChange }): Rea
         <details className="transitive-review__paths">
           <summary>{change.affectedPaths.length} affected dependency {change.affectedPaths.length === 1 ? 'path' : 'paths'}</summary>
           <ul>
-            {change.affectedPaths.map((path) => <li key={path.join('\u0000')}><code>{path.join(' → ')}</code></li>)}
+            {change.affectedPaths.map((path) => <li key={path.join('\u0000')}><code>{path.join(' then ')}</code></li>)}
           </ul>
         </details>
       ) : (
@@ -241,7 +241,7 @@ export function TransitiveFixReview({
   if (state === undefined) {
     return (
       <div className="transitive-review">
-        <p className="transitive-review__context"><code>{subject}</code> is introduced through <code>{dependencyPath.join(' → ')}</code>.</p>
+        <p className="transitive-review__context"><code>{subject}</code> is introduced through <code>{dependencyPath.join(' then ')}</code>.</p>
         <DialogFooterActions><DirectionalButton direction="forward" className="button button--primary" disabled={disabled} onClick={onAnalyze}>
           Check transitive fixes
         </DirectionalButton></DialogFooterActions>
@@ -373,7 +373,11 @@ export function TransitiveFixReview({
       <StatusBanner tone={plan.outcome === 'partial' ? 'warning' : 'info'} icon={plan.outcome === 'partial' ? <IconAlertTriangle /> : <IconRoute />}>
         <strong>{plan.outcome === 'partial' ? 'Partial transitive fix available' : 'Transitive fix available'}</strong>
         <span>
-          {headlineChanges.map((change) => `${change.packageName} ${versionSet(change.fromVersions, 'not installed')} → ${versionSet(change.toVersions, 'removed')}`).join('; ')}.
+          {headlineChanges.map(({ packageName, fromVersions, toVersions }) => {
+            if (toVersions.length === 0) return `${packageName} will be removed.`;
+            if (fromVersions.length === 0) return `${packageName} will be installed at ${toVersions.join(', ')}.`;
+            return `${packageName} changes from ${fromVersions.join(', ')} to ${toVersions.join(', ')}.`;
+          }).join(' ')}
           {' '}This does not change <code>{plan.rootPackage}</code> from <code>{plan.currentVersion}</code>.
         </span>
       </StatusBanner>

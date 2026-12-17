@@ -163,6 +163,17 @@ const fixPlan = { analysisId: 'fix', rootPackage: 'chalk', currentVersion: '4.1.
     { packageName: 'added', fromVersions: [], toVersions: ['2.0.0'], affectedPaths: [], targeted: false }] };
 const fixResult = { outcome: 'verified', rollback: 'not-needed', verification: 'passed', message: 'Fix finished.', checks: [install], resolvedAdvisories: [], remainingAdvisories: [], introducedAdvisories: [] };
 
+test('the transitive plan shows version changes as separate sentences and dependency paths as words', t => {
+  const plan = { ...fixPlan, outcome: 'full', verification: { configured: false, suggestedScriptNames: [] },
+    resolvedAdvisories: [], remainingAdvisories: [], introducedAdvisories: [],
+    changes: [{ ...fixPlan.changes[0], affectedPaths: [['chalk', 'nested']] }, { ...fixPlan.changes[1], targeted: true }] };
+  const { document } = mount(t, h(TransitiveFixReview, { state: { phase: 'plan', plan, reviewed: true }, disabled: false }));
+  assert.match(document.querySelector('.banner__text').textContent,
+    /nested changes from 1\.0\.0 to 1\.0\.1\. added will be installed at 2\.0\.0\./);
+  assert.equal(document.querySelector('.transitive-review__paths li').textContent, 'chalk then nested');
+  assert.doesNotMatch(document.querySelector('.transitive-review').textContent, /[\u2192;]/);
+});
+
 for (const flow of ['upgrade', 'removal', 'transitive fix']) test(`${flow} reports that no project checks ran when none are configured`, t => {
   const verification = 'not-configured';
   const element = flow === 'upgrade'
