@@ -197,10 +197,18 @@ export type TransactionReason =
   | 'manifest-stage-failed'
   | 'file-stage-failed';
 
+export interface InstallInputChange {
+  git?: 'branch' | 'head' | 'checkout';
+  paths: readonly string[];
+}
+
 export interface UpgradeTransactionResult {
   completion: TransactionCompletion;
   reason: TransactionReason;
   refusal?: { code: string; message: string };
+  installInputChange?: InstallInputChange;
+  stagedManifestPath?: string;
+  installStopped?: true;
   snapshot: SnapshotResult;
   manifestStage: ManifestStageResult;
   /** Results for exact non-manifest files staged by the host, in input order. */
@@ -246,10 +254,16 @@ export interface UpgradeTransactionOptions {
    * still match expectedContents. package.json is intentionally not inferred
    * or rewritten by this API.
    */
-  fileStages?: readonly { path: string; expectedContents: Uint8Array; contents: Uint8Array }[];
+  fileStages?: readonly {
+    path: string;
+    expectedContents: Uint8Array;
+    contents: Uint8Array;
+    /** The install must leave these staged bytes intact. */
+    preserveDuringInstall?: true;
+  }[];
   install: UpgradeInstallExecutor;
   /** Captures workspace inputs and HEAD before writing dependency files. */
-  captureInstallInputs?: () => Promise<() => Promise<boolean>>;
+  captureInstallInputs?: () => Promise<() => Promise<InstallInputChange | undefined>>;
   verifier?: UpgradeVerifier;
   /** Defaults to rollback when omitted. */
   verificationFailureDecider?: VerificationFailureDecider;
@@ -285,7 +299,7 @@ interface FailedManifestStage {
 interface SuccessfulExactFileStage {
   ok: true;
   result: Extract<ExactFileStageResult, { status: 'succeeded' }>;
-  expected: ExpectedEntry;
+  expected: Extract<ExpectedEntry, { expected: FileState }>;
 }
 
 interface FailedExactFileStage {
@@ -550,10 +564,9 @@ async function captureExpectedStates(
 }
 
 /**
- * A host-staged manifest is never rewritten by the bare reconciliation
- * install, so its rollback expectation is the last bytes the transaction
- * wrote there, whatever is on disk now. Unchanged paths keep their snapshot
- * bytes. Files written by the package manager keep the post-install read.
+ * Host-staged files that the install must preserve keep the last bytes the
+ * transaction wrote. Unchanged paths keep their snapshot bytes. Files written
+ * by the package manager keep the post-install read.
  */
 function withOwnedStates(
   entries: readonly ExpectedEntry[],
@@ -738,9 +751,9 @@ async function executeTransaction(
     return { completion: 'not-started', reason: 'pre-mutation-refused', refusal, snapshot: snapshotResult, ...notRun };
   }
 
-  let outsideInputsChanged: (() => Promise<boolean>) | undefined;
+  let readInputChange: (() => Promise<InstallInputChange | undefined>) | undefined;
   try {
-    outsideInputsChanged = await options.captureInstallInputs?.();
+    readInputChange = await options.captureInstallInputs?.();
   } catch (cause) {
     if (!isExpectedFsError(cause, 'installInputRead')) throw cause;
     return {
@@ -760,19 +773,47 @@ async function executeTransaction(
   }
 
   let manifestStage: ManifestStageResult = { status: 'not-run' };
-  // Last bytes this transaction wrote to each host-staged manifest.
+  // Last bytes this transaction wrote to files the install must preserve.
   const owned = new Map<string, FileState>();
   const fileStages: ExactFileStageResult[] = [];
   const expectedAfterStage: ExpectedEntry[] = [];
+  const checkInstallInputs = readInputChange !== undefined || options.fileStages?.some(stage => stage.preserveDuringInstall) === true;
+  let inputChange: InstallInputChange | undefined;
+  let swapConflictPath: string | undefined;
+  let stagedManifestPath: string | undefined;
+  const inputsChanged = async (): Promise<boolean> => {
+    if (!checkInstallInputs) return false;
+    stagedManifestPath = undefined;
+    const outsideChange = inputChange ?? await readInputChange?.();
+    const paths = new Set(outsideChange?.paths);
+    if (swapConflictPath !== undefined) paths.add(swapConflictPath);
+    for (const entry of snapshot.entries) {
+      const staged = owned.get(entry.path);
+      if (staged === undefined && !options.unchangedPaths?.includes(entry.path)) continue;
+      if (!statesEqual(await options.files.read(entry.path), staged ?? entry.before)) paths.add(entry.path);
+      else if (entry.path === options.manifestStage?.path && staged?.exists && !statesEqual(staged, entry.before)) {
+        stagedManifestPath = entry.path;
+      }
+    }
+    if (outsideChange !== undefined || paths.size > 0) {
+      inputChange = { ...outsideChange, paths: [...paths].sort() };
+    }
+    return inputChange !== undefined;
+  };
   const retainForInputConflict = (install: InstallResult, verification: VerificationResult): UpgradeTransactionResult => ({
     completion: 'incomplete', reason: 'install-inputs-changed', snapshot: snapshotResult, manifestStage, fileStages,
     install, verification, rollback: { status: 'conflict', files: [] }, retentionDecision: 'not-needed',
+    ...(inputChange === undefined ? {} : { installInputChange: inputChange }),
+    ...(stagedManifestPath === undefined ? {} : { stagedManifestPath }),
+    ...(install.status !== 'not-run' && install.status !== 'succeeded' && (cancelled(options.signal) || install.status === 'cancelled' ||
+      (install.status === 'failed' && install.exitCode === 130)) ? { installStopped: true } : {}),
   });
   const restore = async (
     entries: readonly ExpectedEntry[],
     result: Pick<UpgradeTransactionResult, 'reason' | 'install' | 'verification' | 'retentionDecision'>
   ): Promise<UpgradeTransactionResult> => {
-    const restored = await rollback(entries, options.files, options.beforeRestore, options.journal, outsideInputsChanged);
+    const restored = await rollback(entries, options.files, options.beforeRestore, options.journal,
+      checkInstallInputs ? inputsChanged : undefined);
     if (restored === undefined) return retainForInputConflict(result.install, result.verification);
     return {
       completion: completionAfterRollback(restored), snapshot: snapshotResult, manifestStage, fileStages,
@@ -818,11 +859,14 @@ async function executeTransaction(
       };
     }
     expectedAfterStage.push(staged.expected);
+    if (fileStage.preserveDuringInstall) owned.set(fileStage.path, staged.expected.expected);
 
     // Do not continue staging more host-generated files after cancellation.
     // Every already-staged file is still restored only through exact CAS.
     if (cancelled(options.signal)) break;
   }
+
+  if (!cancelled(options.signal)) await options.journal?.record('install', 'intent');
 
   // Staging is itself a mutation boundary. If cancellation lands after a
   // successful stage, restore only through CAS against the exact staged bytes;
@@ -849,36 +893,18 @@ async function executeTransaction(
     });
   }
 
-  let changed = false;
-  const inputsChanged = async (): Promise<boolean> => {
-    if (outsideInputsChanged === undefined || changed) return changed;
-    if (await outsideInputsChanged()) {
-      changed = true;
-      return true;
-    }
-    const manifests = snapshot.entries.filter(entry => owned.has(entry.path) || options.unchangedPaths?.includes(entry.path));
-    for (const entry of manifests) {
-      if (!statesEqual(await options.files.read(entry.path), owned.get(entry.path) ?? entry.before)) {
-        changed = true;
-        break;
-      }
-    }
-    return changed;
-  };
-
   // Once install starts it is always awaited. Cancellation is observed only
   // after it reaches this stable boundary, then handled by rollback.
-  await options.journal?.record('install', 'intent');
   options.journal?.assertWritable?.();
   const install = await executeInstall(options.install, {
     inputsChanged,
     compareAndSwap: async (path, expectedState, replacement) => {
-      if (!owned.has(path)) {
-        throw new Error('Install steps may only write a file this transaction staged.');
+      if (path !== options.manifestStage?.path || !owned.has(path)) {
+        throw new Error('The install may only restyle the manifest this transaction staged.');
       }
       const result = await options.files.compareAndSwap(path, cloneState(expectedState), cloneState(replacement));
       if (result === 'restored') owned.set(path, cloneState(replacement));
-      else if (outsideInputsChanged !== undefined) changed = true;
+      else swapConflictPath = path;
       return result;
     },
   });
@@ -893,7 +919,7 @@ async function executeTransaction(
   ): UpgradeTransactionResult => ({
     completion: 'kept', reason, ...installed,
     verification, rollback: { status: 'not-needed' }, retentionDecision, keptSnapshot: keptSnapshotOf(snapshot.entries),
-    ...(outsideInputsChanged === undefined ? {} : {
+    ...(!checkInstallInputs ? {} : {
       recheckInstallInputs: async () => {
         const changedAfterRefresh = await inputsChanged().catch((cause: unknown) => {
           if (!isExpectedFsError(cause, 'installInputRead')) throw cause;

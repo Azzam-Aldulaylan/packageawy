@@ -43,7 +43,7 @@ test('disk HEAD identity follows a linked worktree and its packed branch refs', 
   await writeFile(path.join(gitDir, 'commondir'), '../..\n');
   await writeFile(path.join(root, 'repo/packed-refs'), `${first} refs/heads/one\n${first} refs/heads/two\n`);
   await writeFile(path.join(gitDir, 'HEAD'), 'ref: refs/heads/one\n');
-  const read = async () => JSON.parse(await readGitHeadIdentity(path.join(project, 'member')));
+  const read = () => readGitHeadIdentity(path.join(project, 'member'));
   assert.deepEqual(await read(), [project, 'refs/heads/one', first]);
   await writeFile(path.join(gitDir, 'HEAD'), 'ref: refs/heads/two\n');
   assert.deepEqual(await read(), [project, 'refs/heads/two', first]);

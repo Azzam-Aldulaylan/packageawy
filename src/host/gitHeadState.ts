@@ -45,7 +45,7 @@ async function readGitMetadata(file: string, maxBytes = 4096): Promise<string | 
 }
 
 /** Read the branch and commit without depending on delivery of an IDE event. */
-export async function readGitHeadIdentity(projectRoot: string): Promise<string | null> {
+export async function readGitHeadIdentity(projectRoot: string): Promise<readonly [root: string, head: string, commit?: string | null] | null> {
   for (let dir = projectRoot; ; dir = path.dirname(dir)) {
     const dotGit = path.join(dir, '.git');
     const info = await lstat(dotGit).catch((cause: unknown) => {
@@ -59,12 +59,12 @@ export async function readGitHeadIdentity(projectRoot: string): Promise<string |
       const head = await readGitMetadata(path.join(gitDir, 'HEAD'));
       if (head === undefined) return null;
       const ref = /^ref:\s*(refs\/[^\\\s:]+)$/.exec(head)?.[1];
-      if (ref === undefined || ref.split('/').some(part => part === '..')) return JSON.stringify([dir, head]);
+      if (ref === undefined || ref.split('/').some(part => part === '..')) return [dir, head];
       const commonDir = path.resolve(gitDir, await readGitMetadata(path.join(gitDir, 'commondir')) ?? '.');
       const loose = await readGitMetadata(path.join(commonDir, ref));
       const packed = loose === undefined ? await readGitMetadata(path.join(commonDir, 'packed-refs'), 4 * 1024 * 1024) : undefined;
       const commit = loose ?? packed?.split('\n').find(line => line.endsWith(` ${ref}`))?.split(' ')[0];
-      return JSON.stringify([dir, ref, commit ?? null]);
+      return [dir, ref, commit ?? null];
     }
     if (path.dirname(dir) === dir) return null;
   }
