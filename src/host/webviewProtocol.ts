@@ -748,6 +748,7 @@ export interface RecoveryPresentation {
   displacedDirectory?: string;
   undoReview?: true;
   undoOperation?: UndoOperation;
+  operation?: UndoOperation;
   state: 'none' | 'undo-available' | 'discovery-error' | 'foreign' | 'running' | 'blocked' | 'uninitialized' | 'invalid' | 'takeover' | 'open' | 'incomplete' | 'completed' | 'removing';
   message: string;
   claim: string | null;
@@ -2995,12 +2996,13 @@ function isRecoveryId(value: unknown): value is string {
   return typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(value);
 }
 function isRecoveryPresentation(value: unknown): value is RecoveryPresentation {
-  return isRecord(value) && hasOnlyKeys(value, ['state', 'message', 'claim', 'canDismiss', 'canApply', 'files', 'undoReview', 'undoOperation', 'reinstall', 'restoredRollback', 'displacedDirectory']) &&
+  return isRecord(value) && hasOnlyKeys(value, ['state', 'message', 'claim', 'canDismiss', 'canApply', 'files', 'undoReview', 'undoOperation', 'operation', 'reinstall', 'restoredRollback', 'displacedDirectory']) &&
     (value['reinstall'] === undefined || isRecoveryReinstall(value['reinstall'])) &&
     (value['restoredRollback'] === undefined || (value['restoredRollback'] === true && value['state'] === 'completed')) &&
     (value['displacedDirectory'] === undefined || (value['restoredRollback'] === true && isNonEmptyString(value['displacedDirectory']))) &&
     (value['undoReview'] === undefined || value['undoReview'] === true) &&
     (value['undoOperation'] === undefined || isUndoOperation(value['undoOperation'])) &&
+    (value['operation'] === undefined || isUndoOperation(value['operation'])) &&
     ['none', 'undo-available', 'discovery-error', 'foreign', 'running', 'blocked', 'uninitialized', 'invalid', 'takeover', 'open', 'incomplete', 'completed', 'removing'].includes(value['state'] as string) &&
     typeof value['message'] === 'string' && (value['claim'] === null || isRecoveryHash(value['claim'])) && typeof value['canDismiss'] === 'boolean' && typeof value['canApply'] === 'boolean' &&
     Array.isArray(value['files']) && value['files'].length <= 1000 && value['files'].every((file: unknown) =>

@@ -62,7 +62,10 @@ export function RecoveryScreen({ recovery, send, close, changesBlocked = false, 
   const restoredRollback = recovery.restoredRollback === true;
   const needsApproval = (selected: RecoveryChoice[]): boolean => selected.some(choice => choice.action === 'restore' && recovery.files.some(file => file.id === choice.id && !file.existed) && !choice.approveDeletion);
   const allRestores = choices.map(choice => ({ ...choice, action: 'restore' as const }));
-  const change = ({ cleanup: 'cleanup', removal: 'removal', upgrade: 'upgrade', remediation: 'transitive fix' })[recovery.undoOperation ?? 'cleanup'];
+  const operation = recovery.operation ?? recovery.undoOperation;
+  const change = operation === undefined ? undefined
+    : ({ cleanup: 'cleanup', removal: 'removal', upgrade: 'upgrade', remediation: 'transitive fix' })[operation];
+  const changeName = change ?? 'change';
   const reinstallMessage = recovery.reinstall === undefined ? null : ({
     'not-run': 'Reinstall did not run. Run your package manager install command before using the project.',
     skipped: 'Reinstall was skipped. Run your package manager install command before using the project.',
@@ -93,14 +96,14 @@ export function RecoveryScreen({ recovery, send, close, changesBlocked = false, 
       </header>
       {completed ? (
         <div className="recovery__result">
-          <p>{matchesBackup ? 'The dependency files match the backup.' : 'Files kept as current still contain the change.'}</p>
+          <p>{matchesBackup ? 'The dependency files match the backup.' : `Files kept as current still contain the ${changeName}.`}</p>
           <ul>{recovery.files.map(file => <li key={file.id}>{file.path}: {file.current === file.backup ? (file.existed ? 'Matches backup' : 'Removed to match backup') : 'Current file kept'}</li>)}</ul>
           {recovery.displacedDirectory === undefined ? null : <p>Files moved aside during rollback are saved in <code>{recovery.displacedDirectory}</code>. You can inspect or copy them before deleting the backup.</p>}
           {reinstallMessage === null ? null : <p>{reinstallMessage}</p>}
           {restoredRollback ? null : <p>{canFinish ? 'Finish undo to delete the backup and allow dependency changes again.' : 'Keep the backup for later or delete it separately after reviewing the files.'}</p>}
         </div>
       ) : <>
-        <p>{isUndo ? 'Restore the backed up dependency files to undo this change.' : 'Packageawy saved a backup of your dependency files before the change. Choose what to keep for each file.'}</p>
+        <p>{isUndo ? `Restore the backed up dependency files to undo this ${changeName}.` : `Packageawy saved a backup of your dependency files before the ${changeName}. Choose what to keep for each file.`}</p>
         <p>Restoring puts package.json and the lockfile back. It does not undo script side effects.</p>
       </>}
       <p role="status" aria-live="polite">{pending || recovery.message}</p>
@@ -115,13 +118,13 @@ export function RecoveryScreen({ recovery, send, close, changesBlocked = false, 
             <fieldset className="recovery__file" key={file.id} disabled={!canReview || busy || confirmDiscard}>
               <legend>{file.path}</legend>
               <dl className="recovery__comparison">
-                <div><dt>Backup</dt><dd>{file.existed ? `SHA-256: ${file.backup}` : 'Did not exist before the change'}</dd></div>
+                <div><dt>Backup</dt><dd>{file.existed ? `SHA-256: ${file.backup}` : `Did not exist before the ${changeName}`}</dd></div>
                 <div><dt>Current</dt><dd>{file.current === 'absent' ? 'Does not exist' : `SHA-256: ${file.current}`}</dd></div>
                 <div><dt>Progress</dt><dd>{file.progress}</dd></div>
               </dl>
               <details className="recovery__contents">
                 <summary>Compare contents</summary>
-                <h2>Backup</h2><pre>{file.existed ? file.backupPreview : 'Did not exist before the change'}</pre>
+                <h2>Backup</h2><pre>{file.existed ? file.backupPreview : `Did not exist before the ${changeName}`}</pre>
                 <h2>Current</h2><pre>{file.current === 'absent' ? 'Does not exist' : file.currentPreview}</pre>
               </details>
               {canReview ? (
@@ -155,7 +158,7 @@ export function RecoveryScreen({ recovery, send, close, changesBlocked = false, 
         {canReview ? <>
           {isUndo ? <div className="recovery__action">
             <h3>Restore all files</h3>
-            <p>Restore every backed up file. Files created by the change need deletion approval in View backup.</p>
+            <p>Restore every backed up file. Files created by the {changeName} need deletion approval in View backup.</p>
             <button type="button" className="button button--primary" disabled={busy || confirmDiscard || needsApproval(allRestores)} onClick={() => request({ type: 'apply-recovery', choices: allRestores }, 'Restoring backed up files. Waiting for the reinstall choice and result...')}>Restore all files</button>
           </div> : null}
           <div className="recovery__action">
@@ -175,7 +178,7 @@ export function RecoveryScreen({ recovery, send, close, changesBlocked = false, 
         </div> : null}
         {!canFinish && (recovery.canDismiss || canReview) ? <div className="recovery__action">
           <h3>Delete backup without restoring</h3>
-          <p>The {change} will stay for files you did not restore. Deleting the backup cannot be undone.</p>
+          <p>{change === undefined ? 'Files you did not restore will stay as they are.' : `The ${change} will stay for files you did not restore.`} Deleting the backup cannot be undone.</p>
           {deletionConfirmation}
           <button type="button" ref={discardButton} className="button button--secondary" disabled={busy || confirmDiscard || changesBlocked} onClick={openDeletionConfirmation}>Delete backup without restoring</button>
         </div> : null}
