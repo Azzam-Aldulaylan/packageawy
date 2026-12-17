@@ -174,6 +174,20 @@ test('the transitive plan shows version changes as separate sentences and depend
   assert.doesNotMatch(document.querySelector('.transitive-review').textContent, /[\u2192;]/);
 });
 
+for (const [packageManager, command, lifecycleScriptsEnabled] of [
+  ['npm', 'npm ci', true],
+  ['pnpm', 'pnpm install --frozen-lockfile', false],
+]) test(`the transitive fix review shows the ${packageManager} install command and script status`, t => {
+  const plan = { ...fixPlan, packageManager, lifecycleScriptsEnabled, outcome: 'full',
+    verification: { configured: false, suggestedScriptNames: [] },
+    resolvedAdvisories: [], remainingAdvisories: [], introducedAdvisories: [] };
+  const { document } = mount(t, h(TransitiveFixReview, { state: { phase: 'plan', plan, reviewed: true }, disabled: false }));
+  const verification = document.querySelector('.transitive-review__facts section:last-child');
+  assert.equal(verification.querySelector('p code').textContent, command);
+  assert.equal(verification.querySelector('p:last-child').textContent.trim(),
+    `Packageawy runs ${command} using the reviewed lockfile. Lifecycle scripts are ${lifecycleScriptsEnabled ? 'enabled' : 'disabled'}.`);
+});
+
 for (const flow of ['upgrade', 'removal', 'transitive fix']) test(`${flow} reports that no project checks ran when none are configured`, t => {
   const verification = 'not-configured';
   const element = flow === 'upgrade'
