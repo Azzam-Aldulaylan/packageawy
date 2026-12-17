@@ -69,7 +69,7 @@ export interface MutationTarget {
   workspaceMember: boolean;
 }
 
-type RefusedMutationTarget = { ok: false; refusal: MutationRefusal; identity: string };
+type RefusedMutationTarget = { ok: false; refusal: MutationRefusal; identity: string; standalone?: true };
 
 export type MutationTargetResolution = { ok: true; target: MutationTarget; identity: string } | RefusedMutationTarget;
 
@@ -389,7 +389,12 @@ async function resolveOrRefuse(input: ResolveMutationTargetInput): Promise<Mutat
       environment: input.environment ?? await defaultMutationTargetEnvironment(strict),
       throwOnUnexpectedError: strict,
     });
-    if (override !== null) return refused(override.code, override.reason);
+    if (override !== null) {
+      const resolution = refused(override.code, override.reason);
+      return root === project && membership.workspaceManifest === null &&
+        override.code === 'LOCKFILE_UNDETERMINED' && override.lockfileDisabled
+        ? { ...resolution, standalone: true } : resolution;
+    }
   } else if (input.inferOutsidePnpmWorkspace && root === project && !lockfileExists &&
       await hasInstalledOutsidePnpmWorkspace(project, canonicalFolder)) {
     return outsideFolder('pnpm', INFERRED_OUTSIDE_PNPM_WORKSPACE_REASON);

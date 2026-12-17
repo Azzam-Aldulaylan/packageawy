@@ -107,9 +107,9 @@ export function partialResultsText(data: DashboardData): string | null {
       WORKSPACE_ROOT_INSTRUCTION
     );
   } else if (lockfileMissing && (advisoriesPartial || auditUnavailable)) {
-    // Covers both unknown versions and audit: neither can work without a lockfile.
-    sentences.push(`No ${lockfileName ?? 'lockfile'} found.`);
-    if (data.omitLockfileInstallHint !== true) sentences.push(installInstruction(data));
+    if (data.omitLockfileInstallHint !== true) {
+      sentences.push(`No ${lockfileName ?? 'lockfile'} found.`, installInstruction(data));
+    }
   } else if (advisoriesPartial) {
     sentences.push(`Some packages are missing from ${lockfileName ?? 'the lockfile'}. ${installInstruction(data)}`);
   }
