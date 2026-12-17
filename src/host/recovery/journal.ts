@@ -105,10 +105,14 @@ export class RecoveryJournal {
     // A failed sync leaves the source absent. Retry must make the recorded
     // displacement durable before even an absent backup can count as restored.
     if (file.move !== undefined && ['displace', 'displaced'].includes(file.progress)) {
-      if (await this.storage.exists(`displaced/${file.move.id}.bin`)) await this.syncDisplaced(file, candidate);
+      if (await this.storage.exists(`displaced/${file.move.id}.bin`)) {
+        await this.syncDisplaced(file, candidate);
+        file.restoreChangedFile = true;
+      }
       else if (!matches(file.move.before, expected)) throw new RecoveryError(RECOVERY_MESSAGES.incomplete);
     }
     if (fileStatesEqual(expected, replacement)) {
+      if (file.progress !== 'restored' && file.move === undefined) file.restoreChangedFile ??= false;
       file.progress = 'restored';
       await this.save();
       return 'restored';
@@ -161,6 +165,7 @@ export class RecoveryJournal {
       await this.storage.syncDirectory(path.dirname(candidate));
     }
     await this.storage.boundary('replacement:installed');
+    file.restoreChangedFile = true;
     file.progress = 'restored';
     file.expected = expectation(replacement);
     await this.save();

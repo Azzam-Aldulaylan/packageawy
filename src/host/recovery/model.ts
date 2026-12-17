@@ -39,6 +39,7 @@ export interface JournalFile {
   backup: Backup;
   expected: Expected;
   progress: 'pending' | 'keep' | 'displace' | 'displaced' | 'restored' | 'unknown';
+  restoreChangedFile?: boolean;
   displacedIds: string[];
   move?: { id: string; before: Expected };
 }
@@ -89,6 +90,7 @@ export function isJournal(value: unknown): value is Journal {
     typeof value['phase'] === 'string' && typeof value['step'] === 'string' && Array.isArray(value['files']) && value['files'].length <= 1000 &&
     value['files'].every((file: unknown) => isRecord(file) && isBackup(file['backup']) && isExpected(file['expected']) &&
       ['pending', 'keep', 'displace', 'displaced', 'restored', 'unknown'].includes(file['progress'] as string) &&
+      (file['restoreChangedFile'] === undefined || typeof file['restoreChangedFile'] === 'boolean') &&
       Array.isArray(file['displacedIds']) && file['displacedIds'].every(isId) &&
       (file['move'] === undefined || (isRecord(file['move']) && isId(file['move']['id']) && isExpected(file['move']['before']) && file['displacedIds'].includes(file['move']['id']))));
 }

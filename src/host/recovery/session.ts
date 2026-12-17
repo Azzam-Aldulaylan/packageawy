@@ -125,7 +125,11 @@ export class RecoverySession {
   async apply(choices: readonly RecoveryChoice[]): Promise<void> {
     const { journal, storage } = this.inspection;
     if (journal === undefined || this.token === null) throw new RecoveryError(RECOVERY_MESSAGES.invalid);
-    const manualNote = manualReinstallNote(recoveryPackageManager(storage.target.allowlistedPaths));
+    const restoreConflict = (detail: string): RestoreConflictError => {
+      const advice = journal.data.files.some(file => file.progress === 'restored' && file.restoreChangedFile !== false)
+        ? ` ${manualReinstallNote(recoveryPackageManager(storage.target.allowlistedPaths))}` : '';
+      return new RestoreConflictError(`${RECOVERY_MESSAGES.incomplete} ${detail}${advice}`);
+    };
     const uncertain = (cause: unknown): Promise<never> => this.invalidate(cause);
     try { await journal.assertOwner(); }
     catch (cause) { return uncertain(cause); }
@@ -151,17 +155,17 @@ export class RecoverySession {
       })));
     } catch (cause) { return uncertain(cause); }
     try {
-      if (issues.length > 0) throw new RestoreConflictError(`${RECOVERY_MESSAGES.incomplete} ${issues.map(issue => issue.message).join(' ')} ${manualNote}`);
+      if (issues.length > 0) throw restoreConflict(issues.map(issue => issue.message).join(' '));
       beginOperation();
       delete journal.data.recoveryReinstall;
       for (const entry of selected) {
-        if (!await check(entry)) throw new RestoreConflictError(`${RECOVERY_MESSAGES.incomplete} Dependency file changed: ${entry.file.backup.path}. ${manualNote}`);
+        if (!await check(entry)) throw restoreConflict(`Dependency file changed: ${entry.file.backup.path}.`);
         if (entry.choice.action === 'keep') { entry.file.progress = 'keep'; await journal.save(); }
         else {
           const candidate = await journal.filePath(entry.file.backup);
           const current = await journal.files.read(candidate);
           if ((current.exists ? hash(current.contents) : 'absent') !== entry.choice.current ||
-              await journal.replace(entry.file, current, await journal.backupState(entry.file.backup)) !== 'restored') throw new RestoreConflictError(`${RECOVERY_MESSAGES.incomplete} Dependency file changed: ${entry.file.backup.path}. ${manualNote}`);
+              await journal.replace(entry.file, current, await journal.backupState(entry.file.backup)) !== 'restored') throw restoreConflict(`Dependency file changed: ${entry.file.backup.path}.`);
         }
       }
       journal.data.outcome = selected.length === journal.data.files.length ? 'completed' : 'recovery-incomplete';

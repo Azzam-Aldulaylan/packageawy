@@ -146,7 +146,9 @@ test('keeping an edited lockfile clears the rollback reinstall result from the r
   button(tree, 'Apply file choices').props.onClick();
   await session.apply(f.sent.at(-1).choices);
   f.props.recovery = await session.presentation();
-  assert.doesNotMatch(renderToStaticMarkup(f.render()), /Reinstall completed/);
+  const result = renderToStaticMarkup(f.render());
+  assert.match(result, /No files restored.*File choices are complete/s);
+  assert.doesNotMatch(result, /Reinstall|Run your package manager install command/);
   assert.equal((await project.inspect()).journal.data.recoveryReinstall, undefined);
   assert.equal(await project.read('package-lock.json'), 'edited after rollback');
 });
