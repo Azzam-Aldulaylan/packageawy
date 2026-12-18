@@ -121,6 +121,11 @@ test('legacy and structured messages validate completely before delivery', () =>
     { paths: ['/work/a'], extra: true }, { events: [] }, { paths: [null] }, { paths: '/work/a' },
   ];
   for (const fields of invalid) assert.throws(() => parseFileDidChange({ watchId: 1, ...fields }));
+  for (const watchId of ['7', 0, -7, 7.5, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => parseFileDidChange({ watchId, eventVersion: 1, events: [pair] }));
+  }
+  const watchId = Number.MAX_SAFE_INTEGER;
+  assert.equal(parseFileDidChange({ watchId, eventVersion: 1, events: [pair] }).watchId, watchId);
 });
 
 

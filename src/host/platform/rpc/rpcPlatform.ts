@@ -2,6 +2,7 @@ import { waitForUser } from '../../requestContext.js';
 import { randomUUID } from 'node:crypto';
 import { registerRpcFileWatcher } from './rpcFileWatcher.js';
 import { pathWatchListener } from './pathWatchListener.js';
+import { validateWatchId } from './fileWatchValidation.js';
 import { exactFileWatchMatcher } from '../exactFileWatchMatcher.js';
 import type { ExactFileWatchEvent, ExactFileWatchRequest, ExactFileWatchListener } from '../fileWatchRegistration.js';
 import { fileWatchMatcher, type FileWatchFilter, type FileWatcher } from '../fileWatchFilter.js';
@@ -309,7 +310,7 @@ export class RpcPlatform implements HostPlatform {
     update: (paths: readonly string[], replace: boolean) => void = () => undefined,
     replaceExact?: (request: ExactFileWatchRequest) => void): FileWatcher {
     if (this.disposed) return { ready: Promise.resolve({ ready: false, reason: 'disposed' }), dispose() {} };
-    const watchId = this.nextId++;
+    const watchId = validateWatchId(this.nextId++);
     this.fileWatches.set(watchId, listener);
     let removed = false;
     const watcher = registerRpcFileWatcher(this.connection, { ...params, watchId, eventVersion: 1 }, () => {

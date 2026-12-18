@@ -12,9 +12,59 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
 
 class FileWatchValidationTest {
+    @Test
+    fun `structured watch IDs are positive safe integers throughout the watch lifetime`() {
+        val pair = ConnectedPair()
+        val host = FakeHost()
+        val errors = LinkedBlockingQueue<Throwable>()
+        val connection = JsonRpcConnection(ByteArrayInputStream(byteArrayOf()), ByteArrayOutputStream()) { _, error ->
+            if (error != null) errors.add(error)
+        }
+        val handlers = FileWatchHandlers(pair.a, host)
+        val local = FileWatchHandlers(connection, host)
+        handlers.register()
+        local.register()
+        val base = testPath("/work/app")
+        val file = testPath("/work/app/package.json")
+        val exact = mapOf("parent" to base, "pattern" to "*", "recursive" to false, "caseSensitivity" to "sensitive",
+            "files" to listOf(file), "structuralPaths" to emptyList<String>())
+        val watch = mapOf("baseDir" to base, "glob" to "*", "eventVersion" to 1, "exact" to exact)
+        val messages = LinkedBlockingQueue<com.google.gson.JsonElement>()
+        pair.b.onNotification("files/didChange") { messages.add(it!!) }
+        pair.start()
+        try {
+            val id = 9007199254740991L
+            pair.b.sendRequest("files/watch", watch + ("watchId" to id)).get(5, TimeUnit.SECONDS)
+            for (invalid in listOf("9007199254740991", 0, -1, 1.5, 9007199254740992L)) {
+                for ((method, params) in listOf("files/watch" to watch, "files/watchExact" to mapOf("exact" to exact))) {
+                    val error = assertThrows(ExecutionException::class.java) {
+                        pair.b.sendRequest(method, params + ("watchId" to invalid)).get(5, TimeUnit.SECONDS)
+                    }
+                    assertEquals(ErrorCodes.INVALID_PARAMS, (error.cause as ResponseError).code)
+                }
+                for ((method, params) in listOf("files/unwatch" to emptyMap(), "files/watchPaths" to mapOf("paths" to emptyList<String>(), "replace" to true))) {
+                    connection.handleBody(JsonRpcConnection.GSON.toJson(mapOf("jsonrpc" to "2.0", "method" to method,
+                        "params" to (params + ("watchId" to invalid)))))
+                    assertEquals(ErrorCodes.INVALID_PARAMS, (errors.poll() as ResponseError).code)
+                }
+            }
+            pair.b.sendRequest("files/watchExact", mapOf("watchId" to id, "exact" to exact)).get(5, TimeUnit.SECONDS)
+            host.fileListeners.single()(FileWatchEvent("change", file))
+            val echoed = messages.poll(5, TimeUnit.SECONDS)!!.asJsonObject["watchId"].asJsonPrimitive
+            assertTrue(echoed.isNumber)
+            assertEquals(id, echoed.asLong)
+        } finally {
+            local.close()
+            connection.close()
+            handlers.close()
+            pair.close()
+        }
+    }
+
     @Test
     fun `malformed cleanup RPCs preserve the existing watch and its evidence`() {
         val pair = ConnectedPair()
