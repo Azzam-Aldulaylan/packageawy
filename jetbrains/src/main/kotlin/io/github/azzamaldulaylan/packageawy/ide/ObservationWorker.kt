@@ -60,7 +60,7 @@ internal class ObservationScheduler(capacity: Int = 4) {
     internal fun retire(session: ObservationWorkers) { waiting.remove(session) }
 }
 
-/** Pending samples replace older samples. Native refresh has its own bounded pending slot. */
+/** Pending samples replace older samples. Refresh and watch preparation each have a bounded pending slot. */
 internal class ObservationWorkers(private val scheduler: ObservationScheduler = sharedScheduler) : Executor, AutoCloseable {
     internal class Task(val command: Runnable, val discarded: () -> Unit)
     internal val pending = linkedMapOf<String, Task>()
@@ -70,6 +70,8 @@ internal class ObservationWorkers(private val scheduler: ObservationScheduler = 
     private var closed = false
 
     override fun execute(command: Runnable) = submit("refresh", command, null)
+
+    fun seed(command: Runnable) = submit("seed", command, null)
 
     fun sample(command: Runnable, discarded: () -> Unit) = submit("sample", command, discarded)
 

@@ -52,8 +52,12 @@ internal class ExactWatchRefresh(
     private val delivery = ExactEventDelivery(work, { revision to entries() }, probe, deliverTo, now, ::failTerminal, deadline, recipients)
     private val timer = schedule(INTERVAL_MS, ::tick)
 
-    fun publish(owner: Any, paths: Set<Path>, version: Long = 0) {
+    fun unseeded(paths: Set<Path>): Set<Path> = paths - baseline.keys
+
+    fun publish(owner: Any, paths: Set<Path>, version: Long = 0, seed: Map<Path, EntrySignature> = emptyMap()) {
         if (closed) return
+        // Retain older signatures so readiness for another watch cannot hide a pending change.
+        baseline = seed + baseline
         identities[owner] = paths.toSet() to version
         changed()
     }
