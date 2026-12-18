@@ -127,8 +127,6 @@ export async function analyzeDependencyUsage(
     overlaps: overlappingFiles,
   });
   const fileCapReached = sourceFiles.length >= maxFiles || coverageFiles.length >= maxFiles;
-  // A truncated discovery cannot prove an unlisted subtree irrelevant.
-  if (fileCapReached) evidenceFiles.discover([projectRoot]);
 
   let scannedSourceFiles = 0;
   const sourceTotal = files.filter((file) => file.source).length;
