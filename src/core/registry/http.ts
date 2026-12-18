@@ -101,7 +101,7 @@ export interface HttpClient {
   post(url: string, body: string, options?: HttpRequestOptions): Promise<HttpResponse>;
 }
 
-/** Plain transports dispatch immediately; queueing wrappers preserve this hook. */
+/** Plain transports dispatch immediately. Queueing wrappers preserve this hook. */
 export function getAtDispatch(
   client: HttpClient, url: string, options: HttpRequestOptions | undefined, onDispatch: () => void
 ): Promise<HttpResponse> {

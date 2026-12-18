@@ -20,7 +20,7 @@ export interface ExactFileWatchRequest {
 export interface ExactFileWatchPlan {
   requests: readonly ExactFileWatchRequest[];
   identities: readonly { path: string; kind: 'lexical' | 'target' | 'symlink' }[];
-  /** Recorder provenance for content events; naming rules belong to each identity's volume. */
+  /** Recorder provenance for content events. Naming rules belong to each identity's volume. */
   inputIdentities?: readonly { input: Pick<ProjectInputDependency, 'path'> & Partial<Pick<ProjectInputDependency, 'reason'>>;
     paths: readonly { path: string; caseSensitivityBySegment: readonly FileSystemCaseSensitivity[] }[] }[];
   complete: boolean;
@@ -30,7 +30,7 @@ export interface ExactFileWatchPlan {
 export interface ExactWatchScope {
   folderPath: string;
   homeDir: string;
-  /** Resolved before planning; may select different policies for different volumes. */
+  /** Resolved before planning. Policies can differ for different volumes. */
   casePolicy: FileSystemCasePolicy;
 }
 

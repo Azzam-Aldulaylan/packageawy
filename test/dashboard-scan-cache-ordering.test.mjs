@@ -164,7 +164,7 @@ test('an aborted newer scan cannot mutate the cache or fence an older live write
   assert.equal(shared.mutations.length, 1);
 });
 
-// C started first; A captured no cache; B validates C before A returns.
+// C started first. A captured no cache. B validates C before A returns.
 test('a healthy 304 after C writes is a barrier against late A', async () => {
   const store = sharedStore(), enteredC = deferred(), enteredA = deferred();
   const releaseC = deferred(), releaseA = deferred();
@@ -190,7 +190,7 @@ test('a healthy 304 after C writes is a barrier against late A', async () => {
 for (const status of [200, 304]) {
   test(`deferred A invocation after B completes: ${status} wins and fences an intermediate request`, async () => {
     const store = sharedStore(), queue = deferred(), entered = deferred(), release = deferred();
-    // A's scan scope exists first; invocation is deferred (real queue coverage lives in registry-cache-dispatch-ordering).
+    // A's scan scope exists first. The invocation is deferred. The registry cache dispatch tests cover queueing.
     const a = scanResources(client(async () => status === 304 ? notModified : response('1.0.3')), store);
     const queuedA = (async () => {
       await queue.promise;
@@ -297,7 +297,7 @@ test('late corrupt 304 cannot delete an entry whose stamp changed on revalidatio
   }), store, registry, 'clean-pkg');
   await entered.promise;
   await fetchLatest(client(async () => notModified), store, registry, 'clean-pkg');
-  // Simulate legacy corruption on the same entry; reference identity alone is insufficient.
+  // Simulate legacy corruption on the same entry. Reference identity alone is insufficient.
   entry.body = '{';
   release.resolve(); await assert.rejects(late, /recovery fails/);
   assert.equal(store.get(latestKey), entry, 'newer validation owns this same object');

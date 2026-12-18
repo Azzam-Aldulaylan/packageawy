@@ -48,7 +48,7 @@ export function projectInputs(project: object): readonly ProjectInputDependency[
 }
 
 export async function recordProjectInputs<T extends object>(work: () => Promise<T>): Promise<T> {
-  // Each invocation owns its subtree; parent recorders still aggregate all children.
+  // Each invocation owns its subtree. Parent recorders still aggregate all children.
   const recorder = new ProjectInputRecorder(active.getStore());
   return recorder.run(async () => {
     const result = await work();

@@ -4,7 +4,7 @@ import io.github.azzamaldulaylan.packageawy.files.FileWatchRegistration
 import java.nio.file.Path
 import java.util.concurrent.CancellationException
 
-/** Refresh may perform IO; only validation and child loading belong in the read action. */
+/** Refresh may perform IO. Only validation and child loading belong in the read action. */
 internal fun <T : Any> prepareWatchDirectories(
     registration: FileWatchRegistration,
     directories: List<Path>,
