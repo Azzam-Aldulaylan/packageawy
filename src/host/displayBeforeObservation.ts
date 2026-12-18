@@ -84,7 +84,7 @@ export function displayBeforeObservation(options: {
       if (options.failed !== undefined) return options.failed(error);
       throw error;
     });
-    // Entry points join this owner after their early scan; observe a rejection immediately as well.
+    // Entry points join this owner after their early scan. Observe a rejection immediately as well.
     if (options.observation.readSettled === readSettled) options.observation.displaySettled = displaySettled;
     void displaySettled.catch(rejectRead);
   });

@@ -15,7 +15,7 @@ function mark(entry: OrderedResponse, sequence: bigint): void {
 
 /** Capture the conditional representation, then stamp via dispatch at transport start.
  * Freshest dispatched successful request wins against a live cache entry.
- * Eviction/deletion intentionally forgets ordering; no tombstones accumulate.
+ * Eviction or deletion forgets the order without keeping a tombstone.
  */
 export function prepareCacheRequest(store: EtagStore, key?: string): {
   cached: CachedResponse | undefined;

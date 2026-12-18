@@ -1441,7 +1441,7 @@ export class DashboardPanel {
     }
     if (controller === undefined) return { status: 'superseded' };
     const displaySettled = this.observation.displaySettled;
-    // Same-project reloads retain stale rows; switches start a fresh table.
+    // Same-project reloads retain stale rows. Project switches start a fresh table.
     const scanOutcome = sameProjectReload
       ? await controller.refreshInBackground(this.sink, 'structural', options.strict)
       : await controller.handleRefresh(this.sink, options.strict);

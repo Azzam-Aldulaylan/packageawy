@@ -356,7 +356,7 @@ export class DashboardController {
    * Applies a fresh disk snapshot and re-derives declared dependencies, keeping
    * the fetch and cache machinery. Early display and final observation use the
    * same ownership check: capture the target root's read generation before disk
-   * reads. Only a newer read or watcher event can supersede it; scans invalidate
+   * reads. Only a newer read or watcher event can supersede it. Scans invalidate
    * derived rows without superseding disk inputs.
    */
   updateProjectSnapshot(snapshot: ProjectSnapshot, generationAtReadStart: number): ProjectSnapshotUpdateResult {

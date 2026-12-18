@@ -4,7 +4,7 @@ import { exactFileWatchMatcher, type ExactFileWatchEvent } from './platform/exac
 import { exactWatchPathKey } from './platform/exactFileWatchIdentity.js';
 import type { ProjectInputDependency } from './projectInputDependencies.js';
 
-/** false rejects; undefined accepts without known provenance and requires conservative eviction. */
+/** A false result rejects the event. An undefined result accepts it without known provenance and requires conservative eviction. */
 export type MatchedWatchInput = Pick<ProjectInputDependency, 'path' | 'reason'>;
 export type ExactWatchInputMatch = (event: ExactFileWatchEvent) => false | readonly MatchedWatchInput[] | undefined;
 
