@@ -189,3 +189,29 @@ test('continuous excluded output cannot cancel an in-flight visible usage check'
   assert.equal(s.result()?.attemptId, 'noisy');
   assert.equal(s.posted.slice(s.start).filter(m => m.status === 'usage-error').length, 0);
 });
+
+test('excluded build churn stays quiet above the usage file cap', async t => {
+  const s = await fixture(t);
+  const projectRoot = path.join(s.root, 'a');
+  const discovered = [path.join(projectRoot, 'initial.ts'), ...Array.from({ length: 6000 },
+    (_, index) => path.join(projectRoot, `source-${index}.ts`))];
+  const find = s.platform.findFiles;
+  s.platform.findFiles = search => search.include.startsWith('**/*.{js')
+    ? Promise.resolve(discovered.slice(0, search.maxResults)) : find(search);
+
+  await s.current.usageCoordinator.handleWhereUsed({ package: 'clean-pkg', sessionId: 'manage', attemptId: 'capped' }, true);
+  assert.equal(s.result()?.analysis.result.truncated, true);
+  const watcher = s.watchers.findLast(w => !w.disposed && w.glob === USAGE_FILE_WATCH_GLOB);
+  const generation = s.current.projectCompatibilitySourceGeneration;
+  const dist = path.join(projectRoot, 'dist');
+  await mkdir(dist);
+  for (let index = 0; index < 15; index++) {
+    const file = path.join(dist, `bundle-${index}.js`);
+    await writeFile(file, 'export {};');
+    watcher.listener(file);
+  }
+  assert.equal(s.current.projectCompatibilitySourceGeneration, generation);
+  assert.equal(s.latest(), undefined);
+  watcher.listener(discovered[0]);
+  assert.ok(s.latest());
+});
