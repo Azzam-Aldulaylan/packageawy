@@ -22,9 +22,9 @@ import type { ProjectInputReason } from './projectInputDependencies.js';
 import { readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import * as path from 'node:path';
+import { parse as parseIni } from 'ini';
 
-import { resolvePeerResolutionPolicy, resolveRegistry } from '../core/registry/npmrc.js';
-import type { PeerResolutionPolicy } from '../core/registry/npmrc.js';
+import { resolvePeerResolutionPolicy, resolveRegistry, type PeerResolutionPolicy, type ResolveOptions } from '../core/registry/npmrc.js';
 import { parseManifest } from '../core/manifest/parse.js';
 import type { PerformanceRecorder } from '../core/performance/measurement.js';
 import { NOOP_PERFORMANCE_RECORDER } from '../core/performance/measurement.js';
@@ -186,6 +186,12 @@ async function resolveRegistryConfiguration(
   const configured = platform.getSetting<boolean>('registry.useProjectNpmrc', true);
   const allowProjectNpmrc = configured && platform.isWorkspaceTrusted();
 
+  const resolveOptions = await readNpmrcLayers(projectRoot, lockfileRoot, allowProjectNpmrc, strict);
+  const { registry } = resolveRegistry(resolveOptions);
+  return { registry, peerPolicy: resolvePeerResolutionPolicy(resolveOptions) };
+}
+
+async function readNpmrcLayers(projectRoot: string, lockfileRoot: string, allowProjectNpmrc: boolean, strict: boolean): Promise<ResolveOptions> {
   const projectNpmrc = allowProjectNpmrc
     ? await readIfExists(path.join(projectRoot, '.npmrc'), strict)
     : undefined;
@@ -197,14 +203,33 @@ async function resolveRegistryConfiguration(
       : undefined;
   const userNpmrc = await readIfExists(path.join(homedir(), '.npmrc'), strict);
 
-  const resolveOptions = {
+  return {
     allowProjectNpmrc,
     ...(projectNpmrc === undefined ? {} : { projectNpmrc }),
     ...(workspaceRootNpmrc === undefined ? {} : { workspaceRootNpmrc }),
     ...(userNpmrc === undefined ? {} : { userNpmrc }),
   };
-  const { registry } = resolveRegistry(resolveOptions);
-  return { registry, peerPolicy: resolvePeerResolutionPolicy(resolveOptions) };
+}
+
+export async function readInstallPeerPolicy(projectRoot: string, lockfileRoot: string, manager: 'npm' | 'pnpm'): Promise<{
+  legacy: boolean;
+  strict: boolean;
+  autoInstallPeers?: boolean;
+}> {
+  // npm uses the workspace root's .npmrc. pnpm also loads the member's .npmrc.
+  const configRoot = manager === 'npm' ? lockfileRoot : projectRoot;
+  const { projectNpmrc, workspaceRootNpmrc, userNpmrc } = await readNpmrcLayers(configRoot, lockfileRoot, true, true);
+  const layers = [projectNpmrc, workspaceRootNpmrc, userNpmrc]
+    .flatMap(text => text === undefined ? [] : [parseIni(text) as Record<string, unknown>]);
+  const enabled = (key: string, defaultValue = false): boolean => {
+    const value = layers.find(layer => Object.hasOwn(layer, key))?.[key];
+    return value === undefined ? defaultValue : value === true || value === '';
+  };
+  if (manager === 'pnpm') {
+    return { legacy: false, strict: enabled('strict-peer-dependencies'), autoInstallPeers: enabled('auto-install-peers', true) };
+  }
+  const legacy = enabled('legacy-peer-deps');
+  return { legacy, strict: !legacy && enabled('strict-peer-deps') };
 }
 
 /**

@@ -18,7 +18,8 @@ export function installInputsChangedMessage(
   const changed = transaction.installInputChange?.git === 'branch' ? `The Git branch changed ${timing}.`
     : transaction.installInputChange?.git === 'head' ? `The Git commit changed ${timing}.`
       : transaction.installInputChange?.git === 'checkout' ? `The Git checkout changed ${timing}.`
-      : shown.length === 0 ? `Project files changed ${timing}.`
+      : shown.length === 0 ? transaction.installInputChange?.peerPolicy === true
+        ? `Peer dependency settings changed ${timing}.` : `Project files changed ${timing}.`
         : `${shown.join(', ')}${extra > 0 ? ` and ${extra} more file${extra === 1 ? '' : 's'}` : ''} changed ${timing}.`;
   const backup = 'The backup was kept.';
   if (transaction.install.status !== 'succeeded') {

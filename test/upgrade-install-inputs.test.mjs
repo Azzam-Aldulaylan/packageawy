@@ -1,19 +1,24 @@
 import assert from 'node:assert/strict';
-import io, { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import io, { appendFile, mkdir, mkdtemp, readFile, rm, stat, symlink, truncate, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { OBSERVATION_ACTION_WAIT_MS } from '../out/host/dashboardObservation.js';
 import { readInstallWorkspaceFingerprint, readPnpmWorkspaceLayout } from '../out/host/pnpmWorkspaceLayout.js';
+import { JsonRpcConnection } from '../out/host/platform/rpc/jsonRpc.js';
+import { RpcPlatform } from '../out/host/platform/rpc/rpcPlatform.js';
 import { collectProjectCompatibilityEvidence } from '../out/host/projectCompatibility/projectEvidenceCollector.js';
 import { canonicalProjectRoot, ProjectMutationLocks } from '../out/host/projectMutationLock.js';
 import { inspectRecovery } from '../out/host/recovery/inspection.js';
 import { RecoveryJournal } from '../out/host/recovery/journal.js';
 import { choices } from './helpers/recovery.mjs';
 import { appHarness } from './helpers/app-harness.mjs';
-import { deferred, panel } from './helpers/dashboard-startup.mjs';
+import { deferred, panel, until } from './helpers/dashboard-startup.mjs';
 import { makeCoordinator } from './helpers/removal-project.mjs';
+import { init } from './helpers/rpc-client.mjs';
 import { withoutFsync } from './helpers/without-fsync.mjs';
 
 withoutFsync();
@@ -25,53 +30,63 @@ const savedFiles = 'Select Start recovery on the dashboard to review the saved d
 const eligibility = { packageName: 'clean-pkg', currentVersion: '1.0.0', targetVersion: '1.0.1', classification: 'prod' };
 const memberManifest = range => JSON.stringify({ name: 'a', dependencies: { 'clean-pkg': range }, scripts: { test: 'node test.js', build: 'node build.js' } });
 const siblingManifest = version => JSON.stringify({ name: 'b', dependencies: { 'is-number': version } });
+const oversizedSibling = `${siblingManifest('7.0.0')}${' '.repeat(1024 * 1024)}`;
 const workspaceYaml = 'packages:\n  - "*"\n';
 
-function lockfile(manager, specifier, version) {
+function lockfile(manager, specifier, version, { a, b, workspaces }) {
   if (manager === 'pnpm') {
     return JSON.stringify({ lockfileVersion: '9.0', importers: {
-      '.': {}, a: { dependencies: { 'clean-pkg': { specifier, version } } },
-      b: { dependencies: { 'is-number': { specifier: '6.0.0', version: '6.0.0' } } },
+      '.': {}, [a]: { dependencies: { 'clean-pkg': { specifier, version } } },
+      [b]: { dependencies: { 'is-number': { specifier: '6.0.0', version: '6.0.0' } } },
     }, packages: { [`clean-pkg@${version}`]: {}, 'is-number@6.0.0': {} },
     snapshots: { [`clean-pkg@${version}`]: {}, 'is-number@6.0.0': {} } });
   }
+  const upgraded = JSON.parse(memberManifest(specifier));
   return JSON.stringify({ lockfileVersion: 3, packages: {
-    '': { name: 'workspace', workspaces: ['*'] },
-    a: JSON.parse(memberManifest(specifier)), b: JSON.parse(siblingManifest('6.0.0')),
-    'node_modules/a': { resolved: 'a', link: true }, 'node_modules/b': { resolved: 'b', link: true },
+    '': { ...(a === '.' ? upgraded : {}), name: 'workspace', workspaces },
+    ...(a === '.' ? {} : { [a]: upgraded, 'node_modules/a': { resolved: a, link: true } }),
+    [b]: JSON.parse(siblingManifest('6.0.0')), 'node_modules/b': { resolved: b, link: true },
     'node_modules/clean-pkg': { version }, 'node_modules/is-number': { version: '6.0.0' },
   } });
 }
 
 async function heldUpgrade(t, {
   manager = 'pnpm', hold = 'install', verify = false, useGit = false, remediation = false,
-  siblingFormat = 'json', configureCoordinator, writeInstallLock = true, start = true,
+  siblingFormat = 'json', siblingText = siblingManifest('6.0.0'), workspaceNpmrc,
+  configureCoordinator, writeInstallLock = true, start = true, memberParent = '', prepareWorkspace,
+  rootWorkspacePattern, onInstall,
 } = {}) {
+  const a = rootWorkspacePattern === undefined ? path.posix.join(memberParent, 'a') : '.';
+  const b = path.posix.join(memberParent, 'b');
+  const workspaces = [rootWorkspacePattern ?? path.posix.join(memberParent, '*')];
+  const workspace = { a, b, workspaces };
   const held = deferred(), release = deferred();
   let headChanged;
   const logs = [];
-  const s = await panel(t, { projects: ['a', 'b'], early: false, configurePlatform(platform) {
+  const s = await panel(t, { projects: [a, b], target: a, early: false, configurePlatform(platform) {
     platform.log = line => logs.push(line);
     platform.watchGitHead = async (_project, listener) => {
       headChanged = listener;
       return { dispose() {} };
     };
   } });
-  const manifestPath = path.join(s.root, 'a/package.json');
-  const siblingPath = path.join(s.root, `b/package.${siblingFormat}`);
+  const manifestPath = path.join(s.root, a, 'package.json');
+  const siblingPath = path.join(s.root, b, `package.${siblingFormat}`);
   const workspacePath = path.join(s.root, 'pnpm-workspace.yaml');
   const lockfilePath = path.join(s.root, manager === 'pnpm' ? 'pnpm-lock.yaml' : 'package-lock.json');
-  const beforeLock = lockfile(manager, '^1.0.0', '1.0.0');
-  const exactLock = lockfile(manager, '1.0.1', '1.0.1');
-  const styledLock = lockfile(manager, '^1.0.1', '1.0.1');
-  await writeFile(path.join(s.root, 'package.json'), JSON.stringify({ name: 'workspace', private: true,
-    ...(manager === 'npm' ? { workspaces: ['*'] } : { packageManager: 'pnpm@10.0.0' }) }));
-  for (const dir of ['a', 'b']) await rm(path.join(s.root, dir, 'package-lock.json'));
-  await writeFile(manifestPath, memberManifest('^1.0.0'));
-  if (siblingFormat !== 'json') await rm(path.join(s.root, 'b/package.json'));
-  await writeFile(siblingPath, siblingManifest('6.0.0'));
+  const beforeLock = lockfile(manager, '^1.0.0', '1.0.0', workspace);
+  const exactLock = lockfile(manager, '1.0.1', '1.0.1', workspace);
+  const styledLock = lockfile(manager, '^1.0.1', '1.0.1', workspace);
+  await writeFile(path.join(s.root, 'package.json'), JSON.stringify({
+    ...(a === '.' ? JSON.parse(memberManifest('^1.0.0')) : {}), name: 'workspace', private: true,
+    ...(manager === 'npm' ? { workspaces } : { packageManager: 'pnpm@10.0.0' }) }));
+  for (const dir of [a, b]) await rm(path.join(s.root, dir, 'package-lock.json'));
+  if (a !== '.') await writeFile(manifestPath, memberManifest('^1.0.0'));
+  if (siblingFormat !== 'json') await rm(path.join(s.root, b, 'package.json'));
+  await writeFile(siblingPath, siblingText);
   await writeFile(lockfilePath, beforeLock);
-  if (manager === 'pnpm') await writeFile(workspacePath, workspaceYaml);
+  if (workspaceNpmrc !== undefined) await writeFile(path.join(s.root, '.npmrc'), workspaceNpmrc);
+  if (manager === 'pnpm') await writeFile(workspacePath, `packages:\n  - "${workspaces[0]}"\n`);
   const headPath = path.join(s.root, '.git/HEAD');
   if (useGit) {
     await mkdir(path.dirname(headPath));
@@ -82,19 +97,20 @@ async function heldUpgrade(t, {
   if (useGit === 'nested') {
     const gitDir = path.join(s.root, '.git/modules/a');
     await mkdir(gitDir, { recursive: true });
-    await writeFile(path.join(s.root, 'a/.git'), 'gitdir: ../.git/modules/a\n');
+    await writeFile(path.join(s.root, a, '.git'), `gitdir: ${path.relative(path.join(s.root, a), gitDir)}\n`);
     await writeFile(path.join(gitDir, 'HEAD'), 'c'.repeat(40));
     await writeFile(headPath, 'ref: refs/heads/main\n');
   }
 
+  await prepareWorkspace?.(s.root);
   s.gate.resolve();
   await s.ready();
   const controller = s.current.controller;
   const snapshot = { root: controller.root, ...controller.upgradeSource };
-  assert.equal(snapshot.importerId, 'a');
+  assert.equal(snapshot.importerId, a);
   assert.equal(snapshot.lockfilePath, lockfilePath);
   const layout = manager === 'pnpm' ? await readPnpmWorkspaceLayout({
-    lockfileRoot: s.root, importerId: 'a', manifestText: snapshot.manifestText,
+    lockfileRoot: s.root, importerId: a, manifestText: snapshot.manifestText,
   }) : undefined;
   const coordinator = s.current.upgradeCoordinator;
   if (start) controller.validateBulkUpgradeRequest = () => ({ ok: true, upgrades: [eligibility] });
@@ -122,6 +138,7 @@ async function heldUpgrade(t, {
       exitCode = await release.promise;
     }
     if (command === 'install') {
+      await onInstall?.(s.root, request);
       await mkdir(path.join(s.root, 'node_modules/clean-pkg'), { recursive: true });
       await writeFile(path.join(s.root, 'node_modules/clean-pkg/package.json'), '{"version":"1.0.1"}');
       if (writeInstallLock) await writeFile(lockfilePath, exactLock);
@@ -164,6 +181,7 @@ function interceptJournalSwap(t, intercept) {
 for (const [name, changed, change, setup] of [
   ['pnpm sibling manifest', 'b/package.json', f => writeFile(f.siblingPath, siblingManifest('7.0.0')), {}],
   ['npm sibling manifest', 'b/package.json', f => writeFile(f.siblingPath, siblingManifest('7.0.0')), { manager: 'npm' }],
+  ['sibling manifest that grows beyond the review limit', 'b/package.json', f => writeFile(f.siblingPath, oversizedSibling), { manager: 'npm' }],
   ['sibling package.yaml', 'b/package.yaml', f => writeFile(f.siblingPath, 'name: b\ndependencies:\n  is-number: 7.0.0\n'), { siblingFormat: 'yaml' }],
   ['sibling package.json5', 'b/package.json5', f => writeFile(f.siblingPath, "{name: 'b', dependencies: {'is-number': '7.0.0'}}"), { siblingFormat: 'json5' }],
   ['root pnpmfile', '.pnpmfile.cjs', f => writeFile(path.join(f.root, '.pnpmfile.cjs'), 'module.exports = {};'), {}],
@@ -196,6 +214,218 @@ for (const [name, changed, change, setup] of [
   assert.deepEqual(await readFile(f.manifestPath), manifest);
   assert.equal(await readFile(f.lockfilePath, 'utf8'), setup.hold === undefined ? f.exactLock : f.styledLock);
   assert.equal(f.coordinator.reservation.held.journal.data.outcome, 'rollback-incomplete');
+});
+
+for (const [manager, policy] of [
+  ['npm', 'legacy-peer-deps'],
+  ['npm', 'strict-peer-deps'],
+  ['pnpm', 'strict-peer-dependencies'],
+]) test(`${manager} stops before range restyling when ${policy} changes`, async t => {
+  const defaults = 'legacy-peer-deps=false\nstrict-peer-deps=false\nstrict-peer-dependencies=false\n';
+  const f = await heldUpgrade(t, { manager, workspaceNpmrc: defaults });
+  const configPath = path.join(f.root, manager === 'pnpm' ? 'a/.npmrc' : '.npmrc');
+  await writeFile(configPath, defaults.replace(`${policy}=false`, `${policy}=true # changed`));
+  const result = await f.finish();
+  assert.equal(result?.application, 'unconfirmed');
+  assert.equal(result.rollbackMessage, reconciliationMessage('Peer dependency settings changed during the install.', manager));
+  assert.equal(result.undoId, undefined);
+  assert.deepEqual(f.commands, ['install']);
+  assert.equal(await readFile(f.lockfilePath, 'utf8'), f.exactLock);
+  assert.equal(f.coordinator.reservation.held.journal.data.outcome, 'rollback-incomplete');
+});
+
+test('npm keeps the upgrade when legacy peer resolution masks a strict peer edit', async t => {
+  const f = await heldUpgrade(t, { manager: 'npm', workspaceNpmrc: 'legacy-peer-deps=true\nstrict-peer-deps=false\n' });
+  await writeFile(path.join(f.root, '.npmrc'), 'legacy-peer-deps=true\nstrict-peer-deps=true\n');
+  const result = await f.finish();
+  assert.equal(result?.application, 'applied');
+  assert.ok(result.undoId);
+  assert.deepEqual(f.commands, ['install', 'restyle']);
+});
+
+for (const name of ['b', 'c']) test(`an oversized sibling does not hide an edit to ${name}/package.json`, async t => {
+  const siblingText = `${siblingManifest('6.0.0')}${' '.repeat(17 * 1024 * 1024)}`;
+  const f = await heldUpgrade(t, { siblingText, async prepareWorkspace(root) {
+    await mkdir(path.join(root, 'c'));
+    await writeFile(path.join(root, 'c/package.json'), '{"name":"c"}');
+  } });
+  const relative = `${name}/package.json`;
+  const updated = name === 'b' ? `${siblingText.slice(0, -1)}\t` : '{"name":"c","version":"1.0.1"}';
+  await writeFile(path.join(f.root, relative), updated);
+  const result = await f.finish();
+  assert.equal(result?.application, 'unconfirmed');
+  assert.equal(result.rollbackMessage, reconciliationMessage(`${relative} changed during the install.`));
+  assert.equal(result.undoId, undefined);
+  assert.deepEqual(f.commands, ['install']);
+});
+
+for (const name of ['workspace', '1234']) test(`pnpm install fingerprint follows case variants in a root named ${name}`, async t => {
+  const parent = await mkdtemp(path.join(tmpdir(), 'packageawy-workspace-'));
+  t.after(() => rm(parent, { recursive: true, force: true }));
+  const root = path.join(parent, name);
+  await mkdir(path.join(root, 'packages/app'), { recursive: true });
+  await writeFile(path.join(root, 'pnpm-workspace.yaml'), 'packages: ["PACKAGES/*"]\n');
+  const relative = 'packages/app/package.json';
+  await writeFile(path.join(root, relative), siblingManifest('6.0.0'));
+  const fingerprint = () => readInstallWorkspaceFingerprint(
+    { root, packageManager: 'pnpm', workspaceMember: false, importerId: '.' }, '{}'
+  );
+  const before = await fingerprint();
+  assert.ok(before.files.has(relative));
+  await writeFile(path.join(root, relative), siblingManifest('7.0.0'));
+  assert.notEqual((await fingerprint()).digest, before.digest);
+});
+
+for (const { parent, alias, patterns, caseSensitive } of [
+  { parent: 'PACKAGES', alias: 'packages', patterns: ['PACKAGES/*'], caseSensitive: true },
+  { parent: 'packages', alias: 'alias', patterns: ['alias/*', 'packages/*'], caseSensitive: false },
+]) test(`pnpm detects edits in ${parent}/app with a directory link named ${alias}`, async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'packageawy-workspace-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const member = path.join(root, parent, 'app');
+  await mkdir(member, { recursive: true });
+  const link = path.join(root, alias);
+  if (caseSensitive && await stat(link).then(() => true, error => {
+    if (error.code !== 'ENOENT') throw error;
+    return false;
+  })) return t.skip('This volume is case-insensitive');
+  await symlink(member, link, 'junction');
+  await writeFile(path.join(root, 'pnpm-workspace.yaml'), JSON.stringify({ packages: patterns }));
+  const relative = `${parent}/app/package.json`;
+  const manifestPath = path.join(root, relative);
+  await writeFile(manifestPath, siblingManifest('6.0.0'));
+  const fingerprint = () => readInstallWorkspaceFingerprint(
+    { root, packageManager: 'pnpm', workspaceMember: false, importerId: '.' }, '{}'
+  );
+  const before = await fingerprint();
+  assert.ok(before.files.has(relative));
+  await writeFile(manifestPath, siblingManifest('7.0.0'));
+  assert.notEqual((await fingerprint()).digest, before.digest);
+});
+
+test('npm walks past 5000 directory reads only with supported patterns', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'packageawy-workspace-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const packages = path.join(root, 'packages');
+  await mkdir(packages);
+  for (let index = 0; index < 4999; index += 100) {
+    await Promise.all(Array.from({ length: Math.min(100, 4999 - index) }, (_, offset) =>
+      mkdir(path.join(packages, String(index + offset).padStart(4, '0')))
+    ));
+  }
+  const last = 'packages/4997/package.json';
+  const later = 'packages/4998/package.json';
+  await writeFile(path.join(root, last), '{}');
+  await writeFile(path.join(root, later), '{}');
+  const fingerprint = pattern => readInstallWorkspaceFingerprint(
+    { root, packageManager: 'npm', workspaceMember: false, importerId: '.' }, JSON.stringify({ workspaces: [pattern] })
+  );
+  const fallback = await fingerprint('packages/[0-9]*');
+  assert.ok(fallback.files.has(last));
+  assert.ok(!fallback.files.has(later));
+  assert.ok((await fingerprint('./packages/*')).files.has(later));
+});
+
+test('npm captures both case variants when both directory names exist', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'packageawy-workspace-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(path.join(root, 'PACKAGES'));
+  const caseInsensitive = await stat(path.join(root, 'packages')).then(() => true, error => {
+    if (error.code !== 'ENOENT') throw error;
+    return false;
+  });
+  if (caseInsensitive) return t.skip('This volume is case-insensitive');
+  for (let index = 0; index < 1000; index++) {
+    const directory = path.join(root, 'PACKAGES', String(index).padStart(4, '0'));
+    await mkdir(directory);
+    await writeFile(path.join(directory, 'package.json'), siblingManifest('6.0.0'));
+  }
+  const lastMember = 'PACKAGES/0999/package.json';
+  const fingerprint = () => readInstallWorkspaceFingerprint(
+    { root, packageManager: 'npm', workspaceMember: false, importerId: '.' }, '{"workspaces":["PACKAGES/*"]}'
+  );
+  const before = await fingerprint();
+  assert.equal(before.files.size, 1000);
+  await mkdir(path.join(root, 'packages/artifact'), { recursive: true });
+  await writeFile(path.join(root, 'packages/artifact/package.json'), '{}');
+  const after = await fingerprint();
+  assert.ok(after.files.has('packages/artifact/package.json'));
+  assert.equal(after.files.size, before.files.size + 1);
+  assert.equal(after.files.get(lastMember), before.files.get(lastMember));
+  await writeFile(path.join(root, lastMember), siblingManifest('7.0.0'));
+  assert.notEqual((await fingerprint()).files.get(lastMember), after.files.get(lastMember));
+});
+
+test('pnpm captures 10000 existing manifests when root manifest files are absent', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'packageawy-workspace-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const packages = path.join(root, 'packages');
+  await mkdir(packages);
+  await writeFile(path.join(root, 'pnpm-workspace.yaml'), 'packages: ["packages/*"]\n');
+  await writeFile(path.join(root, 'package.json'), '{}');
+  for (let index = 0; index < 3333; index += 50) {
+    await Promise.all(Array.from({ length: Math.min(50, 3333 - index) }, async (_, offset) => {
+      const dir = path.join(packages, String(index + offset).padStart(4, '0'));
+      await mkdir(dir);
+      await Promise.all(['package.json', 'package.json5', 'package.yaml'].map(name => writeFile(path.join(dir, name), '{}')));
+    }));
+  }
+  for (const name of ['last', 'later']) {
+    const dir = path.join(packages, name);
+    await mkdir(dir);
+    await writeFile(path.join(dir, 'package.json'), '{}');
+  }
+  const fingerprint = await readInstallWorkspaceFingerprint(
+    { root, packageManager: 'pnpm', workspaceMember: false, importerId: '.' }, '{}'
+  );
+  assert.equal(fingerprint.files.size, 10001);
+  assert.ok(fingerprint.files.has('packages/last/package.json'));
+  assert.ok(!fingerprint.files.has('packages/later/package.json'));
+});
+
+for (const configured of [true, undefined]) test(`pnpm stops before range restyling when ${configured === undefined ? 'default' : 'explicit'} automatic peer installation is disabled`, async t => {
+  const f = await heldUpgrade(t, { workspaceNpmrc: configured === undefined ? '' : 'auto-install-peers=true\n' });
+  await writeFile(path.join(f.root, 'a/.npmrc'), 'auto-install-peers=false\n');
+  const result = await f.finish();
+  assert.equal(result?.application, 'unconfirmed');
+  assert.equal(result.rollbackMessage, reconciliationMessage('Peer dependency settings changed during the install.'));
+  assert.equal(result.undoId, undefined);
+  assert.deepEqual(f.commands, ['install']);
+  assert.equal(await readFile(f.lockfilePath, 'utf8'), f.exactLock);
+});
+
+test('a missing release reply frees the project lock and requests a fresh observation', async t => {
+  const f = await heldUpgrade(t, { hold: 'refresh' });
+  const input = new PassThrough(), output = new PassThrough();
+  const connection = new JsonRpcConnection(input, output), peer = new JsonRpcConnection(output, input);
+  const requested = deferred(), cancelled = deferred(), retry = deferred();
+  peer.onRequest('files/releaseObservation', (_params, token) => {
+    token.onCancellationRequested(cancelled.resolve);
+    requested.resolve();
+    return new Promise(() => {});
+  });
+  peer.onNotification('files/retryObservation', retry.resolve);
+  connection.listen(); peer.listen();
+  const rpc = new RpcPlatform(connection, init());
+  t.after(() => { rpc.dispose(); connection.close(); peer.close(); });
+  f.current.observation.subscribe(rpc);
+  peer.sendNotification('files/observationPending', { pending: true, generation: 7, terminal: true });
+  const finishing = f.finish();
+  await Promise.race([requested.promise, finishing.then(() => assert.fail('The final read must request release'))]);
+  assert.equal(f.current.observation.pending, true);
+  assert.equal(f.coordinator.reservation.isMutationBusy, true);
+  const result = await finishing;
+  await retry.promise;
+  assert.equal(result?.install, 'succeeded');
+  assert.equal(f.current.observation.pending, true);
+  assert.equal(f.controller.isEligible(), false);
+  assert.equal(f.coordinator.reservation.held, undefined);
+  assert.equal(f.coordinator.reservation.locks.holderOf(canonicalProjectRoot(f.root)), undefined);
+  peer.sendNotification('files/observationPending', { pending: true, generation: 8 });
+  peer.sendNotification('files/observationPending', { pending: false, generation: 8 });
+  await cancelled.promise;
+  assert.equal(connection.pending.size, 0);
+  await until(() => !f.current.observation.pending && f.controller.isEligible());
 });
 
 for (const sourceChanged of [false, true]) test(`confirm during structural refresh with ${sourceChanged ? 'edited' : 'identical'} inputs`, async t => {
@@ -358,7 +588,80 @@ test('ordinary upgrade keeps version ranges and Undo after byte-identical saves 
   assert.equal(await readFile(f.lockfilePath, 'utf8'), f.styledLock);
 });
 
+test('npm upgrade finishes with Undo when prepare rewrites a generated manifest under a workspace member', async t => {
+  const generated = 'packages/a/dist/package.json';
+  const f = await heldUpgrade(t, {
+    manager: 'npm',
+    memberParent: 'packages',
+    rootWorkspacePattern: './packages/*',
+    async prepareWorkspace(root) {
+      const manifestPath = path.join(root, 'package.json');
+      const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+      manifest.scripts.prepare = 'node prepare.cjs';
+      await writeFile(manifestPath, JSON.stringify(manifest));
+      await mkdir(path.join(root, 'packages/a/dist'), { recursive: true });
+      await writeFile(path.join(root, 'packages/a/package.json'), '{"name":"a"}');
+      await writeFile(path.join(root, generated), '{"name":"old-output"}');
+      await writeFile(path.join(root, 'prepare.cjs'),
+        `require('node:fs').writeFileSync('${generated}', '{"name":"new-output"}')\n`);
+    },
+    configureCoordinator(coordinator) {
+      coordinator.analysis.ignoreScripts = false;
+    },
+    onInstall(root, request) {
+      assert.ok(!request.args.includes('--ignore-scripts'));
+      const npm = process.env.npm_execpath;
+      execFileSync(process.execPath, npm === undefined ? ['prepare.cjs'] : [npm, 'run', 'prepare'], { cwd: root });
+    },
+  });
+  const result = await f.finish();
+  assert.equal(result?.application, 'applied');
+  assert.ok(result.undoId);
+  assert.deepEqual(f.commands, ['install', 'restyle']);
+  assert.equal(await readFile(path.join(f.root, generated), 'utf8'), '{"name":"new-output"}');
+  assert.equal(JSON.parse(await readFile(f.manifestPath, 'utf8')).dependencies['clean-pkg'], '^1.0.1');
+});
+
 for (const manager of ['pnpm', 'npm']) {
+  test(`${manager} upgrade finishes with Undo when a sibling manifest is already oversized`, async t => {
+    const siblingText = `${siblingManifest('6.0.0')}${' '.repeat(1024 * 1024)}`;
+    const f = await heldUpgrade(t, { manager, siblingText });
+    const result = await f.finish();
+    assert.equal(result?.application, 'applied');
+    assert.ok(result.undoId);
+    assert.deepEqual(f.commands, ['install', 'restyle']);
+    assert.equal(await readFile(f.siblingPath, 'utf8'), siblingText);
+  });
+
+  test(`${manager} upgrade finishes with Undo with 6000 unrelated source directories`, async t => {
+    const f = await heldUpgrade(t, { manager, memberParent: 'packages', async prepareWorkspace(root) {
+      const source = path.join(root, 'src');
+      await mkdir(source);
+      for (let index = 0; index < 6000; index += 100) {
+        await Promise.all(Array.from({ length: 100 }, (_, offset) => mkdir(path.join(source, String(index + offset)))));
+      }
+    } });
+    const result = await f.finish();
+    assert.equal(result?.application, 'applied');
+    assert.ok(result.undoId);
+    assert.deepEqual(f.commands, ['install', 'restyle']);
+
+    const readdir = io.readdir;
+    t.mock.method(io, 'readdir', async (dir, ...args) => {
+      assert.notEqual(dir, path.join(f.root, 'src'));
+      return readdir(dir, ...args);
+    });
+    syncBuiltinESMExports();
+    t.after(() => {
+      io.readdir = readdir;
+      syncBuiltinESMExports();
+    });
+    const fingerprint = await readInstallWorkspaceFingerprint(
+      { root: f.root, packageManager: manager, workspaceMember: true, importerId: 'packages/a' }, memberManifest('^1.0.1')
+    );
+    assert.ok(fingerprint.files.has('packages/b/package.json'));
+  });
+
   test(`${manager} upgrade is applied after root and member registry edits during install`, async t => {
     const f = await heldUpgrade(t, { manager });
     await writeFile(path.join(f.root, '.npmrc'), 'registry=https://root.example/\n');
@@ -382,9 +685,9 @@ for (const manager of ['pnpm', 'npm']) {
   test(`${manager} fingerprints manifests selected by literal and wildcard patterns`, async t => {
     const root = await mkdtemp(path.join(tmpdir(), 'packageawy-workspace-'));
     t.after(() => rm(root, { recursive: true, force: true }));
-    const workspaces = ['packages/*', 'tools/b'];
+    const workspaces = ['packages/*/', 'tools/b', 'apps/**', 'plugins/**/plugin'];
     await writeFile(path.join(root, 'pnpm-workspace.yaml'), JSON.stringify({ packages: workspaces }));
-    for (const dir of ['packages/a', 'tools/b', 'tools/c', 'packages/a/dist']) {
+    for (const dir of ['packages/a', 'tools/b', 'tools/c', 'packages/a/dist', 'apps/a/nested', 'plugins/a/plugin', 'plugins/plugin']) {
       await mkdir(path.join(root, dir), { recursive: true });
       await writeFile(path.join(root, dir, 'package.json'), JSON.stringify({ name: path.basename(dir) }));
     }
@@ -392,6 +695,9 @@ for (const manager of ['pnpm', 'npm']) {
       { root, packageManager: manager, workspaceMember: false, importerId: '.' }, JSON.stringify({ workspaces })
     );
     const before = await fingerprint();
+    for (const relative of ['apps/a/nested', 'plugins/a/plugin', 'plugins/plugin']) {
+      assert.ok(before.files.has(`${relative}/package.json`));
+    }
     await writeFile(path.join(root, 'tools/c/package.json'), siblingManifest('7.0.0'));
     await writeFile(path.join(root, 'packages/a/dist/package.json'), siblingManifest('7.0.0'));
     if (manager === 'pnpm') await writeFile(path.join(root, 'tools/c/package.yaml'), 'name: c\n');
@@ -408,7 +714,7 @@ for (const manager of ['pnpm', 'npm']) {
   test(`${manager} fingerprints every discovered manifest when a workspace pattern is unsupported`, async t => {
     const root = await mkdtemp(path.join(tmpdir(), 'packageawy-workspace-'));
     t.after(() => rm(root, { recursive: true, force: true }));
-    const workspaces = ['packages/a*'];
+    const workspaces = ['packages/*', 'packages/a*'];
     await writeFile(path.join(root, 'pnpm-workspace.yaml'), JSON.stringify({ packages: workspaces }));
     await mkdir(path.join(root, 'tools'));
     const outsideManifest = path.join(root, 'tools', manager === 'pnpm' ? 'package.yaml' : 'package.json');
@@ -416,6 +722,8 @@ for (const manager of ['pnpm', 'npm']) {
       { root, packageManager: manager, workspaceMember: false, importerId: '.' }, JSON.stringify({ workspaces })
     );
     const before = await fingerprint();
+    await mkdir(path.join(root, 'tools', ...Array(18).fill('nested')), { recursive: true });
+    assert.deepEqual(await fingerprint(), before);
     await writeFile(outsideManifest, manager === 'pnpm' ? 'name: tools\n' : '{"name":"tools"}');
     assert.notEqual((await fingerprint()).digest, before.digest);
   });
@@ -481,6 +789,68 @@ function failSiblingRead(t, siblingPath, when = () => true) {
     syncBuiltinESMExports();
   });
 }
+
+function interceptSiblingReads(t, siblingPath, intercept) {
+  const open = io.open;
+  t.mock.method(io, 'open', async (file, ...args) => {
+    const handle = await open(file, ...args);
+    if (file === siblingPath) {
+      const read = handle.read.bind(handle);
+      handle.read = (...args) => intercept(handle, args[2], () => read(...args));
+    }
+    return handle;
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    io.open = open;
+    syncBuiltinESMExports();
+  });
+}
+
+for (const change of ['growth', 'truncation']) test(`workspace file ${change} during hashing refuses to stage a fix`, async t => {
+  const f = await heldUpgrade(t, { manager: 'npm', remediation: true, start: false, siblingText: oversizedSibling });
+  let file, bytes = 0;
+  interceptSiblingReads(t, f.siblingPath, async (handle, length, read) => {
+    assert.ok(length <= Buffer.byteLength(oversizedSibling) - bytes);
+    const result = await read();
+    if (file === undefined) {
+      file = handle;
+      if (change === 'growth') await appendFile(f.siblingPath, ' ');
+      else await truncate(f.siblingPath, result.bytesRead);
+    }
+    bytes += result.bytesRead;
+    return result;
+  });
+  await f.current.handle({ type: 'confirm-remediation', analysisId: 'fix' });
+  assert.equal(file?.fd, -1);
+  if (change === 'growth') assert.equal(bytes, Buffer.byteLength(oversizedSibling));
+  assert.equal(f.posted.findLast(event => event.status === 'remediation-error')?.error.code, 'INSTALL_INPUTS_UNREADABLE');
+  assert.deepEqual(f.commands, []);
+  assert.equal(await readFile(f.lockfilePath, 'utf8'), f.beforeLock);
+  assert.equal(f.coordinator.reservation.locks.holderOf(canonicalProjectRoot(f.root)), undefined);
+});
+
+test('cancelling a fix during workspace hashing closes the file and releases the project lock', async t => {
+  const f = await heldUpgrade(t, { manager: 'npm', remediation: true, start: false, siblingText: oversizedSibling });
+  let file, reads = 0;
+  interceptSiblingReads(t, f.siblingPath, async (handle, _length, read) => {
+    const result = await read();
+    if (++reads === 1) {
+      file = handle;
+      await f.current.handle({ type: 'cancel-remediation', analysisId: 'fix' });
+    }
+    return result;
+  });
+  await f.current.handle({ type: 'confirm-remediation', analysisId: 'fix' });
+  assert.equal(reads, 1);
+  assert.equal(file?.fd, -1);
+  const result = f.posted.findLast(event => event.status === 'remediation-apply-result')?.result;
+  assert.equal(result?.outcome, 'cancelled');
+  assert.equal(result.rollback, 'not-needed');
+  assert.deepEqual(f.commands, []);
+  assert.equal(await readFile(f.lockfilePath, 'utf8'), f.beforeLock);
+  assert.equal(f.coordinator.reservation.locks.holderOf(canonicalProjectRoot(f.root)), undefined);
+});
 
 for (const remediation of [false, true]) {
   test(`${remediation ? 'transitive fix' : 'upgrade'} refuses a baseline read error and releases the project lock`, async t => {

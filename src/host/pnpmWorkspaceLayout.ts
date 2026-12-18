@@ -12,14 +12,14 @@
  */
 
 import { createHash } from 'node:crypto';
-import { constants } from 'node:fs';
-import { open, readdir, realpath, stat } from 'node:fs/promises';
+import { constants, type Stats } from 'node:fs';
+import { open, readdir, realpath, stat, type FileHandle } from 'node:fs/promises';
 import * as path from 'node:path';
 
 import { load as loadYaml, YAMLException } from 'js-yaml';
 
 import { classifySpecifier, parseManifest } from '../core/manifest/parse.js';
-import { matchWorkspacePatterns } from '../core/workspace/patterns.js';
+import { workspaceDirectoryMatcher } from '../core/workspace/patterns.js';
 import { isExpectedFsError, isFsError } from './expectedFsError.js';
 import type { MutationTarget } from './mutationTarget.js';
 import { throwIfAborted } from './npmResolverAsync.js';
@@ -36,6 +36,8 @@ const NPMRC = '.npmrc';
 const MAX_DEPTH = 16;
 const MAX_DIRECTORY_READS = 5000;
 const MAX_MANIFESTS = 1000;
+const MAX_PRUNED_INSTALL_DIRECTORY_READS = 20_000;
+const MAX_INSTALL_MANIFESTS = 10_000;
 const MAX_FILE_BYTES = 1024 * 1024;
 const MAX_TOTAL_BYTES = 16 * MAX_FILE_BYTES;
 
@@ -186,21 +188,25 @@ async function visitManifestDirs(
   realRoot: string,
   reasons: string[],
   strict: boolean,
-  budget: ReadBudget,
+  budget: ReadBudget | undefined,
   onManifest: (relative: string, names: readonly string[]) => Promise<void> | void,
   options: {
     signal?: AbortSignal | undefined;
-    manifestNames?: readonly string[];
-    includeDirectory?: (relative: string) => boolean;
+    install?: {
+      manifestNames: readonly string[];
+      matchDirectory: ReturnType<typeof workspaceDirectoryMatcher>;
+    };
   } = {}
 ): Promise<void> {
   let manifests = 0;
   const seen = new Set<string>();
-  const manifestNames = options.manifestNames ?? ['package.json'];
+  const { install } = options;
+  const manifestNames = install?.manifestNames ?? ['package.json'];
+  const directoryLimit = install?.matchDirectory === undefined ? MAX_DIRECTORY_READS : MAX_PRUNED_INSTALL_DIRECTORY_READS;
   let reads = 0;
-  const visit = async (relative: string, depth: number): Promise<void> => {
+  const visit = async (relative: string, depth: number, includeManifest: boolean): Promise<void> => {
     throwIfAborted(options.signal);
-    if (budget.exhausted) return;
+    if (budget?.exhausted) return;
     let real: string;
     let entries;
     try {
@@ -209,15 +215,16 @@ async function visitManifestDirs(
       // A second path to the same directory is an alias or a cycle, which the staged copy cannot mirror.
       if (seen.has(real)) return void reasons.push(`${relative} is a second path to a directory already staged.`);
       seen.add(real);
-      if (++reads > MAX_DIRECTORY_READS || depth > MAX_DEPTH) {
-        return void reasons.push('The workspace has more directories than the review can stage.');
+      if (++reads > directoryLimit || depth > MAX_DEPTH) {
+        if (install === undefined) reasons.push('The workspace has more directories than the review can stage.');
+        return;
       }
       entries = await readdir(real, { withFileTypes: true });
     } catch (cause) {
       rethrowWorkspaceError(cause, strict);
       return void reasons.push(`${relative || 'The workspace root'} could not be read.`);
     }
-    if (options.manifestNames === undefined) {
+    if (install === undefined) {
       for (const entry of entries) {
         if (entry.name === 'package.json5' || entry.name === 'package.yaml') {
           reasons.push(`${relative === '' ? '' : `${relative}/`}${entry.name} is a manifest format the review does not stage.`);
@@ -226,26 +233,37 @@ async function visitManifestDirs(
     }
     const dir = relative || '.';
     const names = entries.filter(entry => manifestNames.includes(entry.name) && !entry.isDirectory()).map(entry => entry.name);
-    if (names.length > 0 && options.includeDirectory?.(dir) !== false) {
-      if (++manifests > MAX_MANIFESTS) return void reasons.push('The workspace has more packages than the review can stage.');
+    if (includeManifest && names.length > 0) {
+      if (install === undefined && ++manifests > MAX_MANIFESTS) {
+        reasons.push('The workspace has more packages than the review can stage.');
+        return;
+      }
       await onManifest(dir, names);
+    }
+    // Visit real directories before aliases and keep each group in a stable order.
+    if (install !== undefined) {
+      entries.sort((left, right) =>
+        Number(left.isSymbolicLink()) - Number(right.isSymbolicLink()) || left.name.localeCompare(right.name));
     }
     for (const entry of entries) {
       throwIfAborted(options.signal);
-      if (budget.exhausted) return;
+      if (budget?.exhausted || (install !== undefined && reads > directoryLimit)) return;
       if (entry.name === 'node_modules' || entry.name === '.git') continue;
+      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+      const child = relative === '' ? entry.name : `${relative}/${entry.name}`;
+      const match = install?.matchDirectory?.(child) ?? 'included';
+      if (match === 'excluded') continue;
       // A symlink is walked only when it points at a directory. File links do not shape membership.
-      const isDirectory = entry.isDirectory() || (entry.isSymbolicLink() &&
-        await stat(path.join(real, entry.name)).then((target) => target.isDirectory(), (cause: unknown) => {
-          rethrowWorkspaceError(cause, strict);
-          return false;
-        }));
+      const isDirectory = entry.isDirectory() || await stat(path.join(real, entry.name)).then((target) => target.isDirectory(), (cause: unknown) => {
+        rethrowWorkspaceError(cause, strict);
+        return false;
+      });
       if (isDirectory) {
-        await visit(relative === '' ? entry.name : `${relative}/${entry.name}`, depth + 1);
+        await visit(child, depth + 1, match === 'included');
       }
     }
   };
-  await visit('', 0);
+  await visit('', 0, install === undefined);
 }
 
 /** Keeps supported settings verbatim. Registry and credential lines are left out, since the host passes registries itself. */
@@ -270,11 +288,35 @@ async function readContained(
   budget: ReadBudget
 ): Promise<string | undefined> {
   if (budget.exhausted) return undefined;
+  return withContainedFile(realRoot, relative, reasons, strict, async (handle, { size }) => {
+    if (!withinBudget(size, relative, reasons, budget)) return undefined;
+    // Include one sentinel byte to detect growth after fstat, without ever
+    // loading an unbounded file or exceeding the remaining budget by more than one.
+    const buffer = Buffer.alloc(Math.min(MAX_FILE_BYTES, MAX_TOTAL_BYTES - budget.bytes) + 1);
+    let bytes = 0;
+    while (bytes < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, bytes, buffer.length - bytes, null);
+      budget.bytes += bytesRead;
+      bytes += bytesRead;
+      if (bytesRead === 0) break;
+    }
+    if (!withinBudget(bytes, relative, reasons, budget, true)) return undefined;
+    return buffer.toString('utf8', 0, bytes);
+  });
+}
+
+async function withContainedFile<T>(
+  realRoot: string,
+  relative: string,
+  reasons: string[],
+  strict: boolean,
+  read: (handle: FileHandle, info: Stats) => Promise<T | undefined>
+): Promise<T | undefined> {
   try {
     const real = await realpath(path.join(realRoot, ...relative.split('/')));
     if (!isInside(realRoot, real)) return void reasons.push(`${relative} resolves outside the workspace.`);
-    // Use the same handle for the size check and every bounded read. Refuse
-    // a final-component link introduced after realpath on supporting platforms;
+    // Use the same handle for the size check and reads. Refuse
+    // a final-component link introduced after realpath on supporting platforms.
     // NONBLOCK lets us reject a substituted FIFO without waiting for a writer.
     const handle = await open(real, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
     try {
@@ -284,19 +326,7 @@ async function readContained(
       if (!info.isFile() || !isInside(realRoot, current) || info.dev !== currentInfo.dev || info.ino !== currentInfo.ino) {
         return void reasons.push(`${relative} is not a regular file inside the workspace.`);
       }
-      if (!withinBudget(info.size, relative, reasons, budget)) return undefined;
-      // Include one sentinel byte to detect growth after fstat, without ever
-      // loading an unbounded file or exceeding the remaining budget by more than one.
-      const buffer = Buffer.alloc(Math.min(MAX_FILE_BYTES, MAX_TOTAL_BYTES - budget.bytes) + 1);
-      let bytes = 0;
-      while (bytes < buffer.length) {
-        const { bytesRead } = await handle.read(buffer, bytes, buffer.length - bytes, null);
-        budget.bytes += bytesRead;
-        bytes += bytesRead;
-        if (bytesRead === 0) break;
-      }
-      if (!withinBudget(bytes, relative, reasons, budget, true)) return undefined;
-      return buffer.toString('utf8', 0, bytes);
+      return await read(handle, info);
     } finally {
       await handle.close();
     }
@@ -437,32 +467,59 @@ function workspaceFingerprint(files: readonly { path: string; text: string }[], 
 
 export interface InstallWorkspaceFingerprint {
   digest: string;
-  files: ReadonlyMap<string, string>;
+  /** Null marks a file that changed while it was being read. */
+  files: ReadonlyMap<string, string | null>;
 }
 
-/** Fingerprints workspace definitions, hooks and manifests other than the selected package.json. */
-export async function readInstallWorkspaceFingerprint(target: MutationTarget, manifestText: string): Promise<InstallWorkspaceFingerprint | undefined> {
+/** Hashes workspace definitions, hooks and sibling manifests within the directory and manifest limits. */
+export async function readInstallWorkspaceFingerprint(
+  target: MutationTarget, manifestText: string, signal?: AbortSignal
+): Promise<InstallWorkspaceFingerprint | undefined> {
+  throwIfAborted(signal);
   const root = await realpath(target.root).catch((cause: unknown) => {
     rethrowWorkspaceError(cause, true);
     return undefined;
   });
   if (root === undefined) return undefined;
-  const files: { path: string; text: string }[] = [];
+  const files = new Map<string, string | null>();
   const reasons: string[] = [];
-  const budget: ReadBudget = { bytes: 0, exhausted: false };
-  const read = async (relative: string): Promise<string | undefined> => {
-    const text = await readContained(root, relative, reasons, true, budget);
-    if (text !== undefined) files.push({ path: relative, text });
-    return text;
+  const chunk = Buffer.alloc(64 * 1024);
+  const read = async (relative: string, readPatterns = false): Promise<string | undefined> => {
+    throwIfAborted(signal);
+    const result = await withContainedFile(root, relative, reasons, true, async (handle, { size, mtimeMs, ctimeMs }) => {
+      throwIfAborted(signal);
+      const hash = createHash('sha256');
+      const text = readPatterns && size <= MAX_FILE_BYTES ? Buffer.alloc(size) : undefined;
+      let bytes = 0;
+      while (bytes < size) {
+        const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, size - bytes), null);
+        throwIfAborted(signal);
+        if (bytesRead === 0) break;
+        hash.update(chunk.subarray(0, bytesRead));
+        if (text !== undefined) chunk.copy(text, bytes, 0, bytesRead);
+        bytes += bytesRead;
+      }
+      const current = await handle.stat();
+      throwIfAborted(signal);
+      if (bytes !== size || current.size !== size || current.mtimeMs !== mtimeMs || current.ctimeMs !== ctimeMs) {
+        return { digest: null, text: undefined };
+      }
+      return { digest: hash.digest('hex'), text: text?.toString('utf8') };
+    });
+    if (result !== undefined) files.set(relative, result.digest);
+    return result?.text;
   };
   const manifests: string[] = [];
   let patterns: string[] = [];
   if (target.packageManager === 'pnpm') {
-    const workspace = await read(WORKSPACE_MANIFEST);
+    const workspace = await read(WORKSPACE_MANIFEST, true);
     for (const dir of new Set(['.', target.importerId])) {
       for (const hook of ['.pnpmfile.cjs', '.pnpmfile.mjs']) await read(path.posix.join(dir, hook));
     }
-    if (target.workspaceMember || workspace !== undefined) manifests.push(...PNPM_MANIFEST_NAMES);
+    if (target.workspaceMember || files.has(WORKSPACE_MANIFEST)) {
+      manifests.push(...PNPM_MANIFEST_NAMES);
+      patterns = ['**'];
+    }
     if (workspace !== undefined) {
       try {
         const packages = asRecord(loadYaml(workspace))?.['packages'];
@@ -472,7 +529,8 @@ export async function readInstallWorkspaceFingerprint(target: MutationTarget, ma
       }
     }
   } else {
-    const rootManifest = target.workspaceMember ? await read('package.json') : manifestText;
+    const rootManifest = target.workspaceMember ? await read('package.json', true) : manifestText;
+    if (rootManifest === undefined) patterns = ['**'];
     try {
       if (rootManifest !== undefined) patterns = parseManifest(rootManifest).workspaces;
     } catch (cause) {
@@ -480,26 +538,26 @@ export async function readInstallWorkspaceFingerprint(target: MutationTarget, ma
     }
   }
   if (patterns.length > 0) {
-    await visitManifestDirs(root, reasons, true, budget, (dir, names) => {
+    await visitManifestDirs(root, reasons, true, undefined, (dir, names) => {
       for (const name of names) manifests.push(path.posix.join(dir, name));
     }, {
-      manifestNames: target.packageManager === 'pnpm' ? PNPM_MANIFEST_NAMES : ['package.json'],
-      // An unsupported pattern makes every directory with a manifest count.
-      includeDirectory: dir => dir !== '.' && matchWorkspacePatterns(patterns, dir).result !== 'excluded',
+      signal,
+      install: {
+        manifestNames: target.packageManager === 'pnpm' ? PNPM_MANIFEST_NAMES : ['package.json'],
+        matchDirectory: workspaceDirectoryMatcher(patterns),
+      },
     });
   }
   const selectedManifest = path.posix.join(target.importerId, 'package.json');
+  let captured = 0;
   for (const relative of manifests.sort()) {
     if (relative === selectedManifest) continue;
-    if (budget.exhausted) break;
-    if (files.length >= MAX_MANIFESTS) {
-      reasons.push('The workspace has too many packages to check.');
-      break;
-    }
     await read(relative);
+    if (files.has(relative) && ++captured === MAX_INSTALL_MANIFESTS) break;
   }
+  throwIfAborted(signal);
   return {
-    digest: workspaceFingerprint(files, reasons.sort()),
-    files: new Map(files.map(file => [file.path, createHash('sha256').update(file.text).digest('hex')])),
+    digest: createHash('sha256').update(JSON.stringify([[...files].sort(), reasons.sort()])).digest('hex'),
+    files,
   };
 }
