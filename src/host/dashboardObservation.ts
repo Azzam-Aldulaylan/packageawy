@@ -27,7 +27,6 @@ export class DashboardObservation implements Disposable {
   private reading = false;
   private refreshPending = false;
   private refreshFailure: number | undefined;
-  private terminalReadDue = false;
   private retryRefresh: () => void = () => {};
   private releaseRefreshHold: (generation: number) => Promise<boolean> = async () => false;
   private subscription: Disposable | undefined;
@@ -43,6 +42,10 @@ export class DashboardObservation implements Disposable {
     this.subscription = platform.onDidChangeObservationPending?.((pending, failure) => this.setRefreshPending(pending, failure));
   }
 
+  retry(): void {
+    if (!this.disposed && this.refreshFailure !== undefined) this.retryRefresh();
+  }
+
   setRefreshPending(pending: boolean, failure?: number): void {
     if (this.disposed || this.refreshPending === pending && this.refreshFailure === failure) return;
     const failed = failure !== undefined && this.refreshFailure !== failure;
@@ -52,7 +55,7 @@ export class DashboardObservation implements Disposable {
       if (pending) this.refreshSettled = new Promise(resolve => { this.releaseRefresh = resolve; });
       else this.releaseRefresh();
     }
-    if (failed) { this.terminalReadDue = true; this.complete = false; }
+    if (failed) this.complete = false;
     this.note(this.complete, this.showNote, this.pending);
     if (failed) this.options.refresh();
   }
@@ -140,9 +143,7 @@ export class DashboardObservation implements Disposable {
     publish: (snapshot: T, complete: boolean) => void, isCurrent: () => boolean,
     initial?: (snapshot: T) => void): Promise<T | undefined> {
     if (this.disposed) return undefined;
-    if (this.refreshFailure !== undefined && !this.terminalReadDue) this.retryRefresh();
     const failure = this.refreshFailure;
-    this.terminalReadDue = false;
     this.cancel();
     const previous = this.selection;
     if (previous !== candidate.id) {

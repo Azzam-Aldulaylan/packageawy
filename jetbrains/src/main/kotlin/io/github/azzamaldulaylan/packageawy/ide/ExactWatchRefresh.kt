@@ -80,7 +80,8 @@ internal class ExactWatchRefresh(
 
     /** Only Kotlin releases the hold. The host supplies evidence for this exact terminal generation. */
     fun releaseValidated(expectedGeneration: Long): Boolean {
-        if (closed || !held || !failed || generation != expectedGeneration) return false
+        if (closed || !failed || generation != expectedGeneration) return false
+        if (!held) return true
         // Invalidate unfinished work so a late failure cannot reinstate the released generation.
         revision++
         delivery.revisionChanged()

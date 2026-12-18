@@ -57,6 +57,8 @@ import {
 export type RpcConnection = Pick<JsonRpcConnection, 'sendRequest' | 'sendNotification' | 'onNotification'> & Partial<Pick<JsonRpcConnection, 'onClose'>>;
 
 type Log = (message: string) => void;
+const OBSERVATION_RELEASE_TIMEOUT_MS = 5_000;
+const OBSERVATION_RECOVERY_DELAYS_MS = [1_000, 2_000] as const;
 
 /** A local copy of one storage scope. Updates are written through to the client. */
 class RpcStore implements KeyValueStore {
@@ -106,16 +108,80 @@ export class RpcPlatform implements HostPlatform {
   }
 
   async releaseObservation(generation: number): Promise<boolean> {
-    if (this.observationFailure !== generation || !this.observationPending) return false;
-    this.observationReleasing = generation;
-    try {
-      return await this.connection.sendRequest(Methods.filesReleaseObservation, { generation }) === true;
-    } finally {
-      if (this.observationReleasing === generation) this.observationReleasing = undefined;
-    }
+    if (this.disposed || this.observationFailure !== generation) return false;
+    if (!this.observationPending) return true;
+    if (this.observationRelease !== undefined) return this.observationRelease.result;
+    const source = new CancellationTokenSource();
+    let timer: NodeJS.Timeout | undefined;
+    const deadline = new Promise<boolean>(resolve => {
+      timer = setTimeout(() => {
+        if (this.disposed || this.observationFailure !== generation || !this.observationPending) {
+          resolve(false);
+          return;
+        }
+        if (this.observationReleaseNotified) {
+          resolve(this.acknowledgeObservationRelease(generation));
+          this.cancelObservationRelease();
+          return;
+        }
+        resolve(false);
+        this.observationReleaseTimedOut = true;
+        this.scheduleObservationRecovery(generation);
+      }, OBSERVATION_RELEASE_TIMEOUT_MS);
+    });
+    // The caller has a deadline. Keep one reply eligible until this generation settles or ends.
+    const reply = this.connection.sendRequest(Methods.filesReleaseObservation, { generation }, source.token, { settleOnCancel: true })
+      .then(
+        confirmed => confirmed === true ? this.acknowledgeObservationRelease(generation) : deadline,
+        () => source.token.isCancellationRequested ? false : deadline,
+      ).finally(() => {
+        if (this.observationRelease?.source === source) this.cancelObservationRelease();
+      });
+    const result = Promise.race([reply, deadline, this.teardown.then(() => false)]).finally(() => clearTimeout(timer));
+    this.observationRelease = { source, result };
+    return result;
   }
 
-  retryObservation(): void { this.connection.sendNotification(Methods.filesRetryObservation, {}); }
+  private acknowledgeObservationRelease(generation: number): boolean {
+    if (this.disposed || this.observationFailure !== generation) return false;
+    if (this.observationPending) {
+      this.observationPending = false;
+      this.resetObservationRecovery();
+      for (const listener of this.observationListeners) listener(false, generation);
+    }
+    return true;
+  }
+
+  private cancelObservationRelease(): void {
+    const release = this.observationRelease;
+    if (release === undefined) return;
+    this.observationRelease = undefined;
+    release.source.cancel();
+    release.source.dispose();
+  }
+
+  private scheduleObservationRecovery(generation: number): void {
+    const delay = OBSERVATION_RECOVERY_DELAYS_MS[this.observationRecoveryAttempts];
+    if (this.observationRecoveryTimer !== undefined || delay === undefined) return;
+    this.observationRecoveryTimer = setTimeout(() => {
+      this.observationRecoveryTimer = undefined;
+      if (this.disposed || this.observationFailure !== generation || !this.observationPending) return;
+      this.observationRecoveryAttempts++;
+      this.connection.sendNotification(Methods.filesRetryObservation, {});
+    }, delay);
+  }
+
+  private resetObservationRecovery(): void {
+    this.observationRecoveryAttempts = 0;
+    clearTimeout(this.observationRecoveryTimer);
+    this.observationRecoveryTimer = undefined;
+  }
+
+  retryObservation(): void {
+    if (this.disposed) return;
+    this.observationRecoveryAttempts = 0;
+    if (this.observationRecoveryTimer === undefined) this.connection.sendNotification(Methods.filesRetryObservation, {});
+  }
 
   readFileChunks = readFileChunks;
   readonly hostKind = 'jetbrains';
@@ -134,7 +200,11 @@ export class RpcPlatform implements HostPlatform {
   private observationPending = false;
   private observationGeneration = -1;
   private observationFailure: number | undefined;
-  private observationReleasing: number | undefined;
+  private observationRelease: { source: CancellationTokenSource; result: Promise<boolean> } | undefined;
+  private observationReleaseTimedOut = false;
+  private observationReleaseNotified = false;
+  private observationRecoveryTimer: NodeJS.Timeout | undefined;
+  private observationRecoveryAttempts = 0;
   private readonly observationListeners = new Set<(pending: boolean, failure?: number) => void>();
   private readonly headWatches = new Map<number, () => void>();
   private readonly progress = new Map<number, CancellationTokenSource>();
@@ -181,19 +251,35 @@ export class RpcPlatform implements HostPlatform {
       }
     });
     connection.onNotification(Methods.filesObservationPending, (params) => {
+      if (this.disposed) return;
       if (params === null || typeof params !== 'object' || !('pending' in params) || typeof params.pending !== 'boolean') return;
       const { generation = 0, terminal = false } = params as { generation?: number; terminal?: boolean };
       if (!Number.isSafeInteger(generation) || generation < 0 || generation < this.observationGeneration || typeof terminal !== 'boolean' ||
+          (terminal && !params.pending) ||
           Object.keys(params).some(key => !['pending', 'generation', 'terminal'].includes(key))) return;
       const sameGeneration = generation === this.observationGeneration;
-      // Settled generations cannot be reinstated by delayed terminal/pending messages.
-      if (sameGeneration && this.observationFailure !== undefined && !this.observationPending && params.pending) return;
-      const releasing = sameGeneration && this.observationFailure !== undefined &&
-        this.observationReleasing === generation && !params.pending && !terminal;
-      if (this.observationFailure !== undefined && sameGeneration && !terminal && !releasing) return;
+      if (sameGeneration && this.observationFailure !== undefined) {
+        // Prefer the ordered reply and retain the notification as fallback.
+        if (!params.pending) {
+          this.observationReleaseNotified = true;
+          if (this.observationReleaseTimedOut) {
+            this.acknowledgeObservationRelease(generation);
+            this.cancelObservationRelease();
+          }
+        }
+        return;
+      }
       this.observationGeneration = generation;
       this.observationPending = params.pending;
-      this.observationFailure = terminal || releasing ? generation : undefined;
+      this.observationFailure = terminal ? generation : undefined;
+      if (!sameGeneration) {
+        this.observationReleaseTimedOut = false;
+        this.observationReleaseNotified = false;
+        clearTimeout(this.observationRecoveryTimer);
+        this.observationRecoveryTimer = undefined;
+        this.cancelObservationRelease();
+      }
+      if (!params.pending) this.resetObservationRecovery();
       for (const listener of this.observationListeners) listener(params.pending, this.observationFailure);
     });
     connection.onNotification(Methods.filesDidChange, (params) => {
@@ -490,7 +576,9 @@ export class RpcPlatform implements HostPlatform {
 
   dispose(): void {
     this.disposed = true;
+    this.resetObservationRecovery();
     this.observationListeners.clear();
+    this.cancelObservationRelease();
     for (const watch of this.fileRegistrations.values()) watch.dispose();
     this.resolveTeardown();
     for (const state of this.processes.values()) {

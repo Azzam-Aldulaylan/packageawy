@@ -1202,6 +1202,7 @@ export class DashboardPanel {
       // does, bypassing the fingerprint gate other reload paths respect. See
       // UsageAnalysisCoordinator.requestBackgroundUsageRefresh's doc for
       // why forcing is safe here.
+      this.observation.retry();
       if (this.selectedProject === undefined) {
         await this.presentDashboard(true);
         return;
