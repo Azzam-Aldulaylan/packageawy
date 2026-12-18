@@ -43,6 +43,11 @@ class FileEvents internal constructor(
     }
     private val replacements = mutableMapOf<java.util.concurrent.CompletableFuture<Unit>, FileWatchRegistration>()
     private val workers = observationWorkers()
+    private class SeedRequest(val registration: FileWatchRegistration, val paths: Set<Path>,
+        val complete: (Map<Path, EntrySignature>?) -> Unit)
+    private val pendingSeeds = mutableListOf<SeedRequest>()
+    private val activeSeeds = mutableListOf<SeedRequest>()
+    private var seedPass: RefreshPass? = null
     private val refresh = ExactWatchRefresh(
         schedule = { interval, tick ->
             val timer = events.scheduleAtFixedRate(tick, pollOffsets.next(interval), interval, TimeUnit.MILLISECONDS)
@@ -80,6 +85,7 @@ class FileEvents internal constructor(
         val result = java.util.concurrent.CompletableFuture<Boolean>()
         try {
             events.execute {
+                if (result.isCancelled) return@execute
                 val released = refresh.releaseValidated(generation)
                 // The release notification must enter the ordered RPC stream before the reply.
                 barrier().whenComplete { _, error ->
@@ -96,6 +102,39 @@ class FileEvents internal constructor(
 
     private fun enqueue(action: () -> Unit) {
         try { events.execute(action) } catch (_: java.util.concurrent.RejectedExecutionException) { /* Session closed. */ }
+    }
+
+    private fun seed(registration: FileWatchRegistration, paths: Set<Path>, complete: (Map<Path, EntrySignature>?) -> Unit) {
+        val unseeded = refresh.unseeded(paths)
+        if (unseeded.isEmpty()) {
+            complete(emptyMap())
+            return
+        }
+        pendingSeeds.add(SeedRequest(registration, unseeded, complete))
+        seedPending()
+    }
+
+    private fun seedPending() {
+        if (closed.get() || seedPass != null || pendingSeeds.isEmpty()) return
+        activeSeeds.addAll(pendingSeeds.filterNot { it.registration.isClosed })
+        pendingSeeds.clear()
+        if (activeSeeds.isEmpty()) return
+        val paths = activeSeeds.flatMap { it.paths }.toSet()
+        seedPass = runObservationProbe(workers::seed, ::enqueue, { probe.sample(paths, emptyMap(), false) }) { sampled ->
+            if (!closed.get()) {
+                val batch = activeSeeds.toList()
+                activeSeeds.clear()
+                for (request in batch) {
+                    if (request.registration.isClosed) continue
+                    val signatures = sampled?.signatures?.filterKeys { path ->
+                        sampled.origins[path].orEmpty().any { it in request.paths }
+                    }
+                    request.complete(signatures)
+                }
+                seedPass = null
+                seedPending()
+            }
+        }
     }
 
     private val listener = access.listen(parent) { events ->
@@ -126,14 +165,24 @@ class FileEvents internal constructor(
                         check(!closed.get() && !registration.isClosed) { "Watch disposed" }
                         replacements[acknowledged] = registration
                         apply()
-                        refresh.publish(watch, exact.refreshPaths, exact.revision)
-                        barrier().whenComplete { _, error -> enqueue {
-                            replacements.remove(acknowledged)
-                            if (error != null) acknowledged.completeExceptionally(error)
-                            else if (closed.get() || registration.isClosed)
-                                acknowledged.completeExceptionally(java.util.concurrent.CancellationException("Watch disposed"))
-                            else acknowledged.complete(Unit)
-                        } }
+                        val paths = exact.refreshPaths
+                        val revision = exact.revision
+                        seed(registration, paths) { signatures ->
+                            try {
+                                check(!closed.get() && !registration.isClosed && exact.revision == revision) { "Watch superseded" }
+                                refresh.publish(watch, paths, revision, checkNotNull(signatures) { "Watch metadata unavailable" })
+                                barrier().whenComplete { _, error -> enqueue {
+                                    replacements.remove(acknowledged)
+                                    if (error != null) acknowledged.completeExceptionally(error)
+                                    else if (closed.get() || registration.isClosed || exact.revision != revision)
+                                        acknowledged.completeExceptionally(java.util.concurrent.CancellationException("Watch superseded"))
+                                    else acknowledged.complete(Unit)
+                                } }
+                            } catch (error: Exception) {
+                                replacements.remove(acknowledged)
+                                acknowledged.completeExceptionally(error)
+                            }
+                        }
                     } catch (error: Exception) {
                         replacements.remove(acknowledged)
                         acknowledged.completeExceptionally(error)
@@ -149,7 +198,12 @@ class FileEvents internal constructor(
                 registration.attach(AutoCloseable {
                     preparation.close()
                     fileWatches.remove(watch)
-                    enqueue { rejectReplacements(registration); refresh.retire(watch) }
+                    enqueue {
+                        pendingSeeds.removeAll { it.registration === registration }
+                        activeSeeds.removeAll { it.registration === registration }
+                        rejectReplacements(registration)
+                        refresh.retire(watch)
+                    }
                     requests.forEach { it.close() }
                     registrations.remove(registration)
                 })
@@ -169,8 +223,19 @@ class FileEvents internal constructor(
                     if (error != null) registration.failed(error)
                     else enqueue {
                         if (!closed.get() && !registration.isClosed) {
-                            if (exact != null) refresh.publish(watch, exact.refreshPaths, exact.revision)
-                            registration.installed()
+                            if (exact == null) registration.installed()
+                            else {
+                                val paths = exact.refreshPaths
+                                seed(registration, paths) { signatures ->
+                                    if (!closed.get() && !registration.isClosed) {
+                                        if (signatures == null) registration.failed(IllegalStateException("Watch metadata unavailable"))
+                                        else {
+                                            refresh.publish(watch, paths, exact.revision, signatures)
+                                            registration.installed()
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -196,6 +261,10 @@ class FileEvents internal constructor(
         registrations.clear()
         enqueue {
             rejectReplacements()
+            pendingSeeds.clear()
+            activeSeeds.clear()
+            seedPass?.close()
+            seedPass = null
             refresh.close()
             workers.close()
             fileWatches.clear()
@@ -249,6 +318,8 @@ class FileEvents internal constructor(
         events.awaitTermination(timeout, TimeUnit.SECONDS)
 
     internal fun awaitWorkersStopped(timeout: Long): Boolean = workers.awaitStopped(timeout, TimeUnit.SECONDS)
+
+    internal fun seedCounts() = events.submit<Pair<Int, Int>> { pendingSeeds.size to activeSeeds.size }
 
     private companion object {
         val pollOffsets = ObservationPollOffsets()

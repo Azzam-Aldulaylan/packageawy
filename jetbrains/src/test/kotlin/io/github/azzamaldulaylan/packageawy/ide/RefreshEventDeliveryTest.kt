@@ -18,7 +18,9 @@ import io.github.azzamaldulaylan.packageawy.host.FakeHost
 import io.github.azzamaldulaylan.packageawy.host.HostServices
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
 import java.lang.reflect.Proxy
+import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.*
 import java.util.concurrent.atomic.AtomicInteger
@@ -92,6 +94,46 @@ class RefreshEventDeliveryTest {
     } as Project
 
     @Test
+    fun `the first poll detects a silent write after watch validation`(@TempDir root: Path) {
+        val original = root.resolve("package.json")
+        val added = root.resolve(".npmrc")
+        for (replace in listOf(false, true)) {
+            val parent = Disposer.newDisposable()
+            val delivered = LinkedBlockingQueue<FileWatchEvent>()
+            val access = object : FileEventAccess by Access() {
+                override fun refresh(worker: Executor, parents: Set<Path>, entries: Set<Path>, done: (Boolean) -> Unit): RefreshPass {
+                    done(true)
+                    return object : RefreshPass {
+                        override val stopped = true
+                        override fun close() {}
+                    }
+                }
+            }
+            val events = FileEvents(project(), parent, {}, access)
+            fun exact(vararg paths: Path) = ExactWatch.parse(io.github.azzamaldulaylan.packageawy.rpc.Params.of(
+                io.github.azzamaldulaylan.packageawy.rpc.JsonRpcConnection.toJson(mapOf(
+                    "parent" to root.toString(), "pattern" to "*", "recursive" to false, "caseSensitivity" to "sensitive",
+                    "files" to paths.map(Path::toString), "structuralPaths" to emptyList<String>(),
+                ))))
+            try {
+                Files.writeString(original, "{}")
+                Files.writeString(added, "fund=true\n")
+                val watch = if (replace) exact(original) else exact(original, added)
+                events.watchFiles(watch.parent, "*", watch) { delivered.add(it) }.ready.get(5, TimeUnit.SECONDS)
+                if (replace) watch.replace(exact(original, added)).get(5, TimeUnit.SECONDS)
+                assertEquals("fund=true\n", Files.readString(added))
+                Files.writeString(added, "fund=false\n")
+                events.visibility(true)
+                assertEquals(added.toString(), delivered.poll(5, TimeUnit.SECONDS)?.path)
+            } finally {
+                Disposer.dispose(parent)
+                assertTrue(events.awaitClosed(5))
+                assertTrue(events.awaitWorkersStopped(5))
+            }
+        }
+    }
+
+    @Test
     fun `native events fence before sampling and cross the real RPC path before blocked metadata finishes`() {
         for (mode in listOf("stalled", "slow", "failing")) {
             val pair = ConnectedPair()
@@ -157,7 +199,12 @@ class RefreshEventDeliveryTest {
                     assertEquals(1L, release.count, "Native RPC delivery must precede metadata completion")
                     signature.set(signature.get().copy(ctime = 3L))
                     access.listener!!(native)
-                    assertEquals("events", next().first, "A second write must bypass the stalled receipt")
+                    while (true) {
+                        val message = next()
+                        if (message.first == "events") break
+                        assertTrue(message.second["pending"].asBoolean, "A second write remains fenced during the stalled receipt")
+                    }
+                    assertEquals(1L, release.count, "A second write must bypass the stalled receipt")
                 }
                 block.set(false)
                 release.countDown()
@@ -453,11 +500,14 @@ class RefreshEventDeliveryTest {
         val access = Access()
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
+        val block = java.util.concurrent.atomic.AtomicBoolean()
         val updates = CopyOnWriteArrayList<ObservationUpdate>()
         val files = FileEvents(project(), parent, { updates.add(it) }, access, ExactEntryProbe {
-            entered.countDown()
-            while (release.count > 0) {
-                try { release.await() } catch (_: InterruptedException) { /* Native call is still blocked. */ }
+            if (block.get()) {
+                entered.countDown()
+                while (release.count > 0) {
+                    try { release.await() } catch (_: InterruptedException) { /* Native call is still blocked. */ }
+                }
             }
             EntrySignature(true, "file", 1, 2L, 3L, "identity")
         })
@@ -467,6 +517,7 @@ class RefreshEventDeliveryTest {
                  "files":[${testPathJson("/work/app/package.json")}],"structuralPaths":[${testPathJson("/work/app")}]}
             """)))
             files.watchFiles(exact.parent, "*", exact) {}.ready.get(5, TimeUnit.SECONDS)
+            block.set(true)
             files.visibility(true)
             assertTrue(entered.await(5, TimeUnit.SECONDS))
             files.close()
@@ -515,6 +566,49 @@ class RefreshEventDeliveryTest {
     }
 
     @Test
+    fun `closed watches leave no seed requests behind a stuck probe`() {
+        val parent = Disposer.newDisposable()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val files = FileEvents(project(), parent, {}, Access(), ExactEntryProbe {
+            entered.countDown()
+            while (release.count > 0) {
+                try { release.await() } catch (_: InterruptedException) { /* The probe stays blocked. */ }
+            }
+            EntrySignature(true, "file", 1, 2L, 3L, "identity")
+        })
+        fun register(name: String): FileWatchRegistration {
+            val exact = ExactWatch.parse(io.github.azzamaldulaylan.packageawy.rpc.Params.of(JsonParser.parseString("""
+                {"parent":${testPathJson("/work/app")},"pattern":"*","recursive":false,"caseSensitivity":"sensitive",
+                 "files":[${testPathJson("/work/app/$name")}],"structuralPaths":[]}
+            """)))
+            return files.watchFiles(exact.parent, "*", exact) {}
+        }
+        try {
+            val first = register("held.json")
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            assertEquals(0 to 1, files.seedCounts().get(5, TimeUnit.SECONDS))
+            assertThrows(TimeoutException::class.java) { first.ready.get(10, TimeUnit.MILLISECONDS) }
+            first.close()
+            assertEquals(0 to 0, files.seedCounts().get(5, TimeUnit.SECONDS))
+
+            repeat(6) { index ->
+                val queued = register("queued-$index.json")
+                assertEquals(1 to 0, files.seedCounts().get(5, TimeUnit.SECONDS))
+                assertThrows(TimeoutException::class.java) { queued.ready.get(10, TimeUnit.MILLISECONDS) }
+                queued.close()
+                assertEquals(0 to 0, files.seedCounts().get(5, TimeUnit.SECONDS))
+            }
+            assertEquals(1L, release.count)
+        } finally {
+            release.countDown()
+            Disposer.dispose(parent)
+            assertTrue(files.awaitClosed(5))
+            assertTrue(files.awaitWorkersStopped(5))
+        }
+    }
+
+    @Test
     fun `repeated sidecar sessions retain occupied capacity until stuck metadata calls return`() {
         val release = CountDownLatch(1)
         val threads = ConcurrentHashMap.newKeySet<Thread>()
@@ -528,23 +622,29 @@ class RefreshEventDeliveryTest {
             repeat(8) { index ->
                 val parent = Disposer.newDisposable().also { parents.add(it) }
                 val entered = CountDownLatch(1)
+                val block = java.util.concurrent.atomic.AtomicBoolean()
                 val updates = CopyOnWriteArrayList<ObservationUpdate>()
                 val access = Access()
                 val files = FileEvents(project(), parent, {
                     updates.add(it)
                 }, access, ExactEntryProbe {
-                    threads.add(Thread.currentThread())
-                    entered.countDown()
-                    while (release.count > 0) {
-                        try { release.await() } catch (_: InterruptedException) { /* Still occupies capacity. */ }
+                    if (block.get()) {
+                        threads.add(Thread.currentThread())
+                        entered.countDown()
+                        while (release.count > 0) {
+                            try { release.await() } catch (_: InterruptedException) { /* Still occupies capacity. */ }
+                        }
                     }
                     EntrySignature(true, "file", 1, 2L, 3L, "identity")
                 }).also { sessions.add(it) }
-                files.watchFiles(exact.parent, "*", exact) {}.ready.get(5, TimeUnit.SECONDS)
-                files.visibility(true)
-                if (index < 4) assertTrue(entered.await(5, TimeUnit.SECONDS))
-                else {
-                    assertTrue(updates.isNotEmpty(), "Pending capacity keeps the project fenced")
+                val ready = files.watchFiles(exact.parent, "*", exact) {}.ready
+                if (index < 4) {
+                    ready.get(5, TimeUnit.SECONDS)
+                    block.set(true)
+                    files.visibility(true)
+                    assertTrue(entered.await(5, TimeUnit.SECONDS))
+                } else {
+                    assertFalse(ready.isDone, "A watch cannot acknowledge an unsampled identity")
                     assertEquals(1L, entered.count, "Restarts cannot create another metadata worker")
                 }
                 Disposer.dispose(parent)
