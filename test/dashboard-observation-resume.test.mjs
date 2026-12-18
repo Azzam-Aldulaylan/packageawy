@@ -239,6 +239,7 @@ test('RPC terminal recovery waits for Kotlin release and cannot resurrect that g
   assert.deepEqual(client.requests.at(-1).params, { generation: 7 });
   assert.deepEqual(seen.at(-1), [true, 7], 'Sending a release request cannot clear the hold');
   client.emit('files/observationPending', { pending: false, generation: 7, terminal: false });
+  assert.deepEqual(seen.at(-1), [true, 7]);
   reply.resolve(true);
   assert.equal(await released, true);
   assert.deepEqual(seen.at(-1), [false, 7], 'Released terminal failure retains incomplete watching history');
@@ -252,6 +253,111 @@ test('RPC terminal recovery waits for Kotlin release and cannot resurrect that g
   client.emit('files/observationPending', { pending: false, generation: 7, terminal: false });
   assert.deepEqual(seen.at(-1), [true, undefined]);
   platform.dispose();
+});
+
+for (const acknowledgment of ['reply', 'notification']) test(`a late release ${acknowledgment} clears the observation fence once`, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const reply = deferred();
+  const client = fakeClient({ 'files/releaseObservation': () => reply.promise });
+  const platform = new RpcPlatform(client, init()), seen = [];
+  t.after(() => platform.dispose());
+  platform.onDidChangeObservationPending((pending, failure) => seen.push([pending, failure]));
+  client.emit('files/observationPending', { pending: true, generation: 7, terminal: true });
+  const released = platform.releaseObservation(7);
+  t.mock.timers.tick(5_000);
+  assert.equal(await released, false);
+  assert.deepEqual(seen.at(-1), [true, 7]);
+  assert.deepEqual(client.notifications, []);
+  assert.equal(client.requests[0].token.isCancellationRequested, false);
+
+  const notify = () => client.emit('files/observationPending', { pending: false, generation: 7 });
+  if (acknowledgment === 'notification') notify();
+  else {
+    reply.resolve(true);
+    await new Promise(setImmediate);
+  }
+  assert.equal(await platform.releaseObservation(7), true);
+  notify();
+  reply.resolve(true);
+  client.emit('files/observationPending', { pending: true, generation: 7, terminal: true });
+  assert.deepEqual(seen, [[false, undefined], [true, 7], [false, 7]]);
+  assert.equal(client.requests.length, 1);
+  t.mock.timers.tick(10_000);
+  assert.deepEqual(client.notifications, []);
+});
+
+test('an early release notification clears the fence at the deadline if the reply is lost', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const client = fakeClient({ 'files/releaseObservation': () => new Promise(() => {}) });
+  const platform = new RpcPlatform(client, init()), seen = [];
+  t.after(() => platform.dispose());
+  platform.onDidChangeObservationPending((pending, failure) => seen.push([pending, failure]));
+  client.emit('files/observationPending', { pending: true, generation: 7, terminal: true });
+  const released = platform.releaseObservation(7);
+  client.emit('files/observationPending', { pending: false, generation: 7 });
+  assert.deepEqual(seen, [[false, undefined], [true, 7]]);
+  t.mock.timers.tick(5_000);
+  assert.equal(await released, true);
+  assert.deepEqual(seen, [[false, undefined], [true, 7], [false, 7]]);
+  assert.equal(client.requests[0].token.isCancellationRequested, true);
+  t.mock.timers.tick(10_000);
+  assert.deepEqual(client.notifications, []);
+});
+
+test('a stuck observation worker has a bounded recovery budget across generations', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const client = fakeClient({ 'files/releaseObservation': () => new Promise(() => {}) });
+  const platform = new RpcPlatform(client, init()), seen = [];
+  t.after(() => platform.dispose());
+  let generation = 7;
+  const send = client.sendNotification;
+  client.sendNotification = (method, params) => {
+    send(method, params);
+    client.emit('files/observationPending', { pending: true, generation: ++generation, terminal: true });
+  };
+  let releases;
+  platform.onDidChangeObservationPending((pending, failure) => {
+    seen.push([pending, failure]);
+    if (failure !== undefined) releases = [platform.releaseObservation(failure), platform.releaseObservation(failure)];
+  });
+  client.emit('files/observationPending', { pending: true, generation, terminal: true });
+  for (const delay of [1_000, 2_000]) {
+    const requests = client.requests.length;
+    const notifications = client.notifications.length;
+    t.mock.timers.tick(5_000);
+    assert.deepEqual(await Promise.all(releases), [false, false]);
+    assert.equal(await platform.releaseObservation(generation), false);
+    t.mock.timers.tick(delay - 1);
+    assert.equal(client.notifications.length, notifications);
+    assert.equal(client.requests.length, requests);
+    t.mock.timers.tick(1);
+    assert.equal(client.notifications.length, notifications + 1);
+    assert.equal(client.requests.length, requests + 1);
+  }
+  t.mock.timers.tick(5_000);
+  assert.deepEqual(await Promise.all(releases), [false, false]);
+  t.mock.timers.tick(30_000);
+  assert.equal(client.notifications.length, 2);
+  assert.equal(client.requests.length, 3);
+  assert.deepEqual(seen.at(-1), [true, generation]);
+  platform.retryObservation();
+  assert.equal(client.notifications.length, 3);
+});
+
+test('disposing during release recovery backoff cancels the retry', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const client = fakeClient({ 'files/releaseObservation': () => new Promise(() => {}) });
+  const platform = new RpcPlatform(client, init());
+  t.after(() => platform.dispose());
+  client.emit('files/observationPending', { pending: true, generation: 7, terminal: true });
+  const released = platform.releaseObservation(7);
+  t.mock.timers.tick(5_000);
+  assert.equal(await released, false);
+  platform.dispose();
+  t.mock.timers.tick(10_000);
+  platform.retryObservation();
+  assert.deepEqual(client.notifications, []);
+  assert.equal(client.requests[0].token.isCancellationRequested, true);
 });
 
 test('a failed recovery release RPC keeps action admission fenced', async t => {

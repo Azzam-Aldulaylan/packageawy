@@ -234,8 +234,9 @@ class RefreshEventDeliveryTest {
             assertEquals("pending", recovered.first)
             assertFalse(recovered.second["pending"].asBoolean)
             assertEquals(generation, recovered.second["generation"].asLong)
-            assertFalse(pair.b.sendRequest("files/releaseObservation", mapOf("generation" to generation))
-                .get(5, TimeUnit.SECONDS)!!.asBoolean, "A duplicate release is inert")
+            assertTrue(pair.b.sendRequest("files/releaseObservation", mapOf("generation" to generation))
+                .get(5, TimeUnit.SECONDS)!!.asBoolean, "A duplicate release acknowledges the same generation")
+            assertNull(messages.poll(), "A duplicate release sends no additional notification")
             block.set(true)
             access.failRefresh = false
             access.listener!!(listOf(VFileContentChangeEvent(null, File(testPath("/work/app/package.json")), 1, 2)))

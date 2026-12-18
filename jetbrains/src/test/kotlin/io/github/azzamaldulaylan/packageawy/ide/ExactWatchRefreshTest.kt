@@ -417,7 +417,9 @@ class ExactWatchRefreshTest {
         assertTrue(f.pending.last())
         assertTrue(f.loop.releaseValidated(generation))
         assertEquals(false to generation, f.updates.last())
-        assertFalse(f.loop.releaseValidated(generation))
+        val released = f.updates.size
+        assertTrue(f.loop.releaseValidated(generation))
+        assertEquals(released, f.updates.size)
         f.failWork = false
         f.deferWork = true
         val event = io.github.azzamaldulaylan.packageawy.files.FileWatchEvent("change", a.toString())
