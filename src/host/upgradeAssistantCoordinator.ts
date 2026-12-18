@@ -103,7 +103,7 @@ import type { PnpmWorkspaceLayout } from './pnpmWorkspaceLayout.js';
 import { readGitHeadIdentity } from './gitHeadState.js';
 import type { HostPlatform, WorkspaceFolder } from './platform/hostPlatform.js';
 import type { DiscoveredProject, ResolvedProject } from './projectResolution.js';
-import { loadProject } from './projectResolution.js';
+import { loadProject, readInstallPeerPolicy } from './projectResolution.js';
 import { IsolatedResolverVerifier, NodeResolverProcessRunner } from './resolverVerifier.js';
 import { collectProjectCompatibilityEvidence, parseProjectManifestCompatibilityEvidence } from './projectCompatibility/projectEvidenceCollector.js';
 import { runProjectCompatibilityWorkflow } from './projectCompatibility/projectCompatibilityWorkflow.js';
@@ -1133,15 +1133,23 @@ export class UpgradeAssistantCoordinator {
     }
   }
 
-  private async captureInstallInputs(project: ResolvedProject, target: MutationTarget): Promise<() => Promise<InstallInputChange | undefined>> {
+  private async captureInstallInputs(
+    project: ResolvedProject, target: MutationTarget, signal?: AbortSignal
+  ): Promise<() => Promise<InstallInputChange | undefined>> {
     const generation = this.options.gitHeadGeneration?.();
-    const readInputs = () => readInstallWorkspaceFingerprint(target, project.manifestText);
+    const readInputs = (signal?: AbortSignal) => readInstallWorkspaceFingerprint(target, project.manifestText, signal);
+    const readPeerPolicy = () => readInstallPeerPolicy(project.root, target.root, target.packageManager);
     const roots = [...new Set([project.root, target.root])];
     const readHeads = () => Promise.all(roots.map(readGitHeadIdentity));
-    const [workspace, heads] = await Promise.all([readInputs(), readHeads()]);
+    const [workspace, heads, peerPolicy] = await Promise.all([readInputs(signal), readHeads(), readPeerPolicy()]);
+    if (workspace !== undefined && [...workspace.files.values()].includes(null)) {
+      throw Object.assign(new Error('A workspace input changed while it was being read.'), { code: 'EIO' });
+    }
     return async () => {
-      const [currentWorkspace, currentHeads] = await Promise.all([readInputs(), readHeads()]);
+      const [currentWorkspace, currentHeads, currentPeerPolicy] = await Promise.all([readInputs(), readHeads(), readPeerPolicy()]);
       const workspaceChanged = workspace?.digest !== currentWorkspace?.digest;
+      const peerPolicyChanged = peerPolicy.legacy !== currentPeerPolicy.legacy || peerPolicy.strict !== currentPeerPolicy.strict ||
+        peerPolicy.autoInstallPeers !== currentPeerPolicy.autoInstallPeers;
       let git: InstallInputChange['git'];
       const changedHeads = heads.map((head, index) => {
         const current = currentHeads[index] ?? null;
@@ -1157,12 +1165,12 @@ export class UpgradeAssistantCoordinator {
         }
         return true;
       });
-      if (!workspaceChanged && !changedHeads.includes(true) && generation === this.options.gitHeadGeneration?.()) return undefined;
+      if (!workspaceChanged && !peerPolicyChanged && !changedHeads.includes(true) && generation === this.options.gitHeadGeneration?.()) return undefined;
       const paths = new Set([...(workspace?.files.keys() ?? []), ...(currentWorkspace?.files.keys() ?? [])]);
       const changedPaths = workspaceChanged
         ? [...paths].filter(file => workspace?.files.get(file) !== currentWorkspace?.files.get(file))
         : [];
-      return { ...(git === undefined ? {} : { git }), paths: changedPaths.map(file => path.join(target.root, file)) };
+      return { ...(git === undefined ? {} : { git }), ...(peerPolicyChanged ? { peerPolicy: true } : {}), paths: changedPaths.map(file => path.join(target.root, file)) };
     };
   }
 
@@ -3128,7 +3136,7 @@ export class UpgradeAssistantCoordinator {
         allowlistedPaths: [manifestPath, lockfilePath],
         unchangedPaths: [manifestPath],
         files: transactionFiles,
-        captureInstallInputs: () => this.captureInstallInputs(disk, diskTarget.target),
+        captureInstallInputs: signal => this.captureInstallInputs(disk, diskTarget.target, signal),
         beforeRestore,
         fileStages: [{
           path: lockfilePath,
@@ -3652,7 +3660,7 @@ export class UpgradeAssistantCoordinator {
         ...(handle.journal === undefined ? {} : { journal: handle.journal }),
         allowlistedPaths,
         files: handle.journal?.adapter() ?? files,
-        captureInstallInputs: () => this.captureInstallInputs(disk, diskTarget.target),
+        captureInstallInputs: signal => this.captureInstallInputs(disk, diskTarget.target, signal),
         beforeRestore: this.restoreGuard(selected, source.packageManager, disk.mutationTarget.identity),
         manifestStage: {
           path: manifestPath,

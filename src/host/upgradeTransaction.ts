@@ -198,6 +198,7 @@ export type TransactionReason =
   | 'file-stage-failed';
 
 export interface InstallInputChange {
+  peerPolicy?: true;
   git?: 'branch' | 'head' | 'checkout';
   paths: readonly string[];
 }
@@ -263,7 +264,7 @@ export interface UpgradeTransactionOptions {
   }[];
   install: UpgradeInstallExecutor;
   /** Captures workspace inputs and HEAD before writing dependency files. */
-  captureInstallInputs?: () => Promise<() => Promise<InstallInputChange | undefined>>;
+  captureInstallInputs?: (signal?: AbortSignal) => Promise<() => Promise<InstallInputChange | undefined>>;
   verifier?: UpgradeVerifier;
   /** Defaults to rollback when omitted. */
   verificationFailureDecider?: VerificationFailureDecider;
@@ -753,8 +754,11 @@ async function executeTransaction(
 
   let readInputChange: (() => Promise<InstallInputChange | undefined>) | undefined;
   try {
-    readInputChange = await options.captureInstallInputs?.();
+    readInputChange = await options.captureInstallInputs?.(options.signal);
   } catch (cause) {
+    if (cause instanceof Error && cause.name === 'AbortError' && cancelled(options.signal)) {
+      return { completion: 'not-started', reason: 'cancelled', snapshot: snapshotResult, ...notRun };
+    }
     if (!isExpectedFsError(cause, 'installInputRead')) throw cause;
     return {
       completion: 'not-started', reason: 'pre-mutation-refused', snapshot: snapshotResult, ...notRun,

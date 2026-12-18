@@ -16,6 +16,7 @@ export type PatternMatch =
   | { result: 'unsupported'; pattern: string };
 
 type Segment = { kind: 'name'; name: string } | { kind: 'star' } | { kind: 'globstar' };
+type DirectoryMatch = 'included' | 'ancestor' | 'excluded';
 
 /** Characters any glob library could read as syntax. A name containing one is not a plain path. */
 const GLOB_SYNTAX = /[*?[\]{}()!+@\\,]/;
@@ -42,10 +43,12 @@ function parse(pattern: string): Segment[] | null {
 /** A wildcard never matches a name that starts with a dot, as in npm's and pnpm's globs. */
 const wildcardMatches = (name: string): boolean => !name.startsWith('.');
 
-function matches(segments: readonly Segment[], names: readonly string[]): boolean {
+function matchDirectory(segments: readonly Segment[], names: readonly string[]): DirectoryMatch {
   // Each cell records whether the pattern so far matches that prefix of the path.
   let prefixes = [true, ...names.map(() => false)];
+  let ancestor = false;
   for (const segment of segments) {
+    ancestor ||= prefixes[names.length]!;
     const next = [segment.kind === 'globstar' && prefixes[0]!];
     for (const [index, name] of names.entries()) {
       if (segment.kind === 'globstar') {
@@ -56,7 +59,11 @@ function matches(segments: readonly Segment[], names: readonly string[]): boolea
     }
     prefixes = next;
   }
-  return prefixes[names.length]!;
+  return prefixes[names.length] ? 'included' : ancestor ? 'ancestor' : 'excluded';
+}
+
+function relativeNames(relativeDir: string): string[] {
+  return relativeDir === '' || relativeDir === '.' ? [] : relativeDir.split('/');
 }
 
 /**
@@ -65,12 +72,28 @@ function matches(segments: readonly Segment[], names: readonly string[]): boolea
  * is returned, even when another pattern already includes the directory.
  */
 export function matchWorkspacePatterns(patterns: readonly string[], relativeDir: string): PatternMatch {
-  const names = relativeDir === '' || relativeDir === '.' ? [] : relativeDir.split('/');
+  const names = relativeNames(relativeDir);
   const parsed: Segment[][] = [];
   for (const pattern of patterns) {
     const segments = parse(pattern);
     if (segments === null) return { result: 'unsupported', pattern };
     parsed.push(segments);
   }
-  return { result: parsed.some((segments) => matches(segments, names)) ? 'included' : 'excluded' };
+  return { result: parsed.some((segments) => matchDirectory(segments, names) === 'included') ? 'included' : 'excluded' };
+}
+
+/** Returns a matcher for install discovery, or undefined when the walk cannot prune. */
+export function workspaceDirectoryMatcher(patterns: readonly string[]): ((relativeDir: string) => DirectoryMatch) | undefined {
+  const parsed = patterns.map(pattern => parse(pattern.replace(/^\.\//, '').replace(/\/$/, '').toLowerCase()));
+  if (!parsed.every(segments => segments !== null)) return undefined;
+  return relativeDir => {
+    const names = relativeNames(relativeDir.toLowerCase());
+    let result: DirectoryMatch = 'excluded';
+    for (const segments of parsed) {
+      const match = matchDirectory(segments, names);
+      if (match === 'included') return match;
+      if (match === 'ancestor') result = match;
+    }
+    return result;
+  };
 }
