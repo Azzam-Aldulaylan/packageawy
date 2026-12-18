@@ -11,7 +11,7 @@ import java.util.concurrent.TimeUnit
 
 /** Registration slots are reserved on the reader thread before asynchronous preparation. */
 class FileWatchHandlers(private val connection: JsonRpcConnection, private val host: HostServices, private val timeoutMillis: Long = 15_000) : AutoCloseable {
-    private val watches = mutableMapOf<String, FileWatchSlot>()
+    private val watches = mutableMapOf<Long, FileWatchSlot>()
     private val scheduler = Executors.newSingleThreadScheduledExecutor { task ->
         Thread(task, "Packageawy file events").apply { isDaemon = true }
     }
@@ -22,7 +22,7 @@ class FileWatchHandlers(private val connection: JsonRpcConnection, private val h
 
     fun register() {
         connection.onClose(::close)
-        connection.onRequest("files/releaseObservation") { raw, _ ->
+        connection.onRequest("files/releaseObservation") { raw, cancel ->
             val p = Params.of(raw)
             p.only("generation")
             val value = p.raw("generation")
@@ -32,7 +32,9 @@ class FileWatchHandlers(private val connection: JsonRpcConnection, private val h
                 ?: Params.invalid("generation must be a safe nonnegative integer")
             if (generation < 0 || generation > 9007199254740991L)
                 Params.invalid("generation must be a safe nonnegative integer")
-            host.releaseObservation(generation).thenApply { com.google.gson.JsonPrimitive(it) }
+            val release = host.releaseObservation(generation)
+            cancel.onCancel { release.cancel(false) }
+            release.thenApply { com.google.gson.JsonPrimitive(it) }
         }
         connection.onRequest("files/watch") { raw, cancel ->
             val p = Params.of(raw)
@@ -40,8 +42,7 @@ class FileWatchHandlers(private val connection: JsonRpcConnection, private val h
             for (field in listOf("exact", "eventVersion", "filter")) {
                 if (p.has(field) && p.raw(field) == null) Params.invalid("Invalid $field")
             }
-            val id = p.id("watchId")
-            val key = id.toString()
+            val id = watchId(p)
             val base = runCatching { Path.of(p.string("baseDir")) }.getOrNull() ?: Params.invalid("Invalid watch base")
             if (!base.isAbsolute) Params.invalid("Watch base must be absolute")
             val glob = p.string("glob")
@@ -71,12 +72,12 @@ class FileWatchHandlers(private val connection: JsonRpcConnection, private val h
             }
             lateinit var slot: FileWatchSlot
             slot = FileWatchSlot(watch) {
-                synchronized(this) { if (watches[key] === slot) watches.remove(key) }
+                synchronized(this) { if (watches[id] === slot) watches.remove(id) }
             }
             val timeout = synchronized(this) {
                 if (closed) throw ResponseError(ErrorCodes.REQUEST_CANCELLED, "Watch session closed")
-                if (watches.containsKey(key)) Params.invalid("Duplicate watch id")
-                watches[key] = slot
+                if (watches.containsKey(id)) Params.invalid("Duplicate watch id")
+                watches[id] = slot
                 deadlines.schedule({ slot.stop(ResponseError(ErrorCodes.WATCH_REGISTRATION_TIMEOUT,
                     "Watch registration timed out"), pendingOnly = true) }, timeoutMillis, TimeUnit.MILLISECONDS)
             }
@@ -100,26 +101,35 @@ class FileWatchHandlers(private val connection: JsonRpcConnection, private val h
         connection.onRequest("files/watchExact") { raw, _ ->
             val p = Params.of(raw)
             p.only("watchId", "exact")
-            val key = p.id("watchId").toString()
+            val id = watchId(p)
             val exact = ExactWatch.parse(p.optObj("exact") ?: Params.invalid("Missing exact watch"))
-            val slot = synchronized(this) { watches[key] } ?: Params.invalid("Unknown watch")
-            slot.watch.updateExact(exact).thenCompose { slot.result }
+            val slot = synchronized(this) { watches[id] } ?: Params.invalid("Unknown watch")
+            slot.result.thenCompose { ready -> slot.watch.updateExact(exact).thenApply { ready } }
         }
         connection.onNotification("files/unwatch") { raw ->
             val p = Params.of(raw)
             p.only("watchId")
-            val key = p.id("watchId").toString()
-            synchronized(this) { watches[key] }?.stop(ResponseError(ErrorCodes.REQUEST_CANCELLED, "Watch disposed"))
+            val id = watchId(p)
+            synchronized(this) { watches[id] }?.stop(ResponseError(ErrorCodes.REQUEST_CANCELLED, "Watch disposed"))
         }
         connection.onNotification("files/watchPaths") { raw ->
             val p = Params.of(raw)
             p.only("watchId", "paths", "replace")
-            val key = p.id("watchId").toString()
+            val id = watchId(p)
             val replace = p.raw("replace")
             if (replace == null || !replace.isJsonPrimitive || !replace.asJsonPrimitive.isBoolean) Params.invalid("replace must be a boolean")
             val paths = watchPaths(p.stringList("paths"))
-            synchronized(this) { watches[key] }?.watch?.updateValidatedPaths(paths, replace.asBoolean)
+            synchronized(this) { watches[id] }?.watch?.updateValidatedPaths(paths, replace.asBoolean)
         }
+    }
+
+    private fun watchId(params: Params): Long {
+        val value = params.raw("watchId")
+        val message = "watchId must be a safe positive integer"
+        if (value == null || !value.isJsonPrimitive || !value.asJsonPrimitive.isNumber) Params.invalid(message)
+        val id = runCatching { value.asBigDecimal.longValueExact() }.getOrNull() ?: Params.invalid(message)
+        if (id !in 1L..9007199254740991L) Params.invalid(message)
+        return id
     }
 
     fun observationBarrier(): java.util.concurrent.CompletableFuture<Unit> {

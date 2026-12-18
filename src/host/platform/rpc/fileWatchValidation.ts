@@ -12,12 +12,18 @@ function absolute(value: unknown): string {
   return value;
 }
 
+export function validateWatchId(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) {
+    throw new ResponseError(ErrorCodes.InvalidParams, 'watchId must be a safe positive integer');
+  }
+  return value;
+}
+
 /** New structured events take precedence. Legacy path batches remain accepted for one release. */
 export function parseFileEvents(params: unknown): { watchId: number; paths: string[]; events: ExactFileWatchEvent[] } {
   const value = object(params);
   if (Object.keys(value).some(key => !['watchId', 'path', 'paths', 'events', 'eventVersion'].includes(key))) invalid();
-  const watchId = value['watchId'];
-  if (typeof watchId !== 'number' || !Number.isSafeInteger(watchId) || watchId <= 0) return invalid();
+  const watchId = validateWatchId(value['watchId']);
   const legacy = value['paths'] === undefined ? (value['path'] === undefined ? undefined : [value['path']]) : value['paths'];
   if (value['paths'] !== undefined && value['path'] !== undefined) invalid();
   if (legacy !== undefined && !Array.isArray(legacy)) invalid();

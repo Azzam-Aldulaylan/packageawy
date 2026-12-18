@@ -134,14 +134,15 @@ class ClientHandlersTest {
 
     @Test
     fun `file watch forwards changes with its id and unwatch disposes`() {
-        call("files/watch", mapOf("watchId" to "w7", "baseDir" to dir.toString(), "glob" to "*.json"))
+        call("files/watch", mapOf("watchId" to 7, "baseDir" to dir.toString(), "glob" to "*.json", "eventVersion" to 1))
         assertEquals("watch:*.json", nextEvent())
         host.fileListeners.single().invoke(FileWatchEvent("change", testPath("/x/package.json")))
         val (method, params) = notifications.poll(5, TimeUnit.SECONDS)!!
         assertEquals("files/didChange", method)
-        assertEquals("w7", params!!.asJsonObject["watchId"].asString)
+        assertEquals(7, params!!.asJsonObject["watchId"].asInt)
+        assertEquals(1, params.asJsonObject["eventVersion"].asInt)
         assertEquals(testPath("/x/package.json"), params.asJsonObject["paths"].asJsonArray.single().asString)
-        sidecar.sendNotification("files/unwatch", mapOf("watchId" to "w7"))
+        sidecar.sendNotification("files/unwatch", mapOf("watchId" to 7))
         assertEquals("unwatch:*.json", nextEvent())
     }
 
@@ -168,8 +169,8 @@ class ClientHandlersTest {
 
     @Test
     fun `close disposes every watch`() {
-        call("files/watch", mapOf("watchId" to "1", "baseDir" to dir.toString(), "glob" to "a"))
-        call("files/watch", mapOf("watchId" to "2", "baseDir" to dir.toString(), "glob" to "b"))
+        call("files/watch", mapOf("watchId" to 1, "baseDir" to dir.toString(), "glob" to "a"))
+        call("files/watch", mapOf("watchId" to 2, "baseDir" to dir.toString(), "glob" to "b"))
         handlers.close()
         assertTrue(host.openWatches.isEmpty())
     }
