@@ -482,7 +482,7 @@ export class DashboardController {
   setObservationPending(pending: boolean, sink?: MessageSink): void {
     const released = this.observationPending && !pending;
     this.observationPending = pending;
-    if (released && sink !== undefined && this.isEligible() && this.lastResult !== undefined) {
+    if (released && sink !== undefined && this.hasCurrentDisplayResult() && this.lastResult !== undefined) {
       this.postSnapshot(sink, toHostToWebviewMessage(this.lastResult,
         { isEmpty: this.lastResult.rows.length === 0, isStale: false }, this.options.projectInfo,
         this.options.canChangeProject, this.options.buildInfo, this.lastGeneratedAt, this.options));
@@ -517,7 +517,7 @@ export class DashboardController {
       return { status: 'failed', error: dashboardError(cause, this.options.log) };
     }
     this.postSnapshot(sink, toHostToWebviewMessage(this.lastResult,
-      { isEmpty: this.lastResult.rows.length === 0, isStale: !this.hasCurrentResult() }, this.options.projectInfo,
+      { isEmpty: this.lastResult.rows.length === 0, isStale: !this.hasCurrentDisplayResult() }, this.options.projectInfo,
       this.options.canChangeProject, this.options.buildInfo, this.lastGeneratedAt, this.options));
   }
 
@@ -554,6 +554,14 @@ export class DashboardController {
 
   private hasCurrentResult(): boolean {
     return this.projectLoadFailure === undefined && this.eligibleGeneration !== undefined && this.eligibleGeneration === this.revalidationGeneration;
+  }
+
+  /** A current scan can report registry or advisory failures even when its rows cannot authorize changes. */
+  private hasCurrentDisplayResult(): boolean {
+    return this.hasCurrentResult() || (this.projectLoadFailure === undefined &&
+      this.updateContext?.sourceGeneration === this.revalidationGeneration &&
+      this.lastResultDiskReadGeneration === this.diskReadGeneration &&
+      this.optionsDiskGeneration === this.options.scanGeneration?.());
   }
 
   /**

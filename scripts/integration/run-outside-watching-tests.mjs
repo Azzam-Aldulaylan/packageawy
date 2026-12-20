@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import { copyFile, chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createServer } from 'node:https';
@@ -42,6 +43,7 @@ for (const manager of managers) {
   const project = path.join(workspace, 'members', 'app');
   const home = path.join(root, 'home parents', 'nested', 'home');
   const profile = path.join(root, 'profile');
+  const bin = path.join(root, 'toolchain');
   const requests = [];
   const certificatePath = path.join(root, 'registry-ca.pem');
   const keyPath = path.join(root, 'registry-key.pem');
@@ -78,7 +80,8 @@ for (const manager of managers) {
     const base = `https://127.0.0.1:${server.address().port}`;
     const fixturePath = path.join(root, 'fixture.json');
     const fixture = {
-      root, opened, workspace, project, home, manager,
+      root, opened, workspace, project, home, manager, certificatePath, bin,
+      replayPath: path.join(root, 'dashboard-replay.json'),
       defaultRegistry: `${base}/default/`, scopedRegistry: `${base}/scoped/`,
       gate: path.join(root, 'install-gate'), entered: path.join(root, 'install-entered'), release: path.join(root, 'install-release'),
     };
@@ -108,7 +111,6 @@ for (const manager of managers) {
       },
     }));
     await writeFile(fixturePath, JSON.stringify(fixture));
-    const bin = path.join(root, 'toolchain');
     const modules = path.join(bin, 'node_modules');
     await mkdir(bin);
     const node = path.join(bin, process.platform === 'win32' ? 'node.exe' : 'node');
@@ -136,8 +138,21 @@ for (const manager of managers) {
         PACKAGEAWY_EXTENSION_TEST: '1', PACKAGEAWY_OUTSIDE_FIXTURE: fixturePath, PACKAGEAWY_STUB_MODULES: modules,
       },
       launchArgs: [opened, '--disable-extensions', '--disable-workspace-trust', '--skip-welcome', '--skip-release-notes',
+        // The render checks need animation frames even when the test editor is covered by another window.
+        '--disable-backgrounding-occluded-windows', '--disable-background-timer-throttling',
         `--user-data-dir=${profile}`, `--extensions-dir=${path.join(root, 'extensions')}`],
     });
+    // Replay the real editor messages under the test runner's Node version. VS Code 1.90 cannot load this JSDOM version.
+    const { dashboardRender } = await import('../../test/helpers/dashboard-render.mjs');
+    const replay = JSON.parse(await readFile(fixture.replayPath, 'utf8'));
+    let unmount;
+    const view = dashboardRender({ after: cleanup => { unmount = cleanup; } });
+    try {
+      for (const message of replay) view.replay([message]);
+      assert.match(view.dialogText() ?? '', /What changed.*Project checks.*Undo upgrade/, 'The upgrade result must stay visible after the watcher settles');
+    } finally {
+      unmount();
+    }
     console.log(`${manager}: local registry served ${requests.length} requests`);
   } finally {
     try {

@@ -2,6 +2,8 @@ const assert = require('node:assert/strict');
 const { mkdir, readFile, rename, rm, symlink, writeFile } = require('node:fs/promises');
 const { homedir } = require('node:os');
 const path = require('node:path');
+const { globalAgent } = require('node:https');
+const { rootCertificates } = require('node:tls');
 const vscode = require('vscode');
 const { waitFor, terminalEvents, fatalEvents, lastSequence, assertSnapshotRendered, dispatchAfterRevalidation, bounded } = require('./extension-host-helpers.cjs');
 const { lockText, names } = require('./outside-fixture.cjs');
@@ -28,10 +30,21 @@ function reloadEvents(snapshot, sequence) {
   });
 }
 
+function describeDashboard(error, snapshot) {
+  const { messages, ...state } = snapshot;
+  error.message += ` Dashboard state: ${JSON.stringify(state)}. Recent messages: ${JSON.stringify(messages.slice(-25).map(({ direction, message }) =>
+    [direction, message.type ?? message.status, message.pending ?? null]))}`;
+  return error;
+}
+
 async function run() {
   const fixture = JSON.parse(await readFile(process.env.PACKAGEAWY_OUTSIDE_FIXTURE, 'utf8'));
+  // Older Electron hosts ignore NODE_EXTRA_CA_CERTS. Trust the fixture CA in this test process.
+  globalAgent.options.ca = [...rootCertificates, await readFile(fixture.certificatePath, 'utf8')];
   process.env.HOME = fixture.home;
   process.env.USERPROFILE = fixture.home;
+  // VS Code can replace the inherited PATH with the login shell's PATH during launch.
+  process.env.PATH = [fixture.bin, ...(process.env.PATH ?? '').split(path.delimiter).filter(dir => dir && dir !== fixture.bin)].join(path.delimiter);
   const { manager, workspace, project, home, defaultRegistry, scopedRegistry } = fixture;
   assert.equal(path.resolve(homedir()), path.resolve(home), 'The host must read the fake home');
   console.log(`${manager}: VS Code ${vscode.version} extension host now has HOME and USERPROFILE pointing to the fake home`);
@@ -44,8 +57,13 @@ async function run() {
   await rename(path.join(project, 'package.json.fixture'), path.join(project, 'package.json'));
   const api = await bounded(extension.activate(), 'Extension activation timed out');
   assert.ok(api?.dashboard);
-  await bounded(vscode.commands.executeCommand('packageawy.openPackageJson', vscode.Uri.file(path.join(project, 'package.json'))), 'Opening the fixture dashboard timed out');
-  const initial = await waitFor(() => terminalEvents(api.dashboard.snapshot()).at(-1), 'Initial outside fixture scan');
+  const manifest = vscode.Uri.file(path.join(project, 'package.json'));
+  await bounded(vscode.commands.executeCommand('packageawy.openPackageJson', manifest), 'Opening the fixture dashboard timed out');
+  const initial = await waitFor(() => {
+    const snapshot = api.dashboard.snapshot();
+    assert.deepEqual(fatalEvents(snapshot), [], 'Initial outside fixture scan reported a fatal error');
+    return terminalEvents(snapshot).at(-1);
+  }, 'Initial outside fixture scan').catch(error => { throw describeDashboard(error, api.dashboard.snapshot()); });
   await assertSnapshotRendered(api, initial);
   assert.equal(api.dashboard.snapshot().selectedManifestPath, 'workspace/members/app/package.json');
   const row = (data, name = names[0]) => data.rows.find(candidate => candidate.name === name);
@@ -59,10 +77,9 @@ async function run() {
 
   function hostIdle(snapshot) {
     const outbound = snapshot.messages.filter(event => event.direction === 'outbound');
-    const observation = outbound.findLast(event => event.message.status === 'watch-observation');
     const display = outbound.findLast(event => ['loading', 'stale', 'scan-progress',
       'ready', 'empty', 'partial-error', 'fatal-error', 'refresh-failed'].includes(event.message.status));
-    return observation?.message.pending === false &&
+    return !snapshot.observationPending &&
       ['ready', 'empty', 'partial-error'].includes(display?.message.status);
   }
 
@@ -79,7 +96,7 @@ async function run() {
       else if (activity || idleSince === undefined) idleSince = Date.now();
       // Observe idle across native debounce and more than one host observation interval.
       return idleSince !== undefined && Date.now() - idleSince >= 2500 && snapshot;
-    }, description, 90_000);
+    }, description, 90_000).catch(error => { throw describeDashboard(error, api.dashboard.snapshot()); });
   }
 
   async function quiet(sequence, expected, description) {
@@ -252,7 +269,8 @@ async function run() {
   // Use a real dashboard mutation and the resolver-selected fixture toolchain.
   await change('mutation registry restored', () => writeFile(rootRc, `registry=${defaultRegistry}\n`), registryIs('2.0.0'));
   const reviewed = await analysis();
-  assert.notEqual(reviewed.compatibility.status, 'conflict', 'The fixture upgrade must be executable');
+  assert.notEqual(reviewed.compatibility.status, 'conflict', `The fixture upgrade must be executable. ${JSON.stringify(
+    reviewed.compatibility.resolverVerification ?? reviewed.compatibility.findings)}`);
   await writeFile(fixture.gate, 'hold the install');
   const beforeUpgrade = api.dashboard.snapshot();
   const beforeMutation = lastSequence(beforeUpgrade);
@@ -272,8 +290,7 @@ async function run() {
           reloads.includes(event)));
       if (activity.length > 0) settledSince = Date.now();
       cursor = lastSequence(snapshot);
-      const observation = snapshot.messages.findLast(event => event.message.status === 'watch-observation');
-      return observation?.message.pending === false && Date.now() - settledSince >= 2500;
+      return !snapshot.observationPending && Date.now() - settledSince >= 2500;
     }, 'Earlier mutation events did not drain before the config edit');
     assert.equal(JSON.parse(await readFile(path.join(project, 'package.json'), 'utf8')).dependencies[names[0]], '2.0.0');
     const started = performance.now();
@@ -295,18 +312,10 @@ async function run() {
     await upgrading;
     const settled = await settle('The dashboard must settle after the upgrade', beforeMutation);
     await assertSnapshotRendered(api, terminalEvents(settled).at(-1));
-    const { dashboardRender } = await import('../../test/helpers/dashboard-render.mjs');
-    let unmount;
-    const view = dashboardRender({ after: cleanup => { unmount = cleanup; } });
-    try {
-      // Replay the real host messages in the webview harness with its own request identities.
-      const initial = terminalEvents(beforeUpgrade).at(-1);
-      const messages = [initial, ...settled.messages.filter(event => event.direction === 'outbound' && event.sequence > beforeMutation)];
-      for (const { message: { delivery, sessionEpoch, ...message } } of messages) view.replay([message]);
-      assert.match(view.dialogText() ?? '', /What changed.*Project checks.*Undo upgrade/, 'The upgrade result must stay visible after the watcher settles');
-    } finally {
-      unmount();
-    }
+    const initial = terminalEvents(beforeUpgrade).at(-1);
+    const messages = [initial, ...settled.messages.filter(event => event.direction === 'outbound' && event.sequence > beforeMutation)];
+    const replay = messages.map(({ message: { delivery, sessionEpoch, ...message } }) => message);
+    await writeFile(fixture.replayPath, JSON.stringify(replay));
   } finally {
     await writeFile(fixture.release, 'release on failure');
     await upgrading;
