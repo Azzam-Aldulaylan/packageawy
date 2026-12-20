@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
+import path from 'node:path';
 import test from 'node:test';
 import {
   EXACT_WATCH_COMMITTED_PARENT_LIMIT, EXACT_WATCH_SWAP_PARENT_LIMIT, EXACT_WATCH_IDENTITY_LIMIT,
   EXACT_WATCH_EVENTS_PER_ROUND, EXACT_WATCH_REGISTRATION_LIMIT,
 } from '../out/host/exactFileWatchSwap.js';
 import { fixture, planFor, change, until } from './helpers/exact-watch-swap-fixtures.mjs';
+import { fake, insensitive } from './helpers/exact-watch-fixtures.mjs';
 
 const parentFiles = (prefix, count) => Array.from({ length: count }, (_, i) => `/${prefix}/p${i}/config`);
 const identities = (prefix, count) => Array.from({ length: count }, (_, i) => `/${prefix}/file${i}`);
@@ -136,6 +138,22 @@ test('shared lexical, physical and match paths consume one path identity', async
     return plan;
   };
   await f.commit();
+  f.swapper.dispose();
+});
+
+test('Windows absolute path spellings share the inclusive identity budget', async () => {
+  const f = fixture({ fileSystem: fake(path.win32, {}) });
+  const parent = 'C:\\work';
+  const first = `${parent}\\file`;
+  f.makePlan = () => ({
+    requests: [{ parent, pattern: '*', recursive: false, caseSensitivity: 'insensitive', files: [first], structuralPaths: [first] }],
+    identities: [{ path: first, kind: 'lexical' }, { path: 'c:/WORK/FILE', kind: 'target' },
+      ...identities('target', EXACT_WATCH_IDENTITY_LIMIT - 1).map(file => ({ path: `D:${file}`, kind: 'target' }))],
+    complete: true,
+    incomplete: [],
+  });
+  await f.commit({ scope: { folderPath: parent, homeDir: 'C:\\home', casePolicy: insensitive } });
+  assert.equal(f.registrations.length, 1);
   f.swapper.dispose();
 });
 
