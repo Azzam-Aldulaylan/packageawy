@@ -41,7 +41,6 @@ class FakeHost : HostServices {
     }
 
     override fun showQuickPick(items: List<QuickPickEntry>, settings: QuickPickSettings, cancel: CancelSignal, onOpened: () -> Unit): CompletableFuture<Int?> {
-        events.add("pick:${items.joinToString("|") { it.label }}:${settings.title}")
         quickPickOpened = onOpened
         if (confirmQuickPick) onOpened()
         val result = CompletableFuture<Int?>()
@@ -50,6 +49,7 @@ class FakeHost : HostServices {
         } else {
             result.complete(pickAnswer)
         }
+        events.add("pick:${items.joinToString("|") { it.label }}:${settings.title}")
         return result
     }
 

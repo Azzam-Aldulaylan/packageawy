@@ -3,6 +3,7 @@ import path from 'node:path';
 import { ExactFileWatchSwap } from '../../out/host/exactFileWatchSwap.js';
 import { exactFileWatchMatcher } from '../../out/host/platform/exactFileWatchMatcher.js';
 import { observeProjectInput } from '../../out/host/projectInputDependencies.js';
+import { fake } from './exact-watch-fixtures.mjs';
 
 export function deferred() {
   let resolve, reject;
@@ -103,6 +104,8 @@ export function fixture(options = {}) {
   };
   f.swapper = new ExactFileWatchSwap({
     clock,
+    // Synthetic plans and matchers in this fixture use POSIX paths on every host.
+    fileSystem: fake(path.posix, {}),
     watch(request, listener) {
       const completion = deferred(), factory = deferred();
       const registration = { request, listener, completion, factory, disposals: 0,

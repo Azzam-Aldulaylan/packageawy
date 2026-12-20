@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { writeFileSync } from 'node:fs';
 import { panel, deferred, json, lockfile, until } from './helpers/dashboard-startup.mjs';
+import { fixtureWatchPlan } from './helpers/panel-exact-watch.mjs';
 
 const kinds = ['full', 'structural', 'time', 'local-mutation', 'startup', 'ready'];
 const turn = () => new Promise(resolve => setImmediate(resolve));
@@ -19,7 +20,17 @@ test('seeded multi-project disk/scan/watcher/switch interleavings converge using
     const trace = [], reads = [], gates = new Map(), tasks = [], publications = [], writes = [];
     const disk = new Map([['a', 0], ['b', 100]]);
     const detail = () => `seed ${seed}: ${trace.join(' > ')}`;
-    const s = await panel(t, { projects: ['a', 'b'], early: false, ttl: 0 });
+    const planStarted = deferred(), allowPlan = deferred();
+    let holdPlan = false;
+    const s = await panel(t, { projects: ['a', 'b'], early: false, ttl: 0,
+      async watchPlan(...args) {
+        if (holdPlan) {
+          holdPlan = false;
+          planStarted.resolve();
+          await allowPlan.promise;
+        }
+        return fixtureWatchPlan(...args);
+      } });
     writeFileSync(path.join(s.root, 'b/package-lock.json'), lockfile.replaceAll('1.0.0', version(100)));
     s.gate.resolve();
     s.current.requestAutomaticUsageRefresh = () => {};
@@ -87,7 +98,15 @@ test('seeded multi-project disk/scan/watcher/switch interleavings converge using
       disk.set(name, disk.get(name) + 1); trace.push(`watcher:${name}`);
       writeFileSync(path.join(s.root, name, 'package-lock.json'), lockfile.replaceAll('1.0.0', version(disk.get(name))));
       const live = s.watchers.find(w => !w.disposed && w.base === path.join(s.root, name) && w.glob.includes('package-lock.json'));
-      assert.ok(live, detail());
+      if (live === undefined) {
+        // A switch can display stale rows before the new subscriptions are installed.
+        // Disk writes in that gap are picked up by the validation reread.
+        assert.equal(s.current.observation.pending, true, detail());
+        covered.add('write before registration');
+        trace.push(`no subscription:${name}`);
+        return;
+      }
+      covered.add('watch notification');
       live.listener(path.join(s.root, name, 'package-lock.json'));
     };
     const switchTo = name => {
@@ -118,12 +137,18 @@ test('seeded multi-project disk/scan/watcher/switch interleavings converge using
     };
     try {
       await s.ready();
-      // The exact review-2 schedule must converge without an extra event.
+      // Hold the first plan so the new project receives a disk write before registration.
       automatic = false;
+      holdPlan = true;
       const switching = switchTo('b');
       await until(() => pendingReads().some(read => read.name === 'b'));
       watcher();
       releaseRead(pendingReads().find(read => read.name === 'b'));
+      await planStarted.promise;
+      assert.equal(s.current.selectedProject.dir, 'b', detail());
+      assert.ok(!s.watchers.some(w => !w.disposed && w.base === path.join(s.root, 'b') && w.glob.includes('package-lock.json')), detail());
+      watcher();
+      allowPlan.resolve();
       await drain(); await switching; converged();
       assert.equal(reads.filter(read => read.name === 'b').length, 3, detail());
 
@@ -138,7 +163,7 @@ test('seeded multi-project disk/scan/watcher/switch interleavings converge using
       await drain(); converged();
 
       automatic = false;
-      for (let step = 0; step < 48; step++) {
+      for (let i = 0; i < 48; i++) {
         const event = choose(7);
         if (event === 0) switchTo(choose(2) ? 'a' : 'b');
         else if (event === 1) watcher();
@@ -156,10 +181,11 @@ test('seeded multi-project disk/scan/watcher/switch interleavings converge using
       assert.ok(writes.length > 0, detail());
     } finally {
       s.close();
+      allowPlan.resolve();
       await drain();
     }
   }
-  for (const event of [...kinds, 'read:start', 'read:succeed', 'read:fail', 'watcher', 'switch']) {
+  for (const event of [...kinds, 'read:start', 'read:succeed', 'read:fail', 'watch notification', 'write before registration', 'switch']) {
     assert.ok(covered.has(event), `scheduler exercised ${event}`);
   }
 });
