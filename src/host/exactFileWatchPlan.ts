@@ -167,9 +167,10 @@ export async function planExactFileWatches(
             links.set(key(child), target);
           }
           const destination = await target;
-          const absolute = p.isAbsolute(destination) ? destination : parent + p.sep + destination;
           const suffix = segments.slice(offset + 1);
-          const resolved = absolute + (suffix.length === 0 ? '' : p.sep + suffix.join(p.sep));
+          // Windows collapses dots when it builds the new path for a reparse. POSIX follows each link before interpreting dots.
+          const resolved = p.sep === '\\' ? p.resolve(parent, destination, ...suffix) :
+            [p.isAbsolute(destination) ? destination : parent + p.sep + destination, ...suffix].join(p.sep);
           identify(resolved, 'target');
           pending.push({ file: resolved, kind, chain: new Set([...chain, key(file)]), homeRoute: protectsHome, followFinalSymlink });
           break;

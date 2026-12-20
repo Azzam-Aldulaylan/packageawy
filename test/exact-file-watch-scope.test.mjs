@@ -21,10 +21,13 @@ for (const [label, p, root] of platforms) {
       const config = p.join(boundary, 'config');
       const target = p.join(config, 'settings.npmrc');
       const alias = p.join(boundary, '.npmrc');
+      const reentry = p.join(external, 'return');
       const system = fake(p, {
         [boundary]: directory, [external]: directory, [p.join(external, 'gate')]: directory,
         [config]: directory,
-        [alias]: external + p.sep + ['gate', '..', '..', 'project', 'config', 'settings.npmrc'].join(p.sep),
+        [reentry]: boundary,
+        [alias]: p === path.win32 ? reentry + p.sep + 'config' + p.sep + 'settings.npmrc'
+          : external + p.sep + ['gate', '..', '..', 'project', 'config', 'settings.npmrc'].join(p.sep),
       });
       // A dangling alias cannot supply a separate canonical target traversal.
       system.realpath = async name => {
@@ -93,6 +96,10 @@ for (const [label, p, root] of platforms) {
                   entries[p.join(zone, 'gate')] = 'detour' + p.sep + 'nested';
                 }
                 raw = p.join(zone, 'gate') + p.sep + [...dots, p.relative(zone, destination)].join(p.sep);
+                if (p === path.win32 && spelling === 'symlink-dots') {
+                  entries[p.join(zone, 'gate')] = '.';
+                  raw = [zone, 'detour', '..', 'gate', p.relative(zone, destination)].join(p.sep);
+                }
               }
               entries[alias] = raw;
             }

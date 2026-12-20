@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import Module, { createRequire } from 'node:module';
+import { rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { conservativeWatchPlan } from './helpers/conservative-watch-plan.mjs';
+import { files, tempDir } from './helpers/mutation-target-fixtures.mjs';
+import { until } from './helpers/dashboard-startup.mjs';
+import { watchExactFileMetadata } from '../out/host/platform/vscode/exactFileMetadataWatch.js';
 
 let subscriptions = [], failure;
 const vscode = {
@@ -31,8 +35,11 @@ try {
   ({ vsCodeFileWatcher } = createRequire(import.meta.url)('../out/host/platform/vscode/vsCodeFileWatcher.js'));
 } finally { Module._load = load; }
 
-const exact = { parent: '/work/a[1]', pattern: '*', recursive: false, caseSensitivity: 'sensitive',
-  files: ['/work/a[1]/.npmrc'], structuralPaths: ['/work/a[1]/member'] };
+const work = path.resolve('/work');
+const project = path.join(work, 'a[1]');
+const projectFile = name => path.join(project, name);
+const exact = { parent: project, pattern: '*', recursive: false, caseSensitivity: 'sensitive',
+  files: [projectFile('.npmrc')], structuralPaths: [projectFile('member')] };
 
 for (const state of ['empty', 'missing']) {
   test(`VS Code retains the production planner's conservative ${state}-target match`, async t => {
@@ -53,18 +60,18 @@ test('VS Code ready means installed subscriptions and exact mode preserves creat
   const seen = [];
   const watch = vsCodeFileWatcher(exact.parent, '*', event => seen.push(event), undefined, exact);
   assert.deepEqual(await watch.ready, { ready: true, stage: 'subscriptions-installed' });
-  assert.deepEqual(subscriptions.map(item => [item.pattern.base.fsPath, item.pattern.pattern]), [['/work/a[1]', '*'], ['/work', '*']]);
-  const emit = (kind, file) => subscriptions[0].callbacks.get(kind)({ fsPath: file });
-  emit('change', '/work/a[1]/.npmrc');
-  emit('change', '/work/a[1]/member');
-  emit('delete', '/work/a[1]/member');
-  emit('create', '/work/a[1]/member');
-  emit('create', '/work/a[1]/sibling');
-  emit('change', '/work/a[1]/member/deep');
-  assert.deepEqual(seen, [{ kind: 'change', path: '/work/a[1]/.npmrc' },
-    { kind: 'delete', path: '/work/a[1]/member' }, { kind: 'create', path: '/work/a[1]/member' }]);
+  assert.deepEqual(subscriptions.map(item => [item.pattern.base.fsPath, item.pattern.pattern]), [[project, '*'], [work, '*']]);
+  const emit = (kind, file) => subscriptions[0].callbacks.get(kind)({ fsPath: projectFile(file) });
+  emit('change', '.npmrc');
+  emit('change', 'member');
+  emit('delete', 'member');
+  emit('create', 'member');
+  emit('create', 'sibling');
+  emit('change', 'member/deep');
+  assert.deepEqual(seen, [{ kind: 'change', path: projectFile('.npmrc') },
+    { kind: 'delete', path: projectFile('member') }, { kind: 'create', path: projectFile('member') }]);
   watch.dispose(); watch.dispose();
-  emit('create', '/work/a[1]/member');
+  emit('create', 'member');
   assert.equal(seen.length, 3);
   assert.ok(subscriptions.every(item => item.disposed && item.removed === 3));
 });
@@ -90,7 +97,7 @@ test('enclosing shallow subscription delivers structural events for an explicitl
   subscriptions[1].callbacks.get('delete')({ fsPath: exact.parent });
   subscriptions[1].callbacks.get('create')({ fsPath: exact.parent });
   subscriptions[1].callbacks.get('change')({ fsPath: exact.parent });
-  subscriptions[1].callbacks.get('delete')({ fsPath: '/work/unrelated' });
+  subscriptions[1].callbacks.get('delete')({ fsPath: path.join(work, 'unrelated') });
   assert.deepEqual(seen, [{ kind: 'delete', path: exact.parent }, { kind: 'create', path: exact.parent }]);
   watch.dispose();
 });
@@ -100,7 +107,7 @@ test('exact replacements reuse installed subscriptions and stop at disposal', as
   const seen = [];
   const watch = vsCodeFileWatcher(exact.parent, '*', event => seen.push(event), undefined, exact);
   await watch.ready;
-  const next = { ...exact, files: ['/work/a[1]/other'], structuralPaths: [exact.parent] };
+  const next = { ...exact, files: [projectFile('other')], structuralPaths: [exact.parent] };
   assert.equal((await watch.updateExact(next)).ready, true);
   assert.equal(subscriptions.length, 2);
   subscriptions[0].callbacks.get('change')({ fsPath: exact.files[0] });
@@ -125,4 +132,42 @@ test('VS Code source filtering rejects unrelated content churn and retains struc
   emit('create', 'src.v2'); emit('delete', 'src.v2'); emit('change', 'src/index.ts');
   assert.equal(seen.length, 3);
   watch.dispose();
+});
+
+test('outside metadata observation follows real edits and ancestor renames', async t => {
+  const root = await tempDir(t);
+  await files(root, { 'outside [literal] {folder}/nested/.npmrc': 'before' });
+  const ancestor = path.join(root, 'outside [literal] {folder}');
+  const parent = path.join(ancestor, 'nested');
+  const file = path.join(parent, '.npmrc');
+  const request = { ...exact, parent, files: [file], structuralPaths: [file, parent] };
+  const seen = [];
+  const watch = watchExactFileMetadata(request, event => seen.push(event), 10);
+  t.after(() => watch.dispose());
+  assert.deepEqual(await watch.ready, { ready: true, stage: 'subscriptions-installed' });
+
+  await writeFile(path.join(parent, 'unrelated.txt'), 'sibling');
+  assert.equal((await watch.updateExact(request)).ready, true);
+  assert.deepEqual(seen, []);
+
+  await writeFile(file, 'after');
+  await until(() => seen.length > 0);
+  assert.deepEqual(seen.splice(0), [{ kind: 'change', path: file }]);
+
+  const away = `${ancestor} away`;
+  await rename(ancestor, away);
+  await until(() => seen.length >= 2);
+  assert.deepEqual(seen.splice(0), [{ kind: 'delete', path: file }, { kind: 'delete', path: parent }]);
+  await rename(away, ancestor);
+  await until(() => seen.length >= 2);
+  assert.deepEqual(seen.splice(0), [{ kind: 'create', path: file }, { kind: 'create', path: parent }]);
+
+  const other = path.join(parent, 'other.npmrc');
+  assert.equal((await watch.updateExact({ ...request, files: [other], structuralPaths: [] })).ready, true);
+  await writeFile(file, 'retired');
+  await writeFile(other, 'added');
+  await until(() => seen.length > 0);
+  assert.deepEqual(seen, [{ kind: 'create', path: other }]);
+  watch.dispose();
+  assert.deepEqual(await watch.updateExact(request), { ready: false, reason: 'disposed' });
 });
