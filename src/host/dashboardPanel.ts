@@ -119,6 +119,7 @@ export interface DashboardPanelIntegrationTestSnapshot {
   packageManager: 'npm' | 'pnpm' | null;
   sourceEventGeneration: number;
   hasCurrentResult: boolean;
+  observationPending: boolean;
   messages: readonly DashboardPanelIntegrationTestEvent[];
 }
 
@@ -525,6 +526,7 @@ export class DashboardPanel {
         packageManager: null,
         sourceEventGeneration: 0,
         hasCurrentResult: false,
+        observationPending: false,
         messages: [],
       };
     }
@@ -540,6 +542,7 @@ export class DashboardPanel {
       packageManager: current.selectedPackageManager,
       sourceEventGeneration: current.smartCleanupSourceGeneration,
       hasCurrentResult: current.controller?.lastResultEvidence(true) != null,
+      observationPending: current.observation.pending,
       messages: current.integrationTestMessages.map((event) => ({ ...event })),
     };
   }
