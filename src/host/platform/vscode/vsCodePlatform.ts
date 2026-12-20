@@ -1,5 +1,6 @@
 import { waitForUser } from '../../requestContext.js';
 import { vsCodeFileWatcher } from './vsCodeFileWatcher.js';
+import { watchExactFileMetadata } from './exactFileMetadataWatch.js';
 import type { ExactFileWatchRequest, ExactFileWatchListener } from '../fileWatchRegistration.js';
 import { type FileWatchFilter, type FileWatcher } from '../fileWatchFilter.js';
 /** HostPlatform on the VS Code extension API. */
@@ -320,6 +321,9 @@ export class VsCodePlatform implements HostPlatform {
   }
 
   watchExactFiles(request: ExactFileWatchRequest, listener: ExactFileWatchListener): FileWatcher {
+    if (process.platform === 'win32' && vscode.workspace.getWorkspaceFolder(vscode.Uri.file(request.parent)) === undefined) {
+      return watchExactFileMetadata(request, listener);
+    }
     return vsCodeFileWatcher(request.parent, '*', listener, undefined, request);
   }
 

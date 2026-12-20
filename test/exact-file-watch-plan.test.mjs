@@ -86,15 +86,17 @@ for (const [label, p, root] of [['POSIX', path.posix, '/'], ['Windows', path.win
   for (const owner of ['opened folder', 'home']) {
     for (const state of ['missing', 'non-directory']) {
       for (const route of ['absolute', 'relative', 'leaving-boundary']) {
-        test(`${label} ${owner} watches a ${state} external frontier before ${route} symlink target dots`, async () => {
+        test(`${label} ${owner} watches a ${state} external frontier in a ${route} link target with dots`, async () => {
           const boundary = p.join(root, 'project');
           const external = p.join(root, 'external');
           const gate = p.join(external, 'gate');
           const config = p.join(boundary, '.npmrc');
-          // Keep the raw target: joining it would erase the gate that resolution must traverse.
           const prefix = route === 'relative' ? '..' : route === 'leaving-boundary' ? boundary + p.sep + '..' : root.slice(0, -1);
-          const destination = prefix + p.sep
-            + ['external', 'gate', '..', '..', 'project', owner === 'home' ? '.npmrc' : 'settings.npmrc'].join(p.sep);
+          const leaf = owner === 'home' ? '.npmrc' : 'settings.npmrc';
+          // Windows collapses dots during reparse. Keep the gate in its normalized target.
+          const tail = p === path.win32 ? ['external', 'gate', 'unused', '..', leaf]
+            : ['external', 'gate', '..', '..', 'project', leaf];
+          const destination = prefix + p.sep + tail.join(p.sep);
           const entries = { [boundary]: directory, [external]: directory, [config]: destination };
           if (state === 'non-directory') entries[gate] = file;
           const watchScope = owner === 'home' ? scope(p.join(root, 'opened'), boundary) : scope(boundary);
@@ -283,7 +285,8 @@ test('a symlink above the opened boundary uses its physical boundary without req
   assert.ok(plan.requests.every(request => request.parent.startsWith(path.join(root, 'real/project'))));
 });
 
-test('dot segments in symlink targets resolve after the preceding symlink', async t => {
+// Windows reparses relative link targets after collapsing their dot segments.
+test('POSIX dot segments in symlink targets resolve after the preceding symlink', { skip: process.platform === 'win32' }, async t => {
   const root = await tempDir(t);
   await files(root, { 'real/nested/placeholder': '', 'real/.npmrc': '', 'links/.npmrc': '' });
   await symlink(path.join(root, 'real/nested'), path.join(root, 'links/alias'), 'junction');
@@ -299,7 +302,7 @@ test('dot segments in symlink targets resolve after the preceding symlink', asyn
 });
 
 
-test('symlink traversal dots do not create a false cycle with the lexical input', async t => {
+test('POSIX symlink traversal dots do not create a false cycle with the lexical input', { skip: process.platform === 'win32' }, async t => {
   const root = await tempDir(t);
   await files(root, { 'real/nested/placeholder': '', 'real/config': '' });
   await symlink(path.join(root, 'real/nested'), path.join(root, 'alias'), 'junction');
@@ -308,6 +311,37 @@ test('symlink traversal dots do not create a false cycle with the lexical input'
   assert.equal(plan.complete, true);
   assert.ok(requestAt(plan, root).files.includes(path.join(root, 'alias')));
   assert.ok(requestAt(plan, path.join(root, 'real')).files.includes(path.join(root, 'real/config')));
+});
+
+test('Windows link traversal collapses dots before following the next link', async () => {
+  const p = path.win32;
+  const root = 'C:\\work';
+  const name = suffix => p.join(root, suffix);
+  const config = name('config');
+  const target = name('links/.npmrc');
+  const entries = { [root]: directory, [name('links')]: directory, [target]: file,
+    [name('links/alias')]: name('real/nested'), [name('real')]: directory, [name('real/nested')]: directory,
+    [name('real/.npmrc')]: file, [config]: 'links\\alias\\..\\.npmrc' };
+  const system = fake(p, entries);
+  system.realpath = async file => file === config ? target : file;
+  const plan = await planExactFileWatches(input(config), scope(root), system);
+  assert.equal(plan.complete, true);
+  assert.deepEqual(requestAt(plan, name('links')).files, [target]);
+  assert.ok(!plan.requests.some(request => request.structuralPaths.includes(name('links/alias'))));
+  assert.ok(!requestAt(plan, name('real')));
+
+  entries[config] = 'alias\\..\\config';
+  entries[name('alias')] = name('real/nested');
+  entries[name('real/config')] = file;
+  system.realpath = async file => {
+    if (file === config) throw Object.assign(new Error('link cycle'), { code: 'ELOOP' });
+    return file;
+  };
+  const cycle = await planExactFileWatches(input(config), scope(root), system);
+  assert.equal(cycle.complete, false);
+  assert.deepEqual(cycle.incomplete, [{ path: config, reason: 'symlink-cycle' }]);
+  assert.deepEqual(requestAt(cycle, root).files, [config]);
+  assert.ok(!requestAt(cycle, name('real')));
 });
 
 test('POSIX boundary names ending in a literal backslash retain descendant protection', async () => {

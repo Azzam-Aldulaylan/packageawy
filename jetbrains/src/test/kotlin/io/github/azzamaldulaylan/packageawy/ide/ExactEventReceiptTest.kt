@@ -57,6 +57,22 @@ class ExactEventReceiptTest {
     }
 
     @Test
+    fun `native and sampled path spellings share a receipt`() {
+        Fixture().use { f ->
+            val nativePath = path.parent.resolve(".").resolve(path.fileName).toString().replace('\\', '/')
+            val native = FileWatchEvent("change", nativePath)
+            val sampled = FileWatchEvent("change", path.toString())
+            f.native(native)
+            f.fallback(sampled)
+            assertEquals(listOf(native), f.events)
+
+            f.signature = present.copy(ctime = 4L)
+            f.fallback(sampled)
+            assertEquals(listOf(native, sampled), f.events)
+        }
+    }
+
+    @Test
     fun `a late sample after native A rereads cannot receipt an unnotified write B`() {
         Fixture().use { f ->
             val event = FileWatchEvent("change", path.toString())

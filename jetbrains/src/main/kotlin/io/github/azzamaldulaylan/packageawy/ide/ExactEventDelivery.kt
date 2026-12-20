@@ -158,7 +158,8 @@ internal class ExactEventDelivery(
         val targets = if (isNative) delivery.targets else targets(delivery.events)
         val events = targets.mapValues { (recipient, changes) ->
             changes.filter { event ->
-                val paths = observation?.origins?.filterKeys { it.toString() in event.paths }
+                val eventPaths = event.paths.map { Path.of(it).normalize() }.toSet()
+                val paths = observation?.origins?.filterKeys { it in eventPaths }
                     ?.values?.flatten()?.toSet().orEmpty()
                 val suppressed = !isNative && paths.isNotEmpty() && paths.all { path ->
                     equivalent(ledger[recipient to path], signature(checkNotNull(observation), path))
