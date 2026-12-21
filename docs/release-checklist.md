@@ -51,10 +51,10 @@ The workflow then does the following:
 
 If a store job fails after another store succeeds, use **Re-run failed jobs**. The successful store jobs stay complete. The JetBrains job signs the verified ZIP and saves the signed artifact before publishing. On retry, it replaces that artifact and checks Marketplace for the same plugin version across channels. If the version is already present, including pending review when the API shows it, the job logs a notice and skips publication successfully. Any API error fails the job. Every job that checks secrets or publishes uses the `release` environment.
 
-The release checks can also be run locally before starting the workflow:
+Run the release checks locally with `--pre-release false` for stable releases with an even minor version. Use `--pre-release true` for pre-releases with an odd minor version.
 
 ```bash
-node scripts/release/release-checks.mjs verify --pre-release true
+node scripts/release/release-checks.mjs verify --pre-release false
 ```
 
 To check signing locally, use Java 21 and OpenSSL and run `node scripts/release/check-jetbrains-signing.mjs`. The check generates a temporary self-signed certificate, signs a fixture ZIP with `buildPlugin` excluded, and verifies the signature. It replaces the upload action with local assertions and removes the temporary files afterward. Add `--offline` when the Gradle dependencies are already cached.

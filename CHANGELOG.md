@@ -8,31 +8,33 @@ All notable changes to Packageawy are listed here. The format follows [Keep a Ch
 
 ### Added
 
-- The dashboard updates by itself when selected outside files change: `~/.npmrc`, the `.npmrc` next to the lockfile, workspace `package.json` and `pnpm-workspace.yaml` files above the project, lockfiles between the project and the opened folder, and pnpmfiles. This works in VS Code and JetBrains IDEs.
+- The dashboard updates by itself when selected outside files change, including `~/.npmrc`, the `.npmrc` next to the lockfile, workspace `package.json` and `pnpm-workspace.yaml` files above the project, lockfiles between the project and the opened folder, and pnpmfiles. VS Code and JetBrains IDEs also pick up changes to linked `.npmrc` files, including on Windows.
 
 ### Fixed
 
 - Refresh allows more time to choose a project without showing "Not available right now".
 - Refresh shows the project you picked, also when an earlier result arrives first.
-- Overlapping registry checks prevent older requests from replacing newer cached version data.
-- The upgrade result stays visible while the dashboard refreshes.
-- After a rollback, the backup screen says your dependency files are restored and lets you review the saved files before deleting the backup.
+- In JetBrains IDEs, the dashboard catches edits made while it opens. If a file watching reply is lost, the dashboard can recover and let you change dependencies again.
+- An older registry response no longer replaces newer package version information.
+- The upgrade result stays visible while the dashboard refreshes. Change results clear when you restore from or delete their backup, or when it becomes unavailable.
+- After a completed rollback, the backup screen says your dependency files are restored and lets you review the saved files. Packageawy asks for confirmation before deleting the backup.
 - A workspace member opened on its own points you to the workspace root. In a pnpm workspace, Packageawy does not run npm in that member.
-- The dashboard names a registry that uses HTTP and explains that Packageawy only connects to registries over HTTPS.
+- The dashboard names registries that use HTTP and explains that update checks require HTTPS.
 - In JetBrains IDEs, the install console shows package manager colors and prompts without raw escape codes.
 - Yarn and Bun projects no longer get advice to run npm install.
-- When a registry cannot be reached, the dashboard says why: its certificate could not be verified, the connection was refused, or no connection could be made.
+- Registry errors appear when the dashboard first loads and explain certificate failures, refused connections, or other connection problems. When a project has TLS settings, certificate notices explain how update checks handle npm's `cafile` setting.
 - Registry names in dashboard notices include the port when it is not the default.
 - Change results say when no project checks are set up, instead of reading like a failed check.
-- An invalid package.json or lockfile is named in the error, which points to Retry.
-- If project files or the Git branch change while an upgrade or fix is installing, Packageawy no longer reports it as done. It names what changed, keeps the backup, does not offer Undo, and says to run your install command.
-- If that install stops or fails, the result names any package.json that still contains the change and points to recovery.
-- Confirming an upgrade while project data is refreshing keeps the review open so you can try again.
+- The dashboard names files with invalid JSON or YAML. It points to Retry when project files are invalid, missing, or unreadable.
+- If project files, peer dependency settings, or the Git checkout change during an upgrade or fix install, Packageawy no longer reports it as done. The result explains what changed, including edits to a workspace member's `package.json`. Packageawy keeps the backup, does not offer Undo, and shows how to reinstall if the install finishes.
+- If that install stops or fails, the result points to recovery. It says `package.json` still contains the upgrade only when the file matches what the upgrade wrote.
+- If you confirm an upgrade during a refresh, the review stays open for another try only when the details it checks still match. If they change, start a fresh review.
 - Recovery names the operation when explaining what happens if you delete the backup.
-- A project with no dependencies no longer shows a missing lockfile notice.
+- A standalone project with no dependencies no longer shows a missing lockfile notice.
 - Incomplete recovery explains how to keep repaired files and gives reinstall advice when files were restored.
-- Transitive fix review shows the npm or pnpm command that uses the reviewed lockfile.
+- Transitive fix review shows `npm ci` or `pnpm install --frozen-lockfile` for the reviewed lockfile. It describes version changes in plain words and makes notices about unavailable fixes easier to read.
 - Removing a single dependency shows Apply dependency removal in the terminal title.
+- Excluded build output no longer restarts usage checks in large projects.
 
 ## [1.0.5] - 2026-12-10
 
