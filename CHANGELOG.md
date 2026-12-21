@@ -4,6 +4,8 @@ All notable changes to Packageawy are listed here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-22
+
 ### Added
 
 - The dashboard updates by itself when selected outside files change: `~/.npmrc`, the `.npmrc` next to the lockfile, workspace `package.json` and `pnpm-workspace.yaml` files above the project, lockfiles between the project and the opened folder, and pnpmfiles. This works in VS Code and JetBrains IDEs.
@@ -306,6 +308,7 @@ First public pre-release.
 - Rejects unresolved `${...}` values in project `.npmrc` registry settings and never stores auth tokens.
 - Re-reads the project right before every change and stops rollback if it sees dependency files changed.
 
+[1.2.0]: https://github.com/Azzam-Aldulaylan/packageawy/releases/tag/v1.2.0
 [1.0.5]: https://github.com/Azzam-Aldulaylan/packageawy/releases/tag/v1.0.5
 [1.0.4]: https://github.com/Azzam-Aldulaylan/packageawy/releases/tag/v1.0.4
 [1.0.3]: https://github.com/Azzam-Aldulaylan/packageawy/releases/tag/v1.0.3
