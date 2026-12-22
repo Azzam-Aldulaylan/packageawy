@@ -10,7 +10,7 @@ npm run test:release
 npm run package -- --out packageawy-<version>.vsix
 ```
 
-For a pre-release, add `--pre-release` to the package command. Use an odd minor version for pre-releases (for example `0.9.0`) and an even one for stable releases, as the Marketplace recommends.
+Version numbers go up one step at a time: `1.2.1` after `1.2.0` for fixes, `1.3.0` for new features. For a pre-release, add `--pre-release` to the package command and give the later stable release its own higher version.
 
 - [ ] CI passes on Ubuntu and Windows for both the current and the minimum supported VS Code version, and the packaged VSIX smoke test passes on Ubuntu, Windows and macOS.
 - [ ] `npx vsce ls` lists only the runtime bundles, `package.json`, README, changelog, license, `ThirdPartyNotices.txt`, and the icons.
@@ -30,7 +30,7 @@ Releases are published by the **Release** workflow. It runs only when started by
 2. Choose **Run workflow** and keep the default branch selected.
 3. Choose the inputs:
    - **expected_sha**: required for dry runs and real releases. Paste the release candidate's full 40-character lowercase hex commit SHA. The workflow rejects an empty or malformed value, or a value that differs from the dispatched commit (`github.sha`), before packaging or publication.
-   - **pre_release**: on for a pre-release. The workflow fails when the channel does not match the odd and even minor version rule above.
+   - **pre_release**: on for a pre-release, off for a stable release.
    - **publish_marketplace**: publish to the Visual Studio Marketplace.
    - **publish_open_vsx**: publish to Open VSX.
    - **publish_jetbrains**: publish the JetBrains plugin to JetBrains Marketplace.
@@ -41,7 +41,7 @@ Start with **dry_run** on and test that run's packaged artifacts. After approval
 
 The workflow then does the following:
 
-- Runs lint first. Verifies the default branch and expected candidate SHA early in verification. Checks the version, dated changelog section, release channel, existing tag, and existing versions in the VS Code Marketplace and Open VSX. Runs the typecheck and tests.
+- Runs lint first. Verifies the default branch and expected candidate SHA early in verification. Checks the version, dated changelog section, existing tag, and existing versions in the VS Code Marketplace and Open VSX. Runs the typecheck and tests.
 - Packages the VSIX once, checks its contents, and records its SHA-256.
 - Installs that VSIX into a clean VS Code on Linux, Windows and macOS and opens the dashboard.
 - Always builds and tests the JetBrains plugin with the production bundles and real sidecar. Verifies it against WebStorm and records the plugin ZIP's SHA-256 before any publishing starts.
@@ -51,10 +51,10 @@ The workflow then does the following:
 
 If a store job fails after another store succeeds, use **Re-run failed jobs**. The successful store jobs stay complete. The JetBrains job signs the verified ZIP and saves the signed artifact before publishing. On retry, it replaces that artifact and checks Marketplace for the same plugin version across channels. If the version is already present, including pending review when the API shows it, the job logs a notice and skips publication successfully. Any API error fails the job. Every job that checks secrets or publishes uses the `release` environment.
 
-Run the release checks locally with `--pre-release false` for stable releases with an even minor version. Use `--pre-release true` for pre-releases with an odd minor version.
+Run the release checks locally:
 
 ```bash
-node scripts/release/release-checks.mjs verify --pre-release false
+node scripts/release/release-checks.mjs verify
 ```
 
 To check signing locally, use Java 21 and OpenSSL and run `node scripts/release/check-jetbrains-signing.mjs`. The check generates a temporary self-signed certificate, signs a fixture ZIP with `buildPlugin` excluded, and verifies the signature. It replaces the upload action with local assertions and removes the temporary files afterward. Add `--offline` when the Gradle dependencies are already cached.
