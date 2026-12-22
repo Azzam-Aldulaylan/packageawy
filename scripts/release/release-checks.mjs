@@ -1,12 +1,11 @@
 // Checks run by the Release workflow before anything is built or published,
 // and the release notes it attaches to the GitHub release.
 //
-//   node scripts/release/release-checks.mjs verify [--pre-release true|false] [--offline]
+//   node scripts/release/release-checks.mjs verify [--offline]
 //   node scripts/release/release-checks.mjs notes [version]
 //   node scripts/release/release-checks.mjs version
 //
-// `verify` fails when the pre-release input conflicts with the minor version,
-// when package.json's version has no dated changelog section,
+// `verify` fails when package.json's version has no dated changelog section,
 // when the tag v<version> is already on the remote, or when the version is
 // already on the Marketplace or Open VSX. The two store lookups are best
 // effort: when a store cannot be reached the check is skipped with a warning.
@@ -64,12 +63,6 @@ export function extractReleaseNotes(changelog, version) {
   return section.body;
 }
 
-/** The Marketplace convention: an odd minor version is a pre-release line. */
-export function isPreReleaseMinor(version) {
-  const minor = Number(version.split('.')[1]);
-  return minor % 2 === 1;
-}
-
 /** Tag names from `git ls-remote --tags` output, without peeled `^{}` entries. */
 export function parseRemoteTags(lsRemoteOutput) {
   const tags = new Set();
@@ -105,7 +98,7 @@ export function parseOpenVsxVersions(json) {
  * up (offline) or could not be reached. Returns the errors that stop the
  * release, warnings, and informational lines.
  */
-export function evaluateRelease({ version, changelog, preRelease, remoteTags, marketplaceVersions, openVsxVersions }) {
+export function evaluateRelease({ version, changelog, remoteTags, marketplaceVersions, openVsxVersions }) {
   const errors = [];
   const warnings = [];
   const info = [];
@@ -126,14 +119,6 @@ export function evaluateRelease({ version, changelog, preRelease, remoteTags, ma
     errors.push(`The CHANGELOG.md section for ${version} is empty.`);
   } else {
     info.push(`CHANGELOG.md has a section for ${version} dated ${section.date}.`);
-  }
-
-  if (preRelease !== undefined && isPreReleaseMinor(version) !== preRelease) {
-    errors.push(
-      preRelease
-        ? `${version} has an even minor version and requires --pre-release false for a stable release.`
-        : `${version} has an odd minor version and requires --pre-release true for a pre-release.`
-    );
   }
 
   const tag = `v${version}`;
@@ -212,11 +197,6 @@ async function lookUpOpenVsxVersions() {
   }
 }
 
-function readFlag(args, name) {
-  const index = args.indexOf(name);
-  return index === -1 ? undefined : args[index + 1];
-}
-
 // GitHub Actions turns these prefixes into annotations on the run summary.
 const inActions = process.env['GITHUB_ACTIONS'] === 'true';
 function report(kind, message) {
@@ -225,8 +205,6 @@ function report(kind, message) {
 }
 
 async function verify(args) {
-  const preReleaseFlag = readFlag(args, '--pre-release');
-  const preRelease = preReleaseFlag === undefined ? undefined : preReleaseFlag === 'true';
   const offline = args.includes('--offline');
   const version = await readPackageVersion();
   const changelog = await readChangelog();
@@ -234,7 +212,7 @@ async function verify(args) {
     ? [undefined, undefined, undefined]
     : await Promise.all([lookUpRemoteTags(`v${version}`), lookUpMarketplaceVersions(), lookUpOpenVsxVersions()]);
 
-  const result = evaluateRelease({ version, changelog, preRelease, remoteTags, marketplaceVersions, openVsxVersions });
+  const result = evaluateRelease({ version, changelog, remoteTags, marketplaceVersions, openVsxVersions });
   for (const line of result.info) report('info', line);
   for (const line of result.warnings) report('warning', line);
   for (const line of result.errors) report('error', line);
