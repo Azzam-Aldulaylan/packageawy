@@ -96,6 +96,7 @@ export interface ScanDataAvailability {
   updates: 'complete' | 'partial';
   advisories: 'complete' | 'partial' | 'unavailable' | 'off';
   unavailableUpdatePackages: string[];
+  blockedRegistryUpdates?: Record<string, string>;
   /**
    * The subset of unavailable packages whose registry asked for sign-in
    * (401/403), grouped by registry host. Absent when there are none.
@@ -282,6 +283,7 @@ export interface ResolvedRegistry {
   source: 'project-npmrc' | 'user-npmrc' | 'default';
   /** Scoped overrides, e.g. "@myco" -> "https://registry.myco.com". */
   scoped: Record<string, string>;
+  blocked?: string[];
   /** The project or its workspace root sets an npm TLS option. */
   projectTlsSettings?: true;
 }

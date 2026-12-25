@@ -26,6 +26,8 @@
  */
 
 import type { ResolvedRegistry } from '../types.js';
+import { blockedRegistryNotice, REGISTRY_SETTING } from '../diagnostics.js';
+import { FetchError } from './http.js';
 
 export const DEFAULT_REGISTRY = 'https://registry.npmjs.org';
 
@@ -72,7 +74,7 @@ export function containsExpansion(value: string): boolean {
  */
 export function parseNpmrc(contents: string): ParseResult {
   const entries: NpmrcEntry[] = [];
-  const rejectedForExpansion: string[] = [];
+  const rejectedForExpansion = new Set<string>();
 
   for (const rawLine of contents.split(/\r?\n/)) {
     const line = rawLine.trim();
@@ -92,17 +94,21 @@ export function parseNpmrc(contents: string): ParseResult {
         (value.startsWith("'") && value.endsWith("'")))
     ) {
       value = value.slice(1, -1);
+    } else {
+      // npm drops a comment after the value.
+      value = value.replace(/\s[;#].*$/, '').trimEnd();
     }
 
     if (containsExpansion(value)) {
-      rejectedForExpansion.push(key); // Rule 2.
+      rejectedForExpansion.add(key); // Rule 2.
       continue;
     }
 
+    rejectedForExpansion.delete(key);
     entries.push({ key, value });
   }
 
-  return { entries, rejectedForExpansion };
+  return { entries, rejectedForExpansion: [...rejectedForExpansion] };
 }
 
 /** Only https/http URLs are usable as a registry. */
@@ -213,7 +219,8 @@ export function resolveRegistry(options: ResolveOptions): ResolveResult {
   let url = DEFAULT_REGISTRY;
   let source: ResolvedRegistry['source'] = 'default';
   const scoped: Record<string, string> = {};
-  const rejectedForExpansion: string[] = [];
+  const rejectedForExpansion = new Set<string>();
+  const routes = new Map<string, string | null>();
   let projectTlsSettings = false;
 
   const layers: Array<{
@@ -236,29 +243,39 @@ export function resolveRegistry(options: ResolveOptions): ResolveResult {
   for (const layer of layers) {
     if (layer.text === undefined) continue;
     const parsed = parseNpmrc(layer.text);
-    rejectedForExpansion.push(...parsed.rejectedForExpansion);
-
     for (const entry of parsed.entries) {
+      rejectedForExpansion.delete(entry.key);
       if (layer.origin === 'project-npmrc' && (
         (entry.key === 'strict-ssl' && /^(?:true|false)$/i.test(entry.value)) ||
         ((entry.key === 'cafile' || entry.key === 'ca' || entry.key === 'ca[]') && entry.value !== '')
       )) projectTlsSettings = true;
-      if (entry.key === 'registry') {
-        if (isUsableRegistryUrl(entry.value)) {
-          url = entry.value;
-          source = layer.origin;
-        }
-        continue;
-      }
-      // Rule 3: @scope:registry gets validated exactly like the top-level key.
-      const scopeMatch = /^(@[^:]+):registry$/.exec(entry.key);
-      if (scopeMatch?.[1] !== undefined && isUsableRegistryUrl(entry.value)) {
-        scoped[scopeMatch[1]] = entry.value;
-      }
+      if (!REGISTRY_SETTING.test(entry.key)) continue;
+      routes.set(entry.key, isUsableRegistryUrl(entry.value) ? entry.value : null);
+      if (entry.key === 'registry') source = layer.origin;
+    }
+    for (const key of parsed.rejectedForExpansion) {
+      rejectedForExpansion.add(key);
+      if (REGISTRY_SETTING.test(key)) routes.set(key, null);
     }
   }
 
-  return { registry: { url, source, scoped, ...(projectTlsSettings ? { projectTlsSettings: true } : {}) }, rejectedForExpansion };
+  const blocked: string[] = [];
+  for (const [key, value] of routes) {
+    if (value === null) blocked.push(key);
+    else if (key === 'registry') url = value;
+    else scoped[key.slice(0, -':registry'.length)] = value;
+  }
+  if (blocked.includes('registry')) source = 'default';
+  return {
+    registry: { url, source, scoped, ...(blocked.length ? { blocked } : {}), ...(projectTlsSettings ? { projectTlsSettings: true } : {}) },
+    rejectedForExpansion: [...rejectedForExpansion],
+  };
+}
+
+export class BlockedRegistryError extends FetchError {
+  constructor(readonly setting: string) {
+    super('BAD_URL', blockedRegistryNotice([setting]));
+  }
 }
 
 /**
@@ -267,8 +284,13 @@ export function resolveRegistry(options: ResolveOptions): ResolveResult {
  * already-validated URLs and never affects URL structure.
  */
 export function registryForPackage(registry: ResolvedRegistry, packageName: string): string {
-  if (!packageName.startsWith('@')) return registry.url;
   const slash = packageName.indexOf('/');
-  if (slash <= 1) return registry.url;
-  return registry.scoped[packageName.slice(0, slash)] ?? registry.url;
+  if (packageName.startsWith('@') && slash > 1) {
+    const scope = packageName.slice(0, slash);
+    const key = `${scope}:registry`;
+    if (registry.blocked?.includes(key)) throw new BlockedRegistryError(key);
+    if (registry.scoped[scope] !== undefined) return registry.scoped[scope];
+  }
+  if (registry.blocked?.includes('registry')) throw new BlockedRegistryError('registry');
+  return registry.url;
 }

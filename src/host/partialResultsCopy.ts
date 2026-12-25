@@ -11,6 +11,7 @@
  */
 
 import type { DashboardData } from './webviewProtocol.js';
+import { blockedRegistryNotice } from '../core/diagnostics.js';
 
 const AUDIT_SENTENCES = {
   'npm-not-found': 'npm was not found, so vulnerability fixes are estimated.',
@@ -70,6 +71,11 @@ export function partialResultsText(data: DashboardData): string | null {
       sentences.push('Packageawy only connects to registries over HTTPS.');
     }
     const explained = new Set([...insecurePackages, ...signInRequired.flatMap((group) => group.packages)]);
+    const blocked = Object.entries(data.availability.blockedRegistryUpdates ?? {});
+    if (blocked.length > 0) {
+      sentences.push(blockedRegistryNotice([...new Set(blocked.map(([, key]) => key))]));
+      for (const [name] of blocked) explained.add(name);
+    }
     for (const { reason, registryHost, packages } of registryConnectionFailures) {
       if (reason === 'certificate') {
         const certificate = `Packageawy could not verify the HTTPS certificate for ${registryHost}.`;

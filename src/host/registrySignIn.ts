@@ -28,13 +28,10 @@ export function signInHostsByPackage(availability: ScanDataAvailability): Map<st
   return hosts;
 }
 
-/**
- * Update information counts as complete when every package without it is on
- * a registry that asked for sign-in. Those packages have no upgrade target,
- * so they never block upgrades for the rest of the project.
- */
+/** Packages on blocked or sign-in-required registries have no upgrade target. */
 export function updatesSettled(availability: ScanDataAvailability): boolean {
   if (availability.updates === 'complete') return true;
   const signIn = signInHostsByPackage(availability);
-  return availability.unavailableUpdatePackages.every((name) => signIn.has(name));
+  return availability.unavailableUpdatePackages.every((name) =>
+    signIn.has(name) || Object.hasOwn(availability.blockedRegistryUpdates ?? {}, name));
 }

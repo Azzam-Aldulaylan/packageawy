@@ -22,7 +22,7 @@ import type {
   UnresolvableReason,
 } from './types.js';
 import type { DependencyFinding, FindingConfidence, FindingSeverity } from './hygiene/types.js';
-import { registryHost } from './diagnostics.js';
+import { REGISTRY_SETTING, registryHost } from './diagnostics.js';
 import { isImmutableJson } from './immutableJson.js';
 
 /** A failure flattened for transport or persistence. Never a live Error instance. */
@@ -198,6 +198,8 @@ export function isScanDataAvailability(value: unknown): value is ScanDataAvailab
   if (!Array.isArray(unavailable) || !unavailable.every((name) => typeof name === 'string' && name !== '')) return false;
   const unavailableNames = new Set(unavailable);
   if (unavailableNames.size !== unavailable.length) return false;
+  if (!isAbsentOr(value['blockedRegistryUpdates'], v => isRecord(v) && Object.entries(v).every(
+    ([name, key]) => unavailableNames.has(name) && typeof key === 'string' && REGISTRY_SETTING.test(key)))) return false;
   if (!isAbsentOr(value['signInRequired'], (v) => isRegistryFailureGroups(v, unavailableNames, 'https'))) return false;
   if (!isAbsentOr(value['insecureRegistries'], (v) => isRegistryFailureGroups(v, unavailableNames, 'http'))) return false;
   if (!isAbsentOr(value['registryConnectionFailures'], (v) => isRegistryFailureGroups(v, unavailableNames, 'https', true))) return false;

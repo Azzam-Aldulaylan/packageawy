@@ -31,13 +31,14 @@ export class RegistryPackageMetadataProvider implements PackageMetadataProvider 
     version: string,
     signal?: AbortSignal
   ): Promise<PackageVersionMetadata> {
+    const registryUrl = registryForPackage(this.registry, packageName);
     const key = `${packageName}\0${version}`;
     const existing = this.pending.get(key);
     if (existing !== undefined) return await existing;
     const request = fetchPackageVersionMetadata(
       this.client,
       this.store,
-      registryForPackage(this.registry, packageName),
+      registryUrl,
       packageName,
       version,
       signal

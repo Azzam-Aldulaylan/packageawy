@@ -26,6 +26,7 @@ import { resolveWanted, resolveLatest, isPrerelease } from '../version/resolve.j
 import { isSafeNpmPackageName, isSafeSemverVersion } from '../upgrade/plan.js';
 import type { HttpClient } from './http.js';
 import { FetchError } from './http.js';
+import { DEFAULT_REGISTRY } from './npmrc.js';
 import { getConditional } from './conditional.js';
 export { getConditional } from './conditional.js';
 import { runPool, DEFAULT_CONCURRENCY } from './pool.js';
@@ -317,7 +318,7 @@ export interface VersionRequest {
   range: string;
   /** Lockfile-resolved version, or null when unresolved. */
   installed: string | null;
-  /** Pipeline-verified public npm pin, with matching non-alias lockfile evidence. */
+  /** Exact pin with matching lockfile evidence. Only used on public npm. */
   exactPinEligible?: boolean;
 }
 
@@ -376,7 +377,7 @@ export async function fetchVersionInfo(
     return info;
   }
 
-  if (req.exactPinEligible === true && !options.isFlagged?.(req.name) &&
+  if (req.exactPinEligible === true && registry.replace(/\/+$/, '') === DEFAULT_REGISTRY && !options.isFlagged?.(req.name) &&
     latestDoc.version !== null && semver.valid(latestDoc.version) !== null) {
     try {
       await fetchPackageVersionMetadata(client, store, registry, req.name, req.range, signal);
