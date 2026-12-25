@@ -2,7 +2,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { writeFile, readFile } from 'node:fs/promises';
 import path from 'node:path';
+import { OBSERVATION_RETRY_DELAYS_MS } from '../out/host/dashboardObservation.js';
+import { EXACT_WATCH_SWAP_TIMEOUT_MS } from '../out/host/exactFileWatchSwap.js';
 import { panel, deferred, until, json } from './helpers/dashboard-startup.mjs';
+import { fakeClock } from './helpers/exact-watch-swap-fixtures.mjs';
+import { checkpoint } from './helpers/observation-checkpoints.mjs';
 
 const manifest = JSON.stringify({ name: 'app', version: '1.0.0', dependencies: { react: '^18.0.0' } });
 const lock = version => JSON.stringify({ name: 'app', lockfileVersion: 3, packages: {
@@ -10,10 +14,10 @@ const lock = version => JSON.stringify({ name: 'app', lockfileVersion: 3, packag
   'node_modules/react': { version },
 } });
 
-async function setup(t, early = false, version = '18.3.0') {
+async function setup(t, early = false, version = '18.3.0', hooks = {}) {
   // Startup must wait until this fixture has replaced the dependency files.
   const discovery = deferred();
-  const s = await panel(t, { early, discover: () => discovery.promise });
+  const s = await panel(t, { ...hooks, early, discover: () => discovery.promise });
   await writeFile(path.join(s.root, 'a/package.json'), manifest);
   await writeFile(path.join(s.root, 'a/package-lock.json'), lock(version));
   let gate = { promise: Promise.resolve() };
@@ -85,14 +89,17 @@ for (const early of [false, true]) {
   test(`held ${early ? 'speculative startup' : 'full-load structural'} scan cannot publish or cache after failed watcher reload`, async t => {
     const f = await setup(t, early), s = f.s, gate = f.hold();
     const ready = s.ready(); await until(() => f.requests() > 0);
+    await s.current.observation.whenSettled();
+    assert.equal(s.current.observation.complete, true);
     const c = s.current.controller, start = s.posted.length;
-    await writeFile(path.join(s.root, 'a/package-lock.json'), lock('18.4.0'));
+    const lockfile = path.join(s.root, 'a/package-lock.json');
+    const watcher = s.watchers.find(w => !w.disposed && w.request?.files.includes(lockfile));
+    assert.ok(watcher);
+    assert.equal(c.scanRunning(), true);
+    await writeFile(lockfile, lock('18.4.0'));
     let failures = 0;
     s.current.loadProjectMeasured = async () => { failures++; throw Object.assign(new Error('reload EACCES'), { code: 'EACCES' }); };
-    await s.current.observation.whenSettled();
-    const watcher = s.watchers.find(w => !w.disposed && w.request?.files.includes(path.join(s.root, 'a/package-lock.json')));
-    assert.ok(watcher);
-    watcher.listener(path.join(s.root, 'a/package-lock.json'));
+    watcher.listener(lockfile);
     await s.current.fileChangeCoordinator.flush();
     assert.equal(failures, 1);
     assert.equal(s.current.controller, c);
@@ -100,6 +107,53 @@ for (const early of [false, true]) {
     await verify(s, start, c, undefined);
   });
 }
+
+test('a lockfile edit during initial validation is picked up by a retry after the held scan', async t => {
+  const clock = fakeClock(), entered = deferred(), release = deferred();
+  t.after(() => release.resolve());
+  let reads = 0;
+  const f = await setup(t, false, '18.3.0', { clock, async load() {
+    if (++reads === 2) { entered.resolve(); await release.promise; }
+  } });
+  const { s } = f, gate = f.hold();
+  const ready = s.ready();
+  await entered.promise;
+  await until(() => f.requests() > 0);
+  const c = s.current.controller;
+  const scan = c.startupTask.promise;
+  const { projectCacheStore: cache, cacheKey: key } = c.options;
+  const lockfile = path.join(s.root, 'a/package-lock.json');
+  const watcher = s.watchers.find(w => !w.disposed && w.request?.files.includes(lockfile));
+  assert.ok(watcher);
+  await writeFile(lockfile, lock('18.4.0'));
+  watcher.listener(lockfile);
+  clock.advance(EXACT_WATCH_SWAP_TIMEOUT_MS);
+  await s.current.observation.whenSettled();
+  await s.current.observation.displaySettled;
+  assert.equal(s.current.observation.complete, false);
+  assert.equal(watcher.disposed, true);
+  release.resolve();
+
+  clock.advance(OBSERVATION_RETRY_DELAYS_MS[0]);
+  clock.advance(300);
+  assert.equal(c.scanRunning(), true);
+  assert.equal(reads, 2);
+
+  gate.resolve();
+  await Promise.all([scan, ready]);
+  assert.equal(c.scanRunning(), false);
+  assert.equal(c.isEligible(), false);
+  assert.deepEqual(s.snapshots().filter(m => m.status !== 'stale'), []);
+  assert.equal(cache.get(key), undefined);
+
+  const retry = checkpoint(s.current, 'reloadAfterFileChange');
+  clock.advance(300);
+  await retry.settled;
+  assert.equal(s.current.observation.complete, true);
+  assert.equal(c.isEligible(), true);
+  assert.deepEqual(s.snapshots().filter(m => m.status === 'ready').map(m => m.data.rows[0].current), ['18.4.0']);
+  assert.equal(cache.get(key).rows[0].current, '18.4.0');
+});
 
 test('old-project watcher during a held switch cannot strand the new project in loading', async t => {
   const s = await panel(t, { projects: ['a', 'b'], early: false });
