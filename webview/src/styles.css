@@ -939,13 +939,7 @@ button {
   color: var(--vscode-descriptionForeground);
 }
 
-/*
- * Column widths sum to 100%. Action only holds Manage and Details, both
- * short, fixed labels, so it needs little room. The freed width goes to Package/Current/
- * Available/Vulnerabilities. Below `.packages`' own min-width the table
- * scrolls horizontally as one piece rather than letting Action's buttons
- * shrink or stack.
- */
+/* Column widths at full table size. */
 .col-disclosure {
   width: 3%;
 }
@@ -1082,9 +1076,51 @@ button {
 /* Each package row and its (optional) advisory-detail row share one <tbody>,
    so hovering either highlights both as one visual unit: no animation, the
    background simply applies while the pointer is over the group. */
+.packages tbody:hover {
+  --package-row-tint: color-mix(in srgb, var(--dashboard-accent) 5%, var(--vscode-list-hoverBackground, transparent));
+}
+
 .packages tbody:hover > tr > th,
 .packages tbody:hover > tr > td {
-  background: color-mix(in srgb, var(--dashboard-accent) 5%, var(--vscode-list-hoverBackground, transparent));
+  background: var(--package-row-tint);
+}
+
+@media (max-width: 62rem) {
+  .col-available {
+    width: auto;
+  }
+
+  .col-action {
+    width: 7rem;
+  }
+
+  .packages .packages__action-header,
+  .packages .packages__action-cell {
+    position: sticky;
+    right: 0;
+    padding-inline: 0.5rem;
+  }
+
+  .packages thead .packages__action-header {
+    z-index: 3;
+  }
+
+  .packages tbody > tr > td.packages__action-cell {
+    --action-tint: var(--package-row-tint, transparent);
+    z-index: 1;
+    background: linear-gradient(var(--action-tint), var(--action-tint)),
+      linear-gradient(var(--dashboard-surface), var(--dashboard-surface)),
+      var(--vscode-editor-background);
+  }
+
+  .packages__name-text {
+    max-width: calc(100vw - 14.5rem);
+  }
+
+  .packages__manage-button {
+    padding-inline: 0.5rem;
+    white-space: nowrap;
+  }
 }
 
 .disclosure {
