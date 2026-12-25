@@ -173,5 +173,6 @@ export const Methods = {
   webviewDidDispose: 'webview/didDispose',
   webviewReveal: 'webview/reveal',
   openManifest: 'dashboard/openManifest',
+  dashboardRefresh: 'dashboard/refresh',
   cancelRequest: '$/cancelRequest',
 } as const;
