@@ -623,7 +623,7 @@ for (const windows of [false, true]) for (const bulk of [false, true]) for (cons
       const rendered = new JSDOM(html);
       try {
         const buttons = [...rendered.window.document.querySelectorAll('button')];
-        for (const label of ['Retry', bulk ? 'Cancel' : 'Close review', coordinated ? 'Use coordinated upgrade' : `Upgrade to ${row.upgradeTo}`]) {
+        for (const label of ['Retry', bulk ? 'Cancel' : 'Close review', coordinated ? 'Upgrade 2 dependencies' : `Upgrade to ${row.upgradeTo}`]) {
           const button = buttons.find(candidate => candidate.textContent.trim() === label);
           assert.ok(button, `${label} is available`);
           assert.equal(button.disabled, false, `${label} is enabled`);
@@ -926,14 +926,17 @@ for (const [name, Component, props] of [['single', UpgradeReviewPanel, panelProp
       assert.match(paused, /aria-busy="false"/);
     }
   });
-  test(`${name} coordinated apply labels the complete plan without rendering steps`, () => {
-    const value = analysis({ smartPlan: { changes: [
-      { packageName: 'alpha', currentVersion: '6.2.0', targetVersion: '7.1.0', classification: 'prod' },
-      { packageName: 'peer', currentVersion: '1.0.0', targetVersion: '2.0.0', classification: 'prod' },
-    ], reasonFindingIds: [] } });
+  test(`${name} coordinated apply announces the complete plan`, () => {
+    const value = analysis({
+      compatibility: { status: 'conflict', completeness: 'complete', findings: [] },
+      smartPlan: { changes: [
+        { packageName: 'alpha', currentVersion: '6.2.0', targetVersion: '7.1.0' },
+        { packageName: 'peer', currentVersion: '1.0.0', targetVersion: '2.0.0' },
+      ], reasonFindingIds: [] },
+    });
     const html = render(Component, { ...props, analysis: value, busy: true });
-    assert.match(html, /Upgrading 2 dependencies\.\.\./);
-    assert.doesNotMatch(html, /verification-steps|coordinated-plan__reasons/);
+    assert.match(html, /id="change-running-heading"[^>]*>Upgrading 2 dependencies\.\.\.<\/h3>/);
+    assert.match(html, /role="status" aria-live="polite" aria-atomic="true">Upgrading 2 dependencies\.\.\.<\/span>/);
   });
 }
 

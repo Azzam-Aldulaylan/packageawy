@@ -4,20 +4,7 @@ import type { UpgradeAnalysisChange, UpgradeAnalysisCompatibility, UpgradeAnalys
 import { plannerAddedUpgradeChanges } from '../../../src/host/upgradeReviewUiState.js';
 import { IconRoute } from '../icons.js';
 
-/**
- * Only ever rendered when the host already found and validated a coordinated
- * plan (`smartPlan !== null`): the webview never constructs plan steps of
- * its own. `onUseSmartPlan` echoes back only the analysis id the host itself
- * issued, never plan contents (see webviewProtocol.ts on
- * use-smart-plan).
- */
-/**
- * Rendered full-width, above the Compatibility/Security/Files/Verification
- * card grid: a call-to-action the modal is steering the user toward, not
- * another paired status card. Display-only: the "Use coordinated upgrade"
- * action itself lives in the modal footer, so there's exactly one place to
- * trigger it, not two.
- */
+/** Shows the plan validated by the host. The footer button applies it. */
 export function SmartPlanSection({
   requestedChanges,
   smartPlan,

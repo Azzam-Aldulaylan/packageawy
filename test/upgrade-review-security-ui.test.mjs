@@ -50,7 +50,7 @@ function inspect(Component, analysis) {
   let consent;
   let action;
   const events = [];
-  const label = analysis.compatibility.status === 'conflict' ? 'Use coordinated upgrade' : 'Upgrade to 2.0.0';
+  const label = analysis.compatibility.status === 'conflict' ? 'Upgrade 2 dependencies' : 'Upgrade to 2.0.0';
   function capture(element) {
     if (Array.isArray(element)) return element.forEach(capture);
     if (!element || typeof element !== 'object') return;

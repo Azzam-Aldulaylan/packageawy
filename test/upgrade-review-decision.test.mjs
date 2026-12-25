@@ -117,7 +117,7 @@ test('dependency conflicts stay blocked and a coordinated plan never promises to
   const value = analysis({ compatibility: { status: 'conflict', completeness: 'complete', findings: [] }, projectCompatibility: project({ findings: [finding()] }) });
   assert.equal(upgradeConfirmationAction(value), null);
   assert.equal(deriveUpgradeReviewDecision(value).headline.className, 'conflict');
-  value.smartPlan = { changes: [], reasonFindingIds: [] };
+  value.smartPlan = { changes: [...value.changes, { packageName: 'peer', currentVersion: '1.0.0', targetVersion: '2.0.0' }], reasonFindingIds: [] };
   assert.equal(upgradeConfirmationAction(value).onClick, 'use-smart-plan');
   assert.equal(upgradeConfirmationAction(value).variant, 'caution');
   const html = deriveUpgradeReviewDecision(value, true).recommendation;
@@ -127,9 +127,10 @@ test('dependency conflicts stay blocked and a coordinated plan never promises to
 });
 
 test('a coordinated plan with incomplete dependency checks remains caution even when project checks pass', () => {
-  const value = analysis({ compatibility: { status: 'conflict', completeness: 'partial', findings: [] }, smartPlan: { changes: [], reasonFindingIds: [] } });
+  const value = analysis({ compatibility: { status: 'conflict', completeness: 'partial', findings: [] } });
+  value.smartPlan = { changes: [...value.changes, { packageName: 'peer', currentVersion: '1.0.0', targetVersion: '2.0.0' }], reasonFindingIds: [] };
   assert.equal(deriveUpgradeReviewDecision(value).projectState, 'checked');
-  assert.deepEqual(upgradeConfirmationAction(value), { label: 'Use coordinated upgrade', onClick: 'use-smart-plan', variant: 'caution' });
+  assert.deepEqual(upgradeConfirmationAction(value), { label: 'Upgrade 2 dependencies', onClick: 'use-smart-plan', variant: 'caution' });
   assert.match(deriveUpgradeReviewDecision(value, true).recommendation, /Some dependency checks could not be completed/);
   value.compatibility.completeness = 'complete';
   assert.equal(upgradeConfirmationAction(value).variant, 'primary');
