@@ -36,6 +36,29 @@ class ProcessConsolesTest {
     private fun request(vararg args: String) = ProcessStart(java, args.toList(), dir.toString(), "Packageawy: test", "test")
 
     @Test
+    fun `the result returns to the dashboard after consecutive commands`() {
+        val dashboardReturn = ConsoleDashboardReturn()
+        dashboardReturn.started(dashboardVisible = true, runInFront = false)
+        dashboardReturn.started(dashboardVisible = false, runInFront = true)
+        assertTrue(dashboardReturn.finished(runInFront = true))
+        assertFalse(dashboardReturn.finished(runInFront = true))
+    }
+
+    @Test
+    fun `a result leaves the current view alone when the dashboard was hidden or Run was left`() {
+        val dashboardReturn = ConsoleDashboardReturn()
+        dashboardReturn.started(dashboardVisible = false, runInFront = true)
+        assertFalse(dashboardReturn.finished(runInFront = true))
+
+        dashboardReturn.started(dashboardVisible = true, runInFront = false)
+        assertFalse(dashboardReturn.finished(runInFront = false))
+
+        dashboardReturn.started(dashboardVisible = true, runInFront = false)
+        dashboardReturn.started(dashboardVisible = false, runInFront = false)
+        assertFalse(dashboardReturn.finished(runInFront = true))
+    }
+
+    @Test
     fun `arguments stay literal and the cwd is the project`() {
         val args = listOf("install", "a b@1.0.0", "\$(touch x);", "--ignore-scripts")
         val commandLine = ProcessConsoles.commandLine(ProcessStart(java, args, dir.toString(), "t", "s"))

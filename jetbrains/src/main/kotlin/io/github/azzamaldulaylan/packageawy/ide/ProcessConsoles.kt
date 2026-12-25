@@ -14,6 +14,8 @@ import com.intellij.execution.ui.RunContentManager
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Disposer
+import com.intellij.openapi.wm.ToolWindowId
+import com.intellij.openapi.wm.ToolWindowManager
 import io.github.azzamaldulaylan.packageawy.host.ProcessStart
 import io.github.azzamaldulaylan.packageawy.host.SuccessfulProcess
 import java.io.File
@@ -26,6 +28,22 @@ import java.util.concurrent.atomic.AtomicBoolean
 class ProcessConsoles(private val project: Project) {
     private val tabs = ConcurrentHashMap<String, RunContentDescriptor>()
     private val completions = ConcurrentHashMap<String, ConsoleCompletion<RunContentDescriptor>>()
+    private val dashboardReturn = ConsoleDashboardReturn()
+    private val windows get() = ToolWindowManager.getInstance(project)
+    private val dashboard get() = windows.getToolWindow(IdeHostServices.TOOL_WINDOW_ID)
+
+    private fun runInFront(allowEmpty: Boolean): Boolean {
+        val run = windows.getToolWindow(ToolWindowId.RUN) ?: return false
+        val active = windows.activeToolWindowId
+        // Run can hide when its last successful tab closes.
+        return (active == null || active == run.id) && (run.isVisible ||
+            allowEmpty && run.contentManagerIfCreated?.contentCount == 0 &&
+            windows.toolWindowIds.none { windows.getToolWindow(it)?.let { window -> window.isVisible && window.anchor == run.anchor } == true })
+    }
+
+    fun operationFinished() = ApplicationManager.getApplication().invokeLater {
+        if (!project.isDisposed && dashboardReturn.finished(runInFront(true))) dashboard?.show()
+    }
 
     /** Throws when the process cannot start. */
     fun start(request: ProcessStart, onExit: (Int?) -> Unit): SuccessfulProcess {
@@ -33,6 +51,7 @@ class ProcessConsoles(private val project: Project) {
             schedule = { ApplicationManager.getApplication().invokeLater(it) },
             available = { !project.isDisposed },
             remove = { descriptor ->
+                if (!runInFront(false)) dashboardReturn.finished(false)
                 RunContentManager.getInstance(project).removeRunContent(DefaultRunExecutor.getRunExecutorInstance(), descriptor)
             },
         )
@@ -55,6 +74,7 @@ class ProcessConsoles(private val project: Project) {
             console.attachToProcess(handler)
             val descriptor = RunContentDescriptor(console, handler, console.component, request.title)
             val executor = DefaultRunExecutor.getRunExecutorInstance()
+            dashboardReturn.started(dashboard?.isVisible == true, runInFront(true))
             RunContentManager.getInstance(project).showRunContent(executor, descriptor, tabs[request.scope])
             completions.put(request.scope, completion)?.disposed()
             tabs[request.scope] = descriptor
@@ -110,6 +130,16 @@ class ProcessConsoles(private val project: Project) {
             return PathEnvironmentVariableUtil.findExecutableInPathOnAnyOS(executable)?.absolutePath ?: executable
         }
     }
+}
+
+internal class ConsoleDashboardReturn {
+    private var pending = false
+
+    fun started(dashboardVisible: Boolean, runInFront: Boolean) {
+        pending = dashboardVisible || (pending && runInFront)
+    }
+
+    fun finished(runInFront: Boolean): Boolean = (pending && runInFront).also { pending = false }
 }
 
 /** Keeps delayed UI cleanup tied to the descriptor that actually ran the successful process. */
