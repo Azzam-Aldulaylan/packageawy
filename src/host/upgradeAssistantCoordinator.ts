@@ -48,6 +48,7 @@ import { analyzeCompatibility, CompatibilityCancelledError } from '../core/compa
 import type { CompatibilityStatus, UpgradeProposal } from '../core/compatibility/types.js';
 import { RegistryPackageMetadataProvider, registryForPackage } from '../core/compatibility/registryMetadataProvider.js';
 import { FetchError } from '../core/registry/http.js';
+import { BlockedRegistryError } from '../core/registry/npmrc.js';
 import {
   CHANGES_PAUSED_CODE,
   CHANGES_PAUSED_TEXT,
@@ -380,7 +381,8 @@ export function versionListFetchFailure(
 ): { failure: VersionListFailure; fetchCode: string; error: ProtocolError } {
   const fetchCode = cause instanceof FetchError ? cause.code : 'UNKNOWN';
   const failure = versionListFailureFromFetch(fetchCode, registryUrl);
-  return { failure, fetchCode, error: { code: failure, message: versionListFailureText(failure, registryUrl) } };
+  const message = cause instanceof BlockedRegistryError ? cause.message : versionListFailureText(failure, registryUrl);
+  return { failure, fetchCode, error: { code: failure, message } };
 }
 
 /**
@@ -1403,14 +1405,16 @@ export class UpgradeAssistantCoordinator {
       package: message.package,
       requestId: message.requestId,
     });
-    const registryUrl = registryForPackage(controller.upgradeSource.resolvedRegistry, row.name);
+    let registryUrl = '';
     let targets: Awaited<ReturnType<typeof loadUpgradeTargets>>;
     try {
+      const name = row.registryName ?? row.name;
+      registryUrl = registryForPackage(controller.upgradeSource.resolvedRegistry, name);
       targets = await loadUpgradeTargets(
         this.options.httpClient,
         this.options.etagStore,
         registryUrl,
-        row.name,
+        name,
         row.current,
         row.upgradeTo,
         signal,
@@ -1462,8 +1466,8 @@ export class UpgradeAssistantCoordinator {
         const published = await publishedUpgradeTargetsForRequest(
           this.options.httpClient,
           this.options.etagStore,
-          registryForPackage(source.resolvedRegistry, row.name),
-          row.name,
+          registryForPackage(source.resolvedRegistry, row.registryName ?? row.name),
+          row.registryName ?? row.name,
           row.current,
           row.upgradeTo,
           request.target
@@ -1491,8 +1495,8 @@ export class UpgradeAssistantCoordinator {
       (row, workerSignal) => fetchDistTags(
         this.options.httpClient,
         this.options.etagStore,
-        registryForPackage(source.resolvedRegistry, row.name),
-        row.name,
+        registryForPackage(source.resolvedRegistry, row.registryName ?? row.name),
+        row.registryName ?? row.name,
         workerSignal
       ),
       {

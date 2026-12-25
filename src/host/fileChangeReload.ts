@@ -44,7 +44,8 @@ export interface ReloadSource<TCandidate> {
     candidate: TCandidate,
     registry: string,
     packageManager?: 'npm' | 'pnpm',
-    scopedRegistries?: Readonly<Record<string, string>>
+    scopedRegistries?: Readonly<Record<string, string>>,
+    blocked?: readonly string[]
   ): string;
 }
 
@@ -96,7 +97,8 @@ export async function reloadControllerFromDisk<TCandidate>(
       params.candidate,
       project.registry,
       project.packageManager,
-      resolvedRegistry.scoped
+      resolvedRegistry.scoped,
+      resolvedRegistry.blocked
     );
 
     params.controller.invalidateCache();

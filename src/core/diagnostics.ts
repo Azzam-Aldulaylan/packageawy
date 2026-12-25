@@ -59,6 +59,12 @@ export function isAuditUnavailableReason(value: unknown): value is AuditUnavaila
   return typeof value === 'string' && AUDIT_UNAVAILABLE_REASONS.has(value);
 }
 
+export const REGISTRY_SETTING = /^(?:registry|@[^:]+:registry)$/;
+
+export function blockedRegistryNotice(keys: readonly string[]): string {
+  return `Packageawy could not use ${keys.join(', ')} from .npmrc, so it did not look up those packages. Use a full HTTPS address there.`;
+}
+
 /** The registry hostname and any non-default port. */
 export function registryHost(registryUrl: string | undefined): string | undefined {
   if (registryUrl === undefined) return undefined;

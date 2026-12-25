@@ -41,7 +41,7 @@ import type { PackumentDoc } from './registry/versions.js';
 import { DEFAULT_CONCURRENCY, runPool } from './registry/pool.js';
 import { limitMetadataRequests } from './registry/requestLimiter.js';
 import { scanResources } from './registry/scanResources.js';
-import { registryForPackage } from './registry/npmrc.js';
+import { BlockedRegistryError, registryForPackage } from './registry/npmrc.js';
 import { resolveUpgradeCandidate } from './upgrade/candidate.js';
 import type { Advisory, AttributedAdvisory, FixAvailable, PackageRow, RegistryConnectionFailureGroup, ScanDataAvailability, VersionInfo } from './types.js';
 import type { PackageManagerKind, ResolvedRegistry } from './types.js';
@@ -183,7 +183,7 @@ export async function buildPackageRows(
   recorder.setMetadata('graph nodes', graph.nodes.size);
 
   const packumentPromises = new Map<string, Promise<PackumentDoc>>();
-  const loadPackument = (
+  const loadPackument = async (
     name: string,
     reason: 'version resolution' | 'patched version' | 'upgrade-target fallback',
     requestSignal?: AbortSignal
@@ -285,8 +285,7 @@ export async function buildPackageRows(
     name: node.registryName ?? node.name,
     range: npmAlias(node.range)?.range ?? node.range,
     installed: node.version,
-    exactPinEligible: registryFor(node.registryName ?? node.name).replace(/\/+$/, '') === 'https://registry.npmjs.org' &&
-      node.unresolvable === undefined && node.registryName === undefined &&
+    exactPinEligible: node.unresolvable === undefined && node.registryName === undefined &&
       npmAlias(node.range) === null && semver.valid(node.range) === node.range &&
       node.version === node.range && semver.prerelease(node.range) === null,
   }));
@@ -311,8 +310,10 @@ export async function buildPackageRows(
   const endVersions = recorder.start('version metadata resolution');
   const settled = await fetchAllVersions(fetchOptions, requests);
   endVersions({ requests: requests.length });
+  throwIfAborted(signal);
   const versionsByName = new Map<string, VersionInfo>();
   const unavailableUpdatePackages: string[] = [];
+  const blockedRegistryUpdates = new Map<string, string>();
   const signInPackagesByHost = new Map<string, string[]>();
   const insecurePackagesByHost = new Map<string, string[]>();
   const connectionFailures = new Map<string, RegistryConnectionFailureGroup>();
@@ -325,6 +326,10 @@ export async function buildPackageRows(
       return;
     }
     unavailableUpdatePackages.push(node.name);
+    if (result?.error instanceof BlockedRegistryError) {
+      blockedRegistryUpdates.set(node.name, result.error.setting);
+      return;
+    }
     const code = result?.error.code ?? 'UNKNOWN';
     const registryUrl = registryFor(node.registryName ?? node.name);
     if (code !== 'CANCELLED' && signal?.aborted !== true) {
@@ -459,7 +464,7 @@ export async function buildPackageRows(
       ...(fixAvailable === undefined ? {} : { fixAvailable }),
     });
     const catalogOwned = isCatalogSpecifier(node.range);
-    const candidate = resolveUpgradeCandidate({
+    const candidate = blockedRegistryUpdates.has(node.name) ? null : resolveUpgradeCandidate({
       securityTarget,
       current: node.version,
       wanted: info?.wanted ?? null,
@@ -501,6 +506,7 @@ export async function buildPackageRows(
       : [...advisoryCoverage.values()].includes('partial') ? 'partial' : 'complete',
     unavailableUpdatePackages,
   };
+  if (blockedRegistryUpdates.size > 0) availability.blockedRegistryUpdates = Object.fromEntries(blockedRegistryUpdates);
   if (signInPackagesByHost.size > 0) {
     availability.signInRequired = [...signInPackagesByHost]
       .map(([registryHost, packages]) => ({ registryHost, packages }));

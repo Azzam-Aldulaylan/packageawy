@@ -283,8 +283,8 @@ export class DashboardPanel {
   private readonly reloadSource: ReloadSource<DiscoveredProject> = {
     loadProject: (candidate) => this.loadProjectMeasured(candidate, 'Packageawy project reload'),
     toProjectInfo,
-    cacheKeyFor: (candidate, registry, packageManager, scopedRegistries) =>
-      deriveProjectCacheKey(candidate.id, registry, packageManager ?? 'npm', scopedRegistries ?? {}),
+    cacheKeyFor: (candidate, registry, packageManager, scopedRegistries, blocked) =>
+      deriveProjectCacheKey(candidate.id, registry, packageManager, scopedRegistries, blocked),
   };
 
   private constructor(platform: HostPlatform, channel: WebviewChannel, options: DashboardPanelOptions) {
@@ -1887,7 +1887,7 @@ export class DashboardPanel {
   }
 
   private cacheKeyFor(candidate: DiscoveredProject, project: ResolvedProject): string {
-    return deriveProjectCacheKey(candidate.id, project.registry, project.packageManager, project.resolvedRegistry.scoped);
+    return deriveProjectCacheKey(candidate.id, project.registry, project.packageManager, project.resolvedRegistry.scoped, project.resolvedRegistry.blocked);
   }
 
   private readonly ttlMinutesProvider = (): number => {

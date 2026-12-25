@@ -29,6 +29,7 @@ import { buildTransitiveRemediationArgs } from '../core/upgrade/plan.js';
 import { buildStagedManifest } from '../core/upgrade/stagedManifest.js';
 import type { DependencyGraph, ResolvedRegistry } from '../core/types.js';
 import { stripUrlCredentials } from '../core/cache/keys.js';
+import { blockedRegistryNotice } from '../core/diagnostics.js';
 import { NodePackageManagerProcessRunner } from './packageManagerProcessRunner.js';
 import { throwIfAborted } from './npmResolverAsync.js';
 import { sanitizeProcessDiagnostic } from './sanitizeProcessDiagnostic.js';
@@ -327,6 +328,14 @@ export class IsolatedResolverVerifier implements ResolverVerifier {
     }
   }
 
+  /** The resolver looks up the whole tree, so it does not run when a registry the project uses is blocked. */
+  private get skippedReason(): string | undefined {
+    const text = `${this.options.manifestText}\n${this.options.lockfile?.text ?? ''}`;
+    const blocked = (this.options.resolvedRegistry?.blocked ?? []).filter((key) =>
+      key === 'registry' || text.includes(key.replace(/:registry$/, '/')));
+    return blocked.length > 0 ? blockedRegistryNotice(blocked) : this.options.workspace?.unavailableReason;
+  }
+
   private importerOption(): { importerId?: string } {
     return this.options.workspace === undefined ? {} : { importerId: this.options.workspace.importerId };
   }
@@ -377,7 +386,7 @@ export class IsolatedResolverVerifier implements ResolverVerifier {
   }
 
   private async verifyProposal(proposal: UpgradeProposal, signal?: AbortSignal): Promise<ResolverVerification> {
-    const unavailableReason = this.options.workspace?.unavailableReason;
+    const unavailableReason = this.skippedReason;
     if (unavailableReason !== undefined) {
       return {
         status: 'unknown',
@@ -478,7 +487,7 @@ export class IsolatedResolverVerifier implements ResolverVerifier {
     proposal: UpgradeProposal,
     signal?: AbortSignal
   ): Promise<{ ok: true; graph: DependencyGraph } | { ok: false }> {
-    if (this.options.workspace?.unavailableReason !== undefined || this.partialExplanation !== undefined) return { ok: false };
+    if (this.skippedReason !== undefined || this.partialExplanation !== undefined) return { ok: false };
     if (this.options.retainResolvedGraph && proposal.changes.length > 0) {
       await this.verify(proposal, signal);
       const graph = this.reviewGraphs.get(this.proposalKey(proposal));
@@ -546,7 +555,8 @@ export class IsolatedResolverVerifier implements ResolverVerifier {
     | { ok: true; graph: DependencyGraph; beforeGraph: DependencyGraph; lockfileText: string }
     | { ok: false; reason: string; code?: 'RESOLVER_TIMEOUT' }
   > {
-    if (this.partialExplanation !== undefined) return { ok: false, reason: this.partialExplanation };
+    const reason = this.skippedReason ?? this.partialExplanation;
+    if (reason !== undefined) return { ok: false, reason };
     if (this.options.lockfile === undefined) {
       return { ok: false, reason: 'A supported active lockfile is required for an automatic transitive fix.' };
     }
