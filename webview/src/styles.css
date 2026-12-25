@@ -1114,7 +1114,7 @@ button {
   }
 
   .packages__name-text {
-    max-width: calc(100vw - 14.5rem);
+    max-width: calc(100vw - 16rem);
   }
 
   .packages__manage-button {

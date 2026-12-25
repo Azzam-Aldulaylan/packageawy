@@ -97,6 +97,7 @@ test('Manage fits at the right edge of narrow tables and keeps its wide layout',
   await writeFile(fixture, `<!doctype html><style>${styles}
     :root { --vscode-font-family: sans-serif; --vscode-font-size: 13px;
       --vscode-editor-background: #222; --vscode-foreground: #eee; --vscode-focusBorder: #fff; }
+    ::-webkit-scrollbar { width: 15px; height: 15px; }
     </style><main class="dashboard__inventory"></main><pre></pre><script>${bundle.outputFiles[0].text.replaceAll('</script', '<\\/script')}</script>`);
   for (const width of [360, 445, 545, 1200]) {
     const { stdout } = await promisify(execFile)(process.env.PACKAGEAWY_CHROMIUM_PATH, [
@@ -113,7 +114,7 @@ test('Manage fits at the right edge of narrow tables and keeps its wide layout',
     assert.ok(Math.abs(headerTop) < 1);
     if (width < 1200) {
       assert.ok(initial.cellWidth < 120, `Action stays compact at ${width}px`);
-      assert.ok(initial.nameGap > 0, `Manage clears the package name at ${width}px`);
+      assert.ok(initial.nameGap > 0, `Manage clears the package name at ${width}px: ${JSON.stringify(initial)}`);
       assert.ok(Math.abs(initial.right - scrolled.right) < 1);
     } else {
       assert.equal(initial.cellPosition, 'static');
