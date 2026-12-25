@@ -4,6 +4,20 @@ All notable changes to Packageawy are listed here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-25
+
+### Changed
+
+- The coordinated upgrade button says how many dependencies it changes.
+
+### Fixed
+
+- In JetBrains IDEs, Packageawy shows again when a dependency change finishes in the Run window, so you can see the result.
+- Manage stays visible in a narrow panel, and long package names wrap beside it.
+- In JetBrains IDEs, the toolbar Refresh works after you close the project list without choosing a project.
+- When a registry setting in `.npmrc` cannot be used, the dashboard names the setting and no longer looks up those package versions on public npm.
+- A comment after a registry address in `.npmrc` is no longer read as part of the address.
+
 ## [1.2.0] - 2026-12-22
 
 ### Added
@@ -310,6 +324,7 @@ First public pre-release.
 - Rejects unresolved `${...}` values in project `.npmrc` registry settings and never stores auth tokens.
 - Re-reads the project right before every change and stops rollback if it sees dependency files changed.
 
+[1.2.1]: https://github.com/Azzam-Aldulaylan/packageawy/releases/tag/v1.2.1
 [1.2.0]: https://github.com/Azzam-Aldulaylan/packageawy/releases/tag/v1.2.0
 [1.0.5]: https://github.com/Azzam-Aldulaylan/packageawy/releases/tag/v1.0.5
 [1.0.4]: https://github.com/Azzam-Aldulaylan/packageawy/releases/tag/v1.0.4
