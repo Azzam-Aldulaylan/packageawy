@@ -6,6 +6,7 @@
 
 import type { Readable, Writable } from 'node:stream';
 
+import { fireAndForget } from '../core/fireAndForget.js';
 import { projectMutationLocks } from '../host/projectMutationLock.js';
 import { DashboardPanel } from '../host/dashboardPanel.js';
 import type { HostToWebviewMessage } from '../host/webviewProtocol.js';
@@ -129,6 +130,17 @@ export function startSidecar(options: SidecarOptions): JsonRpcConnection {
     if (platform === undefined || !platform.isWorkspaceTrusted()) return;
     if (channel === undefined || channel.isDisposed) channel = openDashboard(platform);
     DashboardPanel.openManifest(path);
+  });
+
+  connection.onNotification(Methods.dashboardRefresh, () => {
+    if (platform === undefined) return;
+    if (!platform.isWorkspaceTrusted()) {
+      connection.sendNotification(Methods.webviewPostMessage, { message: UNTRUSTED_MESSAGE });
+      return;
+    }
+    if (channel !== undefined && !channel.isDisposed) {
+      fireAndForget(DashboardPanel.refresh(), () => { log('Dashboard refresh failed.'); });
+    }
   });
 
   connection.onNotification(Methods.webviewDidDispose, () => {

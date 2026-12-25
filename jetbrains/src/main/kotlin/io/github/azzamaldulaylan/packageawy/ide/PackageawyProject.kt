@@ -1,7 +1,6 @@
 package io.github.azzamaldulaylan.packageawy.ide
 
 import com.google.gson.JsonElement
-import com.google.gson.JsonObject
 import com.intellij.ide.plugins.cl.PluginAwareClassLoader
 import com.intellij.ide.trustedProjects.TrustedProjects
 import com.intellij.ide.trustedProjects.TrustedProjectsListener
@@ -55,7 +54,7 @@ class PackageawyProject(private val project: Project) : Disposable {
         val folders = SessionWorkspaceFolders(lock)
         @Volatile var ready = false
         @Volatile var stopping = false
-        val pending = ArrayList<JsonElement>()
+        val pending = ArrayList<JsonElement?>()
     }
 
     private val lock = Any()
@@ -66,7 +65,7 @@ class PackageawyProject(private val project: Project) : Disposable {
     private val startup = SidecarStartup<Session>(lock, ::cleanUp)
     private val session: Session? get() = startup.session
     private var restartPending = false
-    private val earlyMessages = ArrayList<JsonElement>()
+    private val earlyMessages = ArrayList<JsonElement?>()
     /** A package.json to open once the sidecar is ready. */
     private var requestedManifest: String? = null
 
@@ -118,8 +117,9 @@ class PackageawyProject(private val project: Project) : Disposable {
         }
     }
 
-    /** The same as the dashboard's own refresh button. */
-    fun refresh() = fromWebview(JsonObject().apply { addProperty("type", "refresh") })
+    fun refresh() {
+        if (panel != null) sendDashboardMessage(null)
+    }
 
     fun openDevTools() = panel?.openDevTools()
 
@@ -157,7 +157,9 @@ class PackageawyProject(private val project: Project) : Disposable {
         panel?.applyTheme(ThemeVariables.from(palette), palette.dark)
     }
 
-    private fun fromWebview(message: JsonElement) {
+    private fun fromWebview(message: JsonElement) = sendDashboardMessage(message)
+
+    private fun sendDashboardMessage(message: JsonElement?) {
         val current = synchronized(lock) {
             val s = session
             if (s == null || !s.ready) {
@@ -167,7 +169,12 @@ class PackageawyProject(private val project: Project) : Disposable {
             }
             s
         }
-        current.sidecar.connection.sendNotification("webview/didReceiveMessage", mapOf("message" to message))
+        deliver(current, message)
+    }
+
+    private fun deliver(current: Session, message: JsonElement?) {
+        if (message == null) current.sidecar.connection.sendNotification("dashboard/refresh", null)
+        else current.sidecar.connection.sendNotification("webview/didReceiveMessage", mapOf("message" to message))
     }
 
     private fun startSidecar() {
@@ -241,7 +248,7 @@ class PackageawyProject(private val project: Project) : Disposable {
             // Before the page's queued `ready`, so the first load selects this project.
             manifest?.let { current.sidecar.connection.sendNotification("dashboard/openManifest", mapOf("path" to it)) }
             for (message in queued) {
-                current.sidecar.connection.sendNotification("webview/didReceiveMessage", mapOf("message" to message))
+                deliver(current, message)
             }
         },
         failure = { error, initializing ->
