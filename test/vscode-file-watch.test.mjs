@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import Module, { createRequire } from 'node:module';
-import { rename, writeFile } from 'node:fs/promises';
+import { appendFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { conservativeWatchPlan } from './helpers/conservative-watch-plan.mjs';
 import { files, tempDir } from './helpers/mutation-target-fixtures.mjs';
@@ -150,17 +150,19 @@ test('outside metadata observation follows real edits and ancestor renames', asy
   assert.equal((await watch.updateExact(request)).ready, true);
   assert.deepEqual(seen, []);
 
-  await writeFile(file, 'after');
+  await appendFile(file, ' after');
   await until(() => seen.length > 0);
   assert.deepEqual(seen.splice(0), [{ kind: 'change', path: file }]);
 
+  // A rename can land between two reads, so either path may be reported first.
+  const byPath = events => events.sort((a, b) => a.path.length - b.path.length);
   const away = `${ancestor} away`;
   await rename(ancestor, away);
   await until(() => seen.length >= 2);
-  assert.deepEqual(seen.splice(0), [{ kind: 'delete', path: file }, { kind: 'delete', path: parent }]);
+  assert.deepEqual(byPath(seen.splice(0)), [{ kind: 'delete', path: parent }, { kind: 'delete', path: file }]);
   await rename(away, ancestor);
   await until(() => seen.length >= 2);
-  assert.deepEqual(seen.splice(0), [{ kind: 'create', path: file }, { kind: 'create', path: parent }]);
+  assert.deepEqual(byPath(seen.splice(0)), [{ kind: 'create', path: parent }, { kind: 'create', path: file }]);
 
   const other = path.join(parent, 'other.npmrc');
   assert.equal((await watch.updateExact({ ...request, files: [other], structuralPaths: [] })).ready, true);
