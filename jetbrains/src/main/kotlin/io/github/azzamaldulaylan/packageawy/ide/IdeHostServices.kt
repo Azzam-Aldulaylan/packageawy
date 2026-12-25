@@ -1,6 +1,7 @@
 package io.github.azzamaldulaylan.packageawy.ide
 
 import com.google.gson.JsonElement
+import com.google.gson.JsonObject
 import com.intellij.ide.BrowserUtil
 import com.intellij.ide.trustedProjects.TrustedProjects
 import com.intellij.notification.NotificationGroupManager
@@ -151,7 +152,16 @@ class IdeHostServices(
 
     override fun endProgress(id: String) = progress.end(id)
 
-    override fun postToWebview(message: JsonElement) = postToWebview.invoke(message)
+    override fun postToWebview(message: JsonElement) {
+        postToWebview.invoke(message)
+        val payload = message as? JsonObject ?: return
+        when (payload.get("status")?.asString) {
+            "upgrade-result", "upgrade-error", "remove-result", "remove-error",
+            "remediation-apply-result", "remediation-error" -> processes.operationFinished()
+            "recovery" -> if (payload.getAsJsonObject("delivery")?.getAsJsonObject("context")
+                    ?.get("action")?.asString == "apply-recovery") processes.operationFinished()
+        }
+    }
 
     override fun revealWebview() {
         ApplicationManager.getApplication().invokeLater {
