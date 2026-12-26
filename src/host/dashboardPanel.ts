@@ -44,6 +44,8 @@ import { createPerformanceSession } from '../core/performance/measurement.js';
 import { DashboardController, PUBLIC_ADVISORY_CHECK_SETTING } from './dashboardController.js';
 import type { BackgroundRefreshOutcome, MessageSink } from './dashboardController.js';
 import type { BuildInfo } from './dashboardData.js';
+import { DashboardKev } from './dashboardKev.js';
+import type { DashboardKevState } from './dashboardKev.js';
 import type { ReloadSource } from './fileChangeReload.js';
 import { reloadControllerFromDisk } from './fileChangeReload.js';
 import { OPEN_MANIFEST_BUSY_MESSAGE, OPEN_MANIFEST_UNAVAILABLE_MESSAGE, findProjectForManifest } from './openManifestTarget.js';
@@ -166,6 +168,7 @@ export class DashboardPanel {
    */
   private readonly httpClient = new NodeHttpClient();
   private readonly etagStore: PersistentEtagStore;
+  private readonly kev: DashboardKev;
   private readonly projectCacheStore: PersistentProjectCacheStore;
   private readonly auditRunner = new ResolvedNpmAuditRunner();
   private readonly backgroundTimer: BackgroundRefreshTimer;
@@ -334,6 +337,7 @@ export class DashboardPanel {
       },
     };
     this.etagStore = new PersistentEtagStore(platform.cacheStore ?? platform.globalState);
+    this.kev = new DashboardKev(this.httpClient, platform.kevStore ?? platform.cacheStore ?? platform.globalState, this.etagStore);
     this.projectCacheStore = new PersistentProjectCacheStore(platform.workspaceState);
     this.upgradeCoordinator = new UpgradeAssistantCoordinator({
       recoverySource: () => this.controller?.upgradeSource,
@@ -418,6 +422,7 @@ export class DashboardPanel {
       if (this.disposed) return;
       this.upgradeCoordinator.handleAdvisorySettingChanged();
       this.controller?.handleAdvisorySettingChanged(this.sink);
+      this.kev.changed();
       this.advisorySettingRefreshPending = true;
       fireAndForget(this.flushAdvisorySettingRefresh(), this.onBackgroundError('advisory-setting-refresh'));
     });
@@ -462,6 +467,7 @@ export class DashboardPanel {
       this.fileChangeCoordinator.dispose();
       this.backgroundTimer.dispose();
       this.advisorySettingSubscription.dispose();
+      this.kev.dispose();
       this.etagStore.dispose();
       this.projectCacheStore.dispose();
       DashboardPanel.current = undefined;
@@ -1828,12 +1834,23 @@ export class DashboardPanel {
       progressEnabled: true,
       scanGeneration: () => this.reloadGeneration,
       publicAdvisoryCheckEnabled: this.publicAdvisoryCheckEnabled,
+      refreshKev: (rows, enabled) => this.kev.refresh(rows, enabled),
       log: (line) => this.platform.log?.(line),
     });
   }
 
   private readonly publicAdvisoryCheckEnabled = (root: string): boolean =>
     this.platform.getSetting<boolean>(PUBLIC_ADVISORY_CHECK_SETTING, true, root);
+
+  getKevState(): DashboardKevState | undefined {
+    const controller = this.controller;
+    if (controller === undefined) return undefined;
+    return this.kev.current(controller.lastResultRows(), controller.publicAdvisoryCheckEnabled());
+  }
+
+  onDidChangeKev(listener: () => void): Disposable {
+    return this.kev.onDidChange(listener);
+  }
 
   private readonly performanceEnabled = (): boolean =>
     this.platform.getSetting<boolean>('debug.performance', false);

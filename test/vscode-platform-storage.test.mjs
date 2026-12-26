@@ -5,6 +5,7 @@ import io from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { REGISTRY_CACHE_STORAGE_KEY } from '../out/core/cache/persistentEtagStore.js';
+import { KEV_STORAGE_KEY } from '../out/core/advisories/kevCatalog.js';
 
 const vscode = {
   Uri: {
@@ -42,6 +43,18 @@ test('platform creation preloads existing cache before exposing the synchronous 
   const platform = await VsCodePlatform.create(ctx);
   t.after(() => platform.dispose());
   assert.deepEqual(platform.cacheStore.get(REGISTRY_CACHE_STORAGE_KEY), cached);
+});
+
+test('a read-only cache directory keeps the saved catalog readable across windows', async t => {
+  const ctx = await context(t);
+  const directory = path.join(ctx.globalStorageUri.fsPath, 'cache');
+  await io.mkdir(directory);
+  await io.writeFile(path.join(directory, `${encodeURIComponent(KEV_STORAGE_KEY)}.json`), JSON.stringify({ retryAt: 123 }));
+  t.mock.method(io, 'mkdir', async () => { throw Object.assign(new Error('read-only'), { code: 'EACCES' }); });
+  const platform = await VsCodePlatform.create(ctx);
+  t.after(() => platform.dispose());
+  assert.equal(platform.cacheStore, ctx.globalState);
+  assert.deepEqual(await platform.kevStore.readLatest(KEV_STORAGE_KEY), { retryAt: 123 });
 });
 
 test('platform creation finishes migration before consumers hydrate the cache', async t => {

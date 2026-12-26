@@ -58,12 +58,14 @@ function folders(value: unknown): WorkspaceFolder[] {
 export function parseInitialize(params: unknown): InitializeParams {
   const value = record(params, 'initialize params');
   const clientVersion = value['clientVersion'];
+  const cacheDirectory = value['cacheDirectory'];
   return {
     workspaceFolders: folders(value['workspaceFolders']),
     isWorkspaceTrusted: boolean(value['isWorkspaceTrusted'], 'isWorkspaceTrusted'),
     settings: value['settings'] === undefined ? {} : record(value['settings'], 'settings'),
     workspaceState: value['workspaceState'] === undefined ? {} : record(value['workspaceState'], 'workspaceState'),
     globalState: value['globalState'] === undefined ? {} : record(value['globalState'], 'globalState'),
+    ...(cacheDirectory === undefined ? {} : { cacheDirectory: string(cacheDirectory, 'cacheDirectory') }),
     ...(clientVersion === undefined ? {} : { clientVersion: string(clientVersion, 'clientVersion') }),
   };
 }

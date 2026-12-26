@@ -8,7 +8,10 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { getEventListeners } from 'node:events';
+import { EventEmitter, getEventListeners } from 'node:events';
+import https from 'node:https';
+import { Readable } from 'node:stream';
+import { gzipSync } from 'node:zlib';
 
 import {
   NodeHttpClient,
@@ -16,6 +19,23 @@ import {
   errorForStatus,
   MAX_RESPONSE_BYTES,
 } from '../out/core/registry/http.js';
+
+function mockHttps(t, nextResponse) {
+  const requests = [];
+  t.mock.method(https, 'request', (options, receive) => {
+    requests.push(options);
+    const request = new EventEmitter();
+    request.setTimeout = () => request;
+    request.destroy = () => request;
+    request.end = () => queueMicrotask(() => receive(nextResponse()));
+    return request;
+  });
+  return requests;
+}
+
+function response(statusCode, headers, wireBody) {
+  return Object.assign(Readable.from([wireBody]), { statusCode, headers });
+}
 
 test('an undefined header value does not crash the request', async () => {
   // node:https throws ERR_HTTP_INVALID_HEADER_VALUE on an undefined value.
@@ -92,6 +112,26 @@ test('status codes map to typed, correctly-retryable errors', () => {
 
 test('the response size cap is set to something sane', () => {
   assert.equal(MAX_RESPONSE_BYTES, 10 * 1024 * 1024);
+});
+
+test('a redirect is returned without a new request when redirects are disabled', async t => {
+  const requests = mockHttps(t, () => response(302, { location: 'https://other.invalid' }, Buffer.alloc(0)));
+  const result = await new NodeHttpClient().get('https://invalid.invalid/catalog', { followRedirects: false });
+  assert.equal(result.status, 302);
+  assert.equal(requests.length, 1);
+});
+
+test('compressed and decompressed bytes have independent limits', async t => {
+  const data = Buffer.alloc(1024, 'x');
+  const compressed = gzipSync(data);
+  mockHttps(t, () => response(200, { 'content-encoding': 'gzip' }, compressed));
+  const client = new NodeHttpClient();
+  const url = 'https://invalid.invalid/catalog';
+  const result = await client.get(url, { maxWireBytes: compressed.length, maxResponseBytes: data.length });
+  assert.equal(result.wireBytes, compressed.length);
+  assert.equal(result.body.length, data.length);
+  await assert.rejects(client.get(url, { maxWireBytes: compressed.length - 1 }), { code: 'TOO_LARGE' });
+  await assert.rejects(client.get(url, { maxResponseBytes: data.length - 1 }), { code: 'TOO_LARGE' });
 });
 
 // -------------------------------------------------------------------- POST

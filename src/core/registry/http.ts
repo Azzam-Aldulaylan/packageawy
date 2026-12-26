@@ -92,6 +92,9 @@ export interface HttpRequestOptions {
   headers?: Record<string, string>;
   signal?: AbortSignal;
   timeoutMs?: number;
+  followRedirects?: boolean;
+  maxWireBytes?: number;
+  maxResponseBytes?: number;
 }
 
 export interface HttpClient {
@@ -153,7 +156,7 @@ export class NodeHttpClient implements HttpClient {
         response.status === 307 ||
         response.status === 308;
 
-      if (!isRedirect) return response;
+      if (!isRedirect || options.followRedirects === false) return response;
 
       const location = response.headers['location'];
       if (location === undefined) {
@@ -237,8 +240,15 @@ export class NodeHttpClient implements HttpClient {
         },
         (res) => {
           let wireBytes = 0;
+          const maxWireBytes = options.maxWireBytes ?? Infinity;
+          const maxResponseBytes = options.maxResponseBytes ?? MAX_RESPONSE_BYTES;
+          const tooLarge = (limit: number): void => {
+            fail(new FetchError('TOO_LARGE', `response exceeded ${limit} bytes`));
+            req.destroy();
+          };
           res.on('data', (chunk: Buffer) => {
             wireBytes += chunk.length;
+            if (!settled && wireBytes > maxWireBytes) tooLarge(maxWireBytes);
           });
 
           const status = res.statusCode ?? 0;
@@ -250,6 +260,7 @@ export class NodeHttpClient implements HttpClient {
           // 304 carries no body by definition. Don't wait on a decompressor
           // that will never receive bytes.
           if (status === 304) {
+            res.on('error', (err: Error) => fail(new FetchError('NETWORK', err.message)));
             res.resume();
             res.on('end', () => succeed({ status, headers, body: '', wireBytes }));
             return;
@@ -258,21 +269,18 @@ export class NodeHttpClient implements HttpClient {
           const body = decompress(res, res.headers['content-encoding']);
           const chunks: Buffer[] = [];
           let total = 0;
-          let aborted = false;
 
           body.on('data', (chunk: Buffer) => {
-            if (aborted) return;
+            if (settled) return;
             total += chunk.length;
-            if (total > MAX_RESPONSE_BYTES) {
-              aborted = true;
-              req.destroy();
-              fail(new FetchError('TOO_LARGE', `response exceeded ${MAX_RESPONSE_BYTES} bytes`));
+            if (total > maxResponseBytes) {
+              tooLarge(maxResponseBytes);
               return;
             }
             chunks.push(chunk);
           });
           body.on('end', () => {
-            if (aborted) return;
+            if (settled) return;
             succeed({
               status,
               headers,
@@ -280,10 +288,8 @@ export class NodeHttpClient implements HttpClient {
               wireBytes,
             });
           });
-          body.on('error', (err: Error) => {
-            if (aborted) return;
-            fail(new FetchError('NETWORK', err.message));
-          });
+          body.on('error', (err: Error) => fail(new FetchError('NETWORK', err.message)));
+          if (body !== res) res.on('error', (err: Error) => body.destroy(err));
         }
       );
 

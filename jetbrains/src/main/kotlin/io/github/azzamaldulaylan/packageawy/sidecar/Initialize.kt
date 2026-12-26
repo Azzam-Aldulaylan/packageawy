@@ -31,11 +31,13 @@ object Initialize {
         settings: Map<String, Any>,
         workspaceState: JsonObject,
         globalState: JsonObject,
+        cacheDirectory: Path? = null,
     ): JsonObject = JsonObject().apply {
         add("workspaceFolders", WorkspaceFolder.toJson(folders))
         addProperty("isWorkspaceTrusted", trusted)
         add("settings", JsonRpcConnection.toJson(settings))
         add("workspaceState", workspaceState)
         add("globalState", globalState)
+        cacheDirectory?.let { addProperty("cacheDirectory", it.toString()) }
     }
 }

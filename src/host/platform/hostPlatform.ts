@@ -180,6 +180,7 @@ export interface HostPlatform {
    * a separate store leave it out and `globalState` is used.
    */
   readonly cacheStore?: KeyValueStore;
+  readonly kevStore?: KeyValueStore;
 
   findFiles(search: FileSearch, token?: CancellationToken): Promise<string[]>;
   statFile(filePath: string): Promise<{ size: number }>;
