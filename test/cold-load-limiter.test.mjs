@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { buildPackageRows } from '../out/core/pipeline.js';
-import { FetchError } from '../out/core/registry/http.js';
+import { FetchError, MAX_RESPONSE_BYTES } from '../out/core/registry/http.js';
 import { limitMetadataRequests } from '../out/core/registry/requestLimiter.js';
 import { MemoryEtagStore } from '../out/core/registry/versions.js';
 
@@ -64,6 +64,34 @@ function transport({ get, post, flagged = [], etag = false } = {}) {
   };
 }
 const scan = (options, client) => buildPackageRows({ ...options, httpClient: client });
+
+test('a large packument supplies the patched version and an untagged Wanted version', async () => {
+  const name = 'large-pkg';
+  const packument = {
+    'dist-tags': { latest: '2.0.0' },
+    versions: {
+      '1.0.0': { description: 'x'.repeat(MAX_RESPONSE_BYTES) },
+      '1.0.1': {},
+      '1.0.2': {},
+      '2.0.0': {},
+    },
+  };
+  const body = JSON.stringify(packument);
+  const client = transport({ flagged: [name], get(call, options) {
+    if (call.kind !== 'packument') return;
+    if (body.length > (options.maxResponseBytes ?? MAX_RESPONSE_BYTES)) {
+      throw new FetchError('TOO_LARGE', 'response exceeded the size limit');
+    }
+    return { status: 200, headers: {}, body, wireBytes: 16 * 1024 };
+  } });
+
+  const { rows: [row] } = await scan(setup([name], '^1.0.0'), client);
+  assert.equal(row.wanted, '1.0.2');
+  assert.equal(row.latest, '2.0.0');
+  assert.deepEqual(row.advisories[0].patchedVersion, { status: 'known', version: '1.0.1' });
+  assert.equal(client.calls.filter((call) => call.kind === 'packument').length, 1);
+  assert.equal(client.calls.some((call) => call.kind === 'dist-tags'), false);
+});
 
 for (const concurrency of [1, 8]) {
   test(`eight escalations and advisory prefetch finish with concurrency ${concurrency}`, { timeout: 3000 }, async () => {

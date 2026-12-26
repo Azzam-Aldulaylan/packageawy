@@ -47,7 +47,9 @@ const endpoints = [
   {
     label: 'packument', path: '/pkg', accept: ABBREVIATED_ACCEPT,
     load: (client, store, signal) => fetchPackument(client, store, registry, 'pkg', signal),
-    document: { versions: { '2.0.0': {} }, 'dist-tags': { latest: '2.0.0' } },
+    document: { name: 'pkg', versions: { '2.0.0': { name: 'pkg' } }, 'dist-tags': { latest: '2.0.0' } },
+    cachedDocument: { versions: { '2.0.0': null }, 'dist-tags': { latest: '2.0.0' } },
+    limits: { maxWireBytes: 10 * 1024 * 1024, maxResponseBytes: 64 * 1024 * 1024 },
     expected: { versions: ['2.0.0'], distTags: { latest: '2.0.0' } },
   },
   {
@@ -83,7 +85,13 @@ for (const endpoint of endpoints) {
       { accept: endpoint.accept },
     ]);
     assert.ok(client.calls.every((call) => call.signal === signal));
-    assert.deepEqual(store.get(url), { etag: fresh.headers.etag, body: fresh.body });
+    for (const call of client.calls) {
+      assert.equal(call.maxWireBytes, endpoint.limits?.maxWireBytes);
+      assert.equal(call.maxResponseBytes, endpoint.limits?.maxResponseBytes);
+    }
+    assert.deepEqual(store.get(url), {
+      etag: fresh.headers.etag, body: JSON.stringify(endpoint.cachedDocument ?? endpoint.document),
+    });
   });
 
   for (const body of ['{broken', 'null', '"unexpected"']) {
@@ -96,6 +104,28 @@ for (const endpoint of endpoints) {
     });
   }
 }
+
+test('a packument 200 saves a compact body and a 304 reads either cache format', async () => {
+  const endpoint = endpoints[1];
+  const url = registry + endpoint.path;
+  const store = new MemoryEtagStore();
+  const fresh = jsonResponse(endpoint.document);
+  const client = sequenceClient(fresh, notModified, notModified);
+  const load = () => endpoint.load(client, store);
+
+  assert.deepEqual(await load(), endpoint.expected);
+  const compact = store.get(url);
+  assert.deepEqual(compact, { etag: fresh.headers.etag, body: JSON.stringify(endpoint.cachedDocument) });
+  assert.deepEqual(await load(), endpoint.expected);
+  assert.equal(client.calls[1].headers['if-none-match'], compact.etag);
+  assert.equal(store.get(url), compact);
+
+  const legacy = { etag: '"legacy"', body: fresh.body };
+  store.set(url, legacy);
+  assert.deepEqual(await load(), endpoint.expected);
+  assert.equal(client.calls[2].headers['if-none-match'], legacy.etag);
+  assert.equal(store.get(url), legacy);
+});
 
 const failures = [
   ['malformed JSON', { ...jsonResponse({}), body: '{broken again' }, 'PARSE_ERROR'],
@@ -158,7 +188,7 @@ test('a store without optional delete still refetches unconditionally and replac
   assert.deepEqual(await endpoint.load(client, store), endpoint.expected);
   assert.equal(client.calls.length, 2);
   assert.equal(client.calls[1].headers['if-none-match'], undefined);
-  assert.equal(store.get(registry + '/pkg').body, fresh.body);
+  assert.equal(store.get(registry + '/pkg').body, JSON.stringify(endpoint.cachedDocument));
 });
 
 for (const succeeds of [true, false]) {
@@ -178,7 +208,9 @@ for (const succeeds of [true, false]) {
     await new Promise((resolve) => setImmediate(resolve));
 
     const reloaded = new PersistentEtagStore(backing);
-    assert.deepEqual(reloaded.get(url), succeeds ? { etag: fresh.headers.etag, body: fresh.body } : undefined);
+    assert.deepEqual(reloaded.get(url), succeeds
+      ? { etag: fresh.headers.etag, body: JSON.stringify(endpoints[1].cachedDocument) }
+      : undefined);
     assert.equal(client.calls.length, 2);
     reloaded.dispose();
   });

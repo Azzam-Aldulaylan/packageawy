@@ -12,6 +12,11 @@ All notable changes to Packageawy are listed here. The format follows [Keep a Ch
 
 - Known exploited findings sort first and appear in Needs Attention at every severity. Upgrades that add one require acknowledgement.
 
+### Fixed
+
+- The fixed version shows for vulnerabilities in packages with very long version histories, such as Next.js, Prisma, Wrangler and Gatsby.
+- The upgrade list always includes the newest release of the major version you are on.
+
 ## [1.2.1] - 2026-12-25
 
 ### Changed

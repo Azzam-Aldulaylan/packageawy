@@ -21,6 +21,7 @@
 import { immutablePatchedVersion } from '../immutableJson.js';
 
 import semver from 'semver';
+import type { SemVer } from 'semver';
 
 /** True when the version carries a prerelease tag (e.g. 1.0.0-beta.1). */
 export function isPrerelease(version: string): boolean {
@@ -117,30 +118,31 @@ export type PatchedVersionResult =
   | { status: 'none' }
   | { status: 'unknown' };
 
+/** Published versions parsed and sorted once, so many advisories can share the work. */
+export function parsePublishedVersions(versions: readonly string[]): SemVer[] {
+  return versions
+    .map((version) => semver.parse(version))
+    .filter((version) => version !== null)
+    .sort(semver.compare);
+}
+
+/** `published` must come from `parsePublishedVersions`: the first match is the lowest one. */
 export function resolveFirstPatchedVersion(
-  versions: readonly string[],
+  published: readonly SemVer[],
   vulnerableVersions: string,
   resolvedVersion: string | null
 ): PatchedVersionResult {
   if (semver.validRange(vulnerableVersions) === null) return immutablePatchedVersion('unknown');
-  if (resolvedVersion === null || semver.valid(resolvedVersion) === null) return immutablePatchedVersion('unknown');
+  const resolved = semver.parse(resolvedVersion);
+  if (resolved === null || published.length === 0) return immutablePatchedVersion('unknown');
 
-  const valid = versions.filter((v) => semver.valid(v) !== null);
-  if (valid.length === 0) return immutablePatchedVersion('unknown');
-
-  const includePrerelease = isPrerelease(resolvedVersion);
-  const candidates = valid.filter((v) => {
-    if (!semver.gt(v, resolvedVersion)) return false;
-    if (semver.satisfies(v, vulnerableVersions, { includePrerelease: true })) return false;
-    if (!includePrerelease && isPrerelease(v)) return false;
-    return true;
-  });
-
-  if (candidates.length === 0) return immutablePatchedVersion('none');
-
-  const sorted = [...candidates].sort(semver.compare);
-  const first = sorted[0];
-  return first === undefined ? immutablePatchedVersion('none') : immutablePatchedVersion('known', first);
+  const vulnerable = new semver.Range(vulnerableVersions, { includePrerelease: true });
+  const includePrerelease = resolved.prerelease.length > 0;
+  const first = published.find((version) =>
+    (includePrerelease || version.prerelease.length === 0) &&
+    version.compare(resolved) > 0 &&
+    !vulnerable.test(version));
+  return first === undefined ? immutablePatchedVersion('none') : immutablePatchedVersion('known', first.raw);
 }
 
 /**

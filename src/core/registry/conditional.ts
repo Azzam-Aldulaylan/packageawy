@@ -1,7 +1,11 @@
-import type { HttpClient } from './http.js';
+import type { HttpClient, HttpRequestOptions } from './http.js';
 import { FetchError, getAtDispatch, registryErrorForStatus } from './http.js';
 import type { EtagStore } from './versions.js';
 import { prepareCacheRequest } from './cacheOrdering.js';
+
+interface ConditionalOptions extends Pick<HttpRequestOptions, 'maxWireBytes' | 'maxResponseBytes'> {
+  serializeForCache?: (json: Record<string, unknown>) => string;
+}
 
 /**
  * Core-internal JSON GET with conditional-request support.
@@ -15,14 +19,16 @@ export async function getConditional(
   store: EtagStore,
   url: string,
   accept: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  { serializeForCache, ...limits }: ConditionalOptions = {}
 ): Promise<{ json: Record<string, unknown>; wireBytes: number; notModified: boolean; recovered: boolean }> {
   let request = prepareCacheRequest(store, url);
   const { cached } = request;
   const headers: Record<string, string> = { accept };
   if (cached !== undefined) headers['if-none-match'] = cached.etag;
 
-  let response = await getAtDispatch(client, url, signal === undefined ? { headers } : { headers, signal }, request.dispatch);
+  const options = signal === undefined ? limits : { ...limits, signal };
+  let response = await getAtDispatch(client, url, { ...options, headers }, request.dispatch);
   let wireBytes = response.wireBytes;
   let recovered = false;
 
@@ -40,12 +46,9 @@ export async function getConditional(
     // Old persisted entries may predate validation. Drop the broken body even
     // if the one unconditional recovery request fails, so it cannot poison retries.
     request.delete();
-    const recoveryHeaders = { accept };
     // Recovery is unconditional, so there is no cached representation to consume.
     request = prepareCacheRequest(store);
-    response = await getAtDispatch(client, url, signal === undefined
-      ? { headers: recoveryHeaders }
-      : { headers: recoveryHeaders, signal }, request.dispatch);
+    response = await getAtDispatch(client, url, { ...options, headers: { accept } }, request.dispatch);
     wireBytes += response.wireBytes;
     recovered = true;
   }
@@ -54,7 +57,7 @@ export async function getConditional(
 
   const json = parseJson(response.body, url);
   const etag = response.headers['etag'];
-  if (etag !== undefined) request.set({ etag, body: response.body }, url);
+  if (etag !== undefined) request.set({ etag, body: serializeForCache?.(json) ?? response.body }, url);
 
   return { json, wireBytes, notModified: false, recovered };
 }

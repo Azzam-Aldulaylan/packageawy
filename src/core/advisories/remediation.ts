@@ -14,7 +14,7 @@
  */
 
 import { createImmutableAttributionList, immutableJsonCopy, isImmutableAttributionList } from '../immutableJson.js';
-import { resolveFirstPatchedVersion } from '../version/resolve.js';
+import { parsePublishedVersions, resolveFirstPatchedVersion } from '../version/resolve.js';
 import type { AttributedAdvisory } from '../types.js';
 
 /**
@@ -28,6 +28,8 @@ export function attachPatchedVersions(
   attributedByRoot: ReadonlyMap<string, readonly AttributedAdvisory[]>,
   packumentsByPackage: ReadonlyMap<string, readonly string[]>
 ): Map<string, AttributedAdvisory[]> {
+  const publishedByPackage = new Map(
+    [...packumentsByPackage].map(([name, versions]) => [name, parsePublishedVersions(versions)] as const));
   const result = new Map<string, AttributedAdvisory[]>();
   for (const [root, entries] of attributedByRoot) {
     const owned = isImmutableAttributionList(entries);
@@ -38,7 +40,7 @@ export function attachPatchedVersions(
     const copies: AttributedAdvisory[] = [];
     for (const entry of safeEntries) {
       const patchedVersion = resolveFirstPatchedVersion(
-        packumentsByPackage.get(entry.flaggedPackage) ?? [],
+        publishedByPackage.get(entry.flaggedPackage) ?? [],
         entry.advisory.vulnerableVersions, entry.flaggedVersion);
       if (owned) output.append(entry.advisory, entry.flaggedPackage, entry.flaggedVersion, entry.path, patchedVersion);
       else copies.push({ ...entry, patchedVersion });
