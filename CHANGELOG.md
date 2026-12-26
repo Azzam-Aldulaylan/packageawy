@@ -4,13 +4,17 @@ All notable changes to Packageawy are listed here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-26
+
 ### Added
 
-- Known exploited warnings on offered updates, badges in vulnerability details and reviews, and CISA catalog links in vulnerability details.
+- A **Known exploited** badge marks vulnerabilities on CISA's Known Exploited Vulnerabilities list, including those in nested dependencies. The details show when CISA added the entry, with a link to its catalog.
+- Offered versions, upgrade reviews and transitive fix reviews show when a version has a known exploited vulnerability.
 
 ### Changed
 
-- Known exploited findings sort first and appear in Needs Attention at every severity. Upgrades that add one require acknowledgement.
+- The default order puts packages with a known exploited vulnerability first, then the rest by severity. Needs Attention includes them at every severity.
+- When a review finds that an upgrade adds a known exploited vulnerability, you confirm that you understand before continuing, at every severity.
 
 ### Fixed
 
@@ -337,6 +341,7 @@ First public pre-release.
 - Rejects unresolved `${...}` values in project `.npmrc` registry settings and never stores auth tokens.
 - Re-reads the project right before every change and stops rollback if it sees dependency files changed.
 
+[1.3.0]: https://github.com/Azzam-Aldulaylan/packageawy/releases/tag/v1.3.0
 [1.2.1]: https://github.com/Azzam-Aldulaylan/packageawy/releases/tag/v1.2.1
 [1.2.0]: https://github.com/Azzam-Aldulaylan/packageawy/releases/tag/v1.2.0
 [1.0.5]: https://github.com/Azzam-Aldulaylan/packageawy/releases/tag/v1.0.5
