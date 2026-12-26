@@ -12,6 +12,7 @@
 
 import type { PackageRow, ScanDataAvailability, Severity } from '../core/types.js';
 import { classifyRowUpdate } from './updateClassification.js';
+import { rowHasKev, type KevMatches } from './kevPresentation.js';
 
 export type SummaryFilterId = 'all' | 'updates' | 'vulnerabilities' | 'attention';
 
@@ -40,6 +41,7 @@ export interface SummaryMetrics {
   lowVulnerabilities: number;
   infoVulnerabilities: number;
   needsAttention: number;
+  additionalUrgentPackages?: number;
   deprecatedCount: number;
   /**
    * Registry dependencies with no installed version (missing from the
@@ -90,10 +92,10 @@ export function rowHasVulnerability(row: PackageRow): boolean {
  * upgrade-assistant preflight): this deliberately does not invent a signal
  * the domain model doesn't yet expose.
  */
-export function rowNeedsAttention(row: PackageRow): boolean {
+export function rowNeedsAttention(row: PackageRow, matches?: KevMatches): boolean {
   if (row.worstSeverity === 'critical' || row.worstSeverity === 'high') return true;
   if (row.deprecated !== undefined) return true;
-  return false;
+  return rowHasKev(row, matches);
 }
 
 const CARD_PREDICATES: Record<Exclude<SummaryFilterId, 'all'>, (row: PackageRow) => boolean> = {
@@ -103,8 +105,9 @@ const CARD_PREDICATES: Record<Exclude<SummaryFilterId, 'all'>, (row: PackageRow)
 };
 
 /** The row-level test a given card's selection applies to the table: `all` matches everything. */
-export function summaryFilterPredicate(filter: SummaryFilterId): (row: PackageRow) => boolean {
+export function summaryFilterPredicate(filter: SummaryFilterId, matches?: KevMatches): (row: PackageRow) => boolean {
   if (filter === 'all') return () => true;
+  if (filter === 'attention' && matches !== undefined) return row => rowNeedsAttention(row, matches);
   return CARD_PREDICATES[filter];
 }
 
@@ -112,7 +115,7 @@ function countSeverity(rows: readonly PackageRow[], severity: Severity): number 
   return rows.reduce((count, row) => (row.worstSeverity === severity ? count + 1 : count), 0);
 }
 
-export function summaryMetrics(rows: readonly PackageRow[]): SummaryMetrics {
+export function summaryMetrics(rows: readonly PackageRow[], matches?: KevMatches): SummaryMetrics {
   let updatesAvailable = 0;
   let majorUpdates = 0;
   let minorUpdates = 0;
@@ -120,6 +123,7 @@ export function summaryMetrics(rows: readonly PackageRow[]): SummaryMetrics {
   let otherUpdates = 0;
   let vulnerable = 0;
   let needsAttention = 0;
+  let additionalUrgentPackages = 0;
   let deprecatedCount = 0;
   const advisoryFindingKeys = new Set<string>();
   const reports = new Map<string, Severity>();
@@ -150,7 +154,11 @@ export function summaryMetrics(rows: readonly PackageRow[]): SummaryMetrics {
         advisoryFindingCounts[advisory.severity] += 1;
       }
     }
-    if (rowNeedsAttention(row)) needsAttention += 1;
+    const knownExploited = rowHasKev(row, matches);
+    if (rowNeedsAttention(row) || knownExploited) needsAttention += 1;
+    if (knownExploited && row.worstSeverity !== 'critical' && row.worstSeverity !== 'high') {
+      additionalUrgentPackages += 1;
+    }
     if (row.deprecated !== undefined) deprecatedCount += 1;
   }
 
@@ -178,6 +186,7 @@ export function summaryMetrics(rows: readonly PackageRow[]): SummaryMetrics {
     lowVulnerabilities: countSeverity(rows, 'low'),
     infoVulnerabilities: countSeverity(rows, 'info'),
     needsAttention,
+    ...(additionalUrgentPackages > 0 ? { additionalUrgentPackages } : {}),
     deprecatedCount,
     notChecked: rows.filter(isUncheckedRegistryRow).length,
   };
@@ -301,7 +310,7 @@ export function vulnerabilitiesCardValue(
 export function attentionCardSubtitle(metrics: SummaryMetrics): string {
   if (metrics.needsAttention === 0) return 'Nothing needs attention';
   const parts: string[] = [];
-  const urgent = metrics.criticalVulnerabilities + metrics.highVulnerabilities;
+  const urgent = metrics.criticalVulnerabilities + metrics.highVulnerabilities + (metrics.additionalUrgentPackages ?? 0);
   if (urgent > 0) parts.push(`${urgent} urgent`);
   if (metrics.deprecatedCount > 0) parts.push(`${metrics.deprecatedCount} deprecated`);
   return parts.join(' · ');

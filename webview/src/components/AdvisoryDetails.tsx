@@ -1,7 +1,10 @@
+import { useContext } from 'react';
 import type { ReactElement } from 'react';
 
 import type { PackageRow } from '../../../src/core/types.js';
 import { filterDashboardAdvisoryContexts } from '../../../src/host/vulnerabilityUiState.js';
+import { kevMatchFor } from '../../../src/host/kevPresentation.js';
+import { KevContext } from './KnownExploited.js';
 import { VulnerabilityCard } from './VulnerabilityCard.js';
 
 /**
@@ -23,7 +26,8 @@ export function AdvisoryDetails({
   searchQuery: string;
   onOpenAdvisory: (packageName: string, advisoryId: string | number, path: string[], reference?: string) => void;
 }): ReactElement {
-  const contexts = filterDashboardAdvisoryContexts(row, searchQuery);
+  const { kev, order } = useContext(KevContext);
+  const contexts = filterDashboardAdvisoryContexts(row, searchQuery, order);
   return (
     <ul className="advisories">
       {contexts.map((context) => (
@@ -36,6 +40,7 @@ export function AdvisoryDetails({
           patchedVersion={context.patchedVersion}
           rootPackageName={row.name}
           onOpenAdvisory={onOpenAdvisory}
+          kevMatch={kevMatchFor(context, kev?.matches)}
           key={`${String(context.advisory.id)}:${context.flaggedPackage}`}
         />
       ))}

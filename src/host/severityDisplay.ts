@@ -9,6 +9,7 @@
  */
 
 import type { AttributedAdvisory, Severity } from '../core/types.js';
+import { kevMatchFor, type KevMatches } from './kevPresentation.js';
 
 export interface SeverityDisplay {
   label: string;
@@ -60,9 +61,12 @@ const SEVERITY_RANK: Record<Severity, number> = { critical: 4, high: 3, moderate
  * flagged package name and then the advisory title so equal-severity
  * entries never visibly reshuffle between renders.
  */
-export function sortAdvisoriesBySeverity<T extends Pick<AttributedAdvisory, 'advisory' | 'flaggedPackage'>>(advisories: readonly T[]): T[] {
+export function sortAdvisoriesBySeverity<T extends Pick<AttributedAdvisory, 'advisory' | 'flaggedPackage'>>(
+  advisories: readonly T[], matches?: KevMatches
+): T[] {
   return [...advisories].sort(
     (a, b) =>
+      Number(kevMatchFor(b, matches) !== undefined) - Number(kevMatchFor(a, matches) !== undefined) ||
       SEVERITY_RANK[b.advisory.severity] - SEVERITY_RANK[a.advisory.severity] ||
       a.flaggedPackage.localeCompare(b.flaggedPackage) ||
       a.advisory.title.localeCompare(b.advisory.title)

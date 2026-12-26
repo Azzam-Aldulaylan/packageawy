@@ -76,7 +76,7 @@ test('the dashboard vulnerability dropdown exposes every available advisory iden
 });
 
 test('the dashboard vulnerability dropdown groups duplicate paths under one advisory card', () => {
-  assert.match(advisoryDetails, /filterDashboardAdvisoryContexts\(row, searchQuery\)/);
+  assert.match(advisoryDetails, /filterDashboardAdvisoryContexts\(row, searchQuery, order\)/);
   assert.match(advisoryDetails, /paths=\{context\.paths\}/);
   assert.match(vulnerabilityCard, /knownPaths\.length > 1/);
   assert.match(vulnerabilityCard, /dependency paths/);

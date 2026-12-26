@@ -74,6 +74,8 @@ Settings are under **Settings**, **Tools**, **Packageawy**, with per-project opt
 
 The Available tooltip defines **Wanted** as the newest version allowed by the range in `package.json` and **Latest** as the newest stable version published to npm. **Latest · within range** means the latest version is allowed by your declared range.
 
+**Known exploited** marks installed vulnerabilities listed by CISA, including findings in nested dependencies. The dashboard and vulnerability details prioritize these findings, and Needs Attention includes them at every severity. **View CISA entry** opens the matching CVE in CISA's catalog.
+
 ![The Packageawy dashboard showing updates, vulnerabilities, and maintenance signals for a project](media/screenshots/store/dashboard.png)
 
 ![Vulnerability details for next-auth with advisory IDs, affected ranges, and fixed versions](media/screenshots/store/vulnerabilities.png)
@@ -132,13 +134,14 @@ In VS Code, Packageawy reads the project's `.npmrc` and can run your package man
 - **Package metadata.** Package names, and exact versions for version lookups, go to your registry (public npm by default). The registry comes from your user `.npmrc` and, when enabled, the project's `.npmrc`, including scoped registries.
 - **Vulnerability checks.** `https://registry.npmjs.org/-/npm/v1/security/advisories/bulk` receives package names and resolved versions from dependency scans, from upgrade reviews (the installed and the proposed dependency tree), and from proposed transitive-fix graphs, including private package names. Offered update versions are included in the same public advisory requests. These requests always go to public npm, even when you use a private registry. Source files and dependency paths are not sent.
 - **CVE and GHSA identifiers.** GitHub's public advisory API (`https://api.github.com/advisories`) receives batches of affected package names to look up identifiers. No source, versions, or paths are sent. If GitHub is unavailable, the npm finding is still shown.
+- **Known exploited vulnerabilities.** Packageawy downloads CISA's public list from GitHub and compares it with installed vulnerability findings on your machine.
 - **Fix information.** A local `npm audit --json --package-lock-only` run sends lockfile information to npm's advisory service.
 - **Review checks.** Isolated npm or pnpm resolution runs with scripts disabled, and `npm pack --ignore-scripts` may download a target version to inspect its files. These request package metadata and archives from your registry. Your source code is never uploaded.
 - **Changes you confirm.** Installs and removals use your package manager and its configuration. If you enable lifecycle scripts or verification scripts, that code can make its own network requests.
 
 The dashboard itself never fetches remote data. Clicking a CVE opens its NVD page and clicking a GHSA opens its GitHub page in your browser.
 
-Package names and versions are still information about your project, so check your organization's policy before scanning private projects. You can turn off the vulnerability checks, identifier lookups, and fix information for any project with the `packageawy.security.publicAdvisoryCheck` setting.
+Package names and versions are still information about your project, so check your organization's policy before scanning private projects. You can turn off the vulnerability checks, identifier lookups, the known exploited list, and fix information for any project with the `packageawy.security.publicAdvisoryCheck` setting.
 
 ## Requirements
 

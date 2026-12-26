@@ -1,14 +1,8 @@
-import type { Advisory } from '../types.js';
+import type { Advisory, KevMatch } from '../types.js';
 import type { GitHubAdvisoryEvidence } from './githubIdentifiers.js';
 import { advisoryCves, advisoryGhsa } from './identifiers.js';
 import type { KevIndex } from './kevIndex.js';
 import { SHIPPED_KEV_ALIASES } from './kevAliases.js';
-
-export interface KevMatch {
-  cve: string;
-  dateAdded: string;
-  relation: 'own' | 'upstream';
-}
 
 export function matchKevAdvisories(
   advisories: readonly Advisory[],

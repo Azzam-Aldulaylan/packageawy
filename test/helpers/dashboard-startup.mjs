@@ -54,10 +54,10 @@ export function network(gate = { promise: Promise.resolve() }) {
     },
   };
 }
-export function seed(controller, { age = 0, incomplete = false } = {}) {
+export function seed(controller, { age = 0, incomplete = false, rows = [row] } = {}) {
   const source = controller.upgradeSource;
   controller.options.projectCacheStore.set(controller.options.cacheKey, {
-    rows: [row], generatedAt: new Date(Date.now() - age).toISOString(), lockfilePath: source.lockfilePath,
+    rows, generatedAt: new Date(Date.now() - age).toISOString(), lockfilePath: source.lockfilePath,
     sourceFingerprint: computeSourceFingerprint({ ...source, mutationTargetIdentity: source.mutationTarget?.identity }),
     availability: incomplete ? { updates: 'partial', advisories: 'complete', unavailableUpdatePackages: ['clean-pkg'] } : availability,
   });

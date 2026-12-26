@@ -120,6 +120,23 @@ test('a confirmed answer without a CVE stays fresh and survives a failed refresh
   assert.deepEqual(vulnerabilityIdentifiers(result.get('next')[0]), [reactGhsa]);
 });
 
+test('an entry saved without upstream CVEs is asked again', async t => {
+  const target = advisory(reactGhsa);
+  const { store } = await enrich([react], [target]);
+  const key = `${GITHUB_ADVISORIES_API}/${reactGhsa}`;
+  const { upstream_cves: _, ...older } = JSON.parse(store.get(key).body);
+  store.set(key, { etag: '', body: JSON.stringify(older) });
+  assert.equal(readGitHubAdvisoryEvidence(store, reactGhsa), undefined);
+  assert.equal(match(target, new Map()).cve, reactCve);
+
+  const get = t.mock.fn(() => { throw new Error('offline'); });
+  await enrichAdvisoriesWithGitHubIdentifiers({ get }, store, new Map([['next', [target]]]));
+  assert.equal(get.mock.callCount(), 1);
+
+  store.set(key, { etag: '', body: JSON.stringify({ ...older, cve_id: reactCve }) });
+  assert.equal(readGitHubAdvisoryEvidence(store, reactGhsa).identifiers[0].value, reactCve);
+});
+
 test('the last confirmed own CVE remains available after a failed refresh', async t => {
   let now = Date.parse('2026-12-26');
   t.mock.method(Date, 'now', () => now);

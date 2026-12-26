@@ -1,4 +1,5 @@
 import { isRequestTrace, type RequestTrace } from './requestTrace.js';
+import { isKevPresentation, type KevPresentation } from './kevPresentation.js';
 /**
  * The postMessage contract between the extension host and the webview.
  *
@@ -697,6 +698,7 @@ export interface UpdateAdvisoryContext {
 export interface DashboardData {
   updateAdvisoryContext?: UpdateAdvisoryContext;
   updateAdvisories?: UpdateAdvisoryResult[];
+  kev?: KevPresentation | null;
   rows: PackageRow[];
   /** Whether update and advisory facts are complete for this snapshot. */
   availability: ScanDataAvailability;
@@ -792,6 +794,7 @@ type HostMessagePayload =
   | { status: 'smart-cleanup-backup'; analysisId: string; outcome: 'changed' | 'restored' | 'resolved' | 'unavailable' }
   | { status: 'smart-cleanup-backups'; entries: UndoBackupEntry[] }
   | { status: 'update-advisories'; context: UpdateAdvisoryContext; results: UpdateAdvisoryResult[] }
+  | { status: 'kev-update'; projectId: string; generatedAt: string; kev: KevPresentation | null }
   | { status: 'loading' }
   | { status: 'scan-progress'; stage: ScanProgressStage; completed?: number; total?: number }
   | { status: 'empty'; data: DashboardData }
@@ -984,7 +987,7 @@ export const REQUEST_FAMILIES = {
   'start-recovery': 'recovery', 'apply-recovery': 'recovery', 'dismiss-recovery': 'recovery',
   'query-operation-status': 'operation-status',
   'request-trace': 'utility', 'rendered': 'utility', 'reveal-check-terminal': 'utility', 'cancel-upgrade-targets': 'utility',
-  'open-advisory': 'utility', 'cancel-upgrade': 'utility', 'cancel-remove': 'utility',
+  'open-advisory': 'utility', 'open-kev-entry': 'utility', 'cancel-upgrade': 'utility', 'cancel-remove': 'utility',
   'configure-verification': 'utility', 'configure-advisory-check': 'utility', 'cancel-remediation': 'utility',
   'cancel-remediation-analysis': 'utility', 'cancel-smart-cleanup-metadata': 'utility', 'cancel-removal-impact': 'utility',
   'cancel-usage-analysis': 'utility', 'open-usage-reference': 'utility', 'show-log': 'utility', 'unhandled-host-message': 'utility',
@@ -1037,6 +1040,7 @@ export const HOST_MESSAGE_STATUSES = {
   'smart-cleanup-backup': true,
   'smart-cleanup-backups': true,
   'update-advisories': true,
+  'kev-update': true,
   'loading': true,
   'scan-progress': true,
   'empty': true,
@@ -1143,6 +1147,7 @@ type WebviewMessagePayload =
       removalRequestId: string;
     }
   | { type: 'open-advisory'; package: string; advisoryId: string | number; path: string[]; reference?: string }
+  | { type: 'open-kev-entry'; package: string; advisoryId: string | number; path: string[] }
   | ({ type: 'confirm-upgrade'; analysisId: string; securityAcknowledged?: boolean } & ConfirmVerificationOptIn)
   /**
    * `analysisId: null` cancels a still-loading analysis (no id has been
@@ -1273,6 +1278,7 @@ function isDashboardData(value: unknown): value is DashboardData {
     isPackageRows(rows) &&
     isAbsentOr(value['updateAdvisoryContext'], isUpdateAdvisoryContext) &&
     isAbsentOr(value['updateAdvisories'], isUpdateAdvisoryResults) &&
+    (value['kev'] === null || isAbsentOr(value['kev'], isKevPresentation)) &&
     isScanDataAvailability(value['availability']) &&
     typeof value['generatedAt'] === 'string' &&
     isSelectedProjectInfo(value['project']) &&
@@ -1455,12 +1461,13 @@ function isWebviewPayload(value: unknown): boolean {
       (requestId === undefined || isNonEmptyString(requestId))
     );
   }
-  if (type === 'open-advisory') {
+  if (type === 'open-advisory' || type === 'open-kev-entry') {
     const advisoryId = value['advisoryId'];
     const path = value['path'];
     const reference = value['reference'];
     return (
-      hasOnlyKeys(value, ['type', 'package', 'advisoryId', 'path', 'reference']) &&
+      hasOnlyKeys(value, type === 'open-kev-entry'
+        ? ['type', 'package', 'advisoryId', 'path'] : ['type', 'package', 'advisoryId', 'path', 'reference']) &&
       isNonEmptyString(value['package']) &&
       (typeof advisoryId === 'number' || isNonEmptyString(advisoryId)) &&
       Array.isArray(path) &&
@@ -2628,6 +2635,11 @@ function isHostPayload(value: unknown): boolean {
   if (status === 'update-advisories') {
     return hasOnlyKeys(value, ['status', 'context', 'results']) &&
       isUpdateAdvisoryContext(value['context']) && isUpdateAdvisoryResults(value['results']);
+  }
+  if (status === 'kev-update') {
+    return hasOnlyKeys(value, ['status', 'projectId', 'generatedAt', 'kev']) &&
+      isNonEmptyString(value['projectId']) && isNonEmptyString(value['generatedAt']) &&
+      (value['kev'] === null || isKevPresentation(value['kev']));
   }
   if (status === 'loading') return hasOnlyKeys(value, ['status']);
   if (status === 'scan-progress') {

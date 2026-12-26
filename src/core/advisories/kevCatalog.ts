@@ -35,11 +35,22 @@ function savedState(raw: unknown): SavedState | undefined {
 
 export class KevCatalog {
   private pending: Promise<void> | undefined;
-  private readonly enabledChecks = new Set<() => boolean>();
+  private readonly enabledChecks = new Map<() => boolean, (() => void) | undefined>();
   private state: SavedState | undefined;
   private nextAttemptAt = 0;
 
-  constructor(private readonly client: HttpClient, private readonly store: KeyValueStore, private readonly now = Date.now) {}
+  /** Settles once the list saved by an earlier session is available through `current`. */
+  readonly loaded: Promise<void>;
+
+  constructor(private readonly client: HttpClient, private readonly store: KeyValueStore, private readonly now = Date.now) {
+    this.loaded = this.readSaved().then(raw => { this.state ??= savedState(raw); }).catch(() => undefined);
+  }
+
+  private async readSaved(): Promise<unknown> {
+    return this.store.readLatest === undefined
+      ? this.store.get(KEV_STORAGE_KEY)
+      : this.store.readLatest(KEV_STORAGE_KEY);
+  }
 
   get current(): Pick<SavedCatalog, 'index' | 'checkedAt'> | undefined {
     return this.state?.catalog;
@@ -49,9 +60,9 @@ export class KevCatalog {
     return this.pending !== undefined;
   }
 
-  refresh(isEnabled: () => boolean): Promise<void> {
+  refresh(isEnabled: () => boolean, onSavedCatalog?: () => void): Promise<void> {
     if (!isEnabled()) return Promise.resolve();
-    this.enabledChecks.add(isEnabled);
+    this.enabledChecks.set(isEnabled, onSavedCatalog);
     this.pending ??= Promise.resolve().then(() => this.check()).catch(() => undefined).finally(() => {
       this.pending = undefined;
       this.enabledChecks.clear();
@@ -60,17 +71,24 @@ export class KevCatalog {
   }
 
   private enabled(): boolean {
-    return [...this.enabledChecks].some(check => check());
+    return [...this.enabledChecks.keys()].some(check => check());
   }
 
   private async check(): Promise<void> {
-    const raw = this.store.readLatest === undefined
-      ? this.store.get(KEV_STORAGE_KEY)
-      : await this.store.readLatest(KEV_STORAGE_KEY);
+    const raw = await this.readSaved();
     if (!this.enabled()) return;
 
     const saved = savedState(raw);
-    if (saved !== undefined) this.state = saved;
+    if (saved !== undefined) {
+      const previous = this.state?.catalog;
+      this.state = saved;
+      if (saved.catalog !== undefined &&
+          (previous?.checkedAt !== saved.catalog.checkedAt || previous.index.releasedAt !== saved.catalog.index.releasedAt)) {
+        for (const [enabled, publish] of this.enabledChecks) {
+          if (enabled()) publish?.();
+        }
+      }
+    }
     const startedAt = this.now();
     if (startedAt < Math.max(saved?.retryAt ?? 0, this.nextAttemptAt)) return;
     this.nextAttemptAt = startedAt + KEV_RETRY_MS;
