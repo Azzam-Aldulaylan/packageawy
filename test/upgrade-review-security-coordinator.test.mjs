@@ -4,6 +4,9 @@ import { build } from 'esbuild';
 import { pathToFileURL } from 'node:url';
 import { readFile, writeFile } from 'node:fs/promises';
 import { isHostToWebviewMessage } from '../out/host/webviewProtocol.js';
+import { DashboardKev } from '../out/host/dashboardKev.js';
+import { KEV_STORAGE_KEY } from '../out/core/advisories/kevCatalog.js';
+import { MemoryEtagStore } from '../out/core/registry/versions.js';
 
 // Keep the real coordinator, compatibility planner and isolated resolver. Replace
 // only toolchain discovery and the process runner, so the tests never run npm.
@@ -25,7 +28,7 @@ const bundle = await build({ entryPoints: ['src/host/upgradeAssistantCoordinator
 const { UpgradeAssistantCoordinator } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`);
 import { resolvedTarget } from './helpers/mutation-target.mjs';
 
-async function analyze({ coordinated = false, bulk = false, off = false, resolverFails = false, advisoryFails = false, cancelAt, disableAtAdvisory = false, toggleAfterSecurity, toggleAtFinalRead = false, toggleDuringRecheck = false, toggleDuringSmartPlan = false, confirm = false, sourceOverrides = {} } = {}) {
+async function analyze({ coordinated = false, bulk = false, off = false, resolverFails = false, advisoryFails = false, cancelAt, disableAtAdvisory = false, toggleAfterSecurity, toggleAtFinalRead = false, toggleDuringRecheck = false, toggleDuringSmartPlan = false, confirm = false, sourceOverrides = {}, captureKev, changeCatalog } = {}) {
   const messages = [];
   const posts = [];
   const resolvedManifests = [];
@@ -66,6 +69,7 @@ async function analyze({ coordinated = false, bulk = false, off = false, resolve
     lastResultRows: () => [], // All installed dashboard rows are clean.
     validateBulkUpgradeRequest: () => ({ ok: true, upgrades: changes }) };
   const coordinator = new UpgradeAssistantCoordinator({
+    captureKev,
     platform: { getSetting: (key, fallback) => key === 'security.publicAdvisoryCheck' ? !off : fallback, findFiles: async () => [] },
     sink: { postMessage: message => {
       messages.push(message);
@@ -79,6 +83,11 @@ async function analyze({ coordinated = false, bulk = false, off = false, resolve
     } },
     httpClient: {
       get: async (url, options) => {
+        if (changeCatalog && (coordinated ? phase === 'smart-plan' : true)) {
+          const replace = changeCatalog;
+          changeCatalog = undefined;
+          await replace();
+        }
         const name = url.includes('/peer') ? 'peer' : 'app';
         if (toggleDuringSmartPlan && !toggled && phase === 'smart-plan') {
           toggled = true;
@@ -112,7 +121,7 @@ async function analyze({ coordinated = false, bulk = false, off = false, resolve
         if (advisoryFails) throw new Error('advisories offline');
         const name = coordinated ? 'peer' : 'app';
         return { status: 200, body: JSON.stringify({ [name]: [{ id: 9, severity: 'high', title: 'New version vulnerability',
-          vulnerable_versions: '>=2', url: 'https://example.com/advisory' }] }) };
+          vulnerable_versions: '>=2', url: 'https://github.com/advisories/GHSA-aaaa-bbbb-cccc' }] }) };
       },
     },
     etagStore: { get: () => undefined, set: () => {} }, ensureController: async () => controller,
@@ -181,6 +190,36 @@ test('coordinator audits the final coordinated proposal including the planner-ad
   assert.equal(resolvedManifests.filter(manifest => manifest.dependencies.peer === '2.0.0').length, 1,
     'the validated coordinated graph is reused by security');
 });
+
+for (const coordinated of [false, true]) {
+  test(`a catalog change during a ${coordinated ? 'coordinated' : 'single'} review keeps its captured match`, async t => {
+    const cve = 'CVE-2026-10001';
+    const dateAdded = '2026-12-01';
+    const index = { releasedAt: '2026-12-01T00:00:00Z', dates: { [cve]: dateAdded },
+      aliases: { 'GHSA-AAAA-BBBB-CCCC': cve } };
+    const checkedAt = Date.now();
+    let stored = { catalog: { index, checkedAt, etag: '' }, retryAt: checkedAt + 60_000 };
+    const get = t.mock.fn();
+    const kev = new DashboardKev({ get }, { get: key => key === KEV_STORAGE_KEY ? stored : undefined },
+      new MemoryEtagStore());
+    t.after(() => kev.dispose());
+    await kev.loaded;
+    const captureKev = t.mock.fn(enabled => kev.capture(enabled));
+    const changeCatalog = async () => {
+      const changed = new Promise(resolve => kev.onDidChange(resolve));
+      stored = { ...stored, catalog: { ...stored.catalog, index: { releasedAt: '2026-12-02T00:00:00Z', dates: {}, aliases: {} } } };
+      kev.refreshCatalog(() => true);
+      await changed;
+    };
+    const { result, posts } = await analyze({ coordinated, captureKev, changeCatalog });
+    assert.equal(captureKev.mock.callCount(), 1);
+    assert.equal(posts.length, 1);
+    const finding = result.security.introduced[0];
+    assert.deepEqual(finding.kevMatch, { cve, dateAdded, relation: 'own' });
+    assert.equal(kev.capture(true)([finding.advisory]).size, 0);
+    assert.equal(get.mock.callCount(), 0);
+  });
+}
 
 test('bulk review audits the substituted executable targets', async () => {
   const { result, posts } = await analyze({ bulk: true });

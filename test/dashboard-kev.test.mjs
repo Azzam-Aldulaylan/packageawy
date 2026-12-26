@@ -8,6 +8,7 @@ import { MemoryEtagStore } from '../out/core/registry/versions.js';
 import { DashboardController } from '../out/host/dashboardController.js';
 import { DashboardKev } from '../out/host/dashboardKev.js';
 import { parseKevIndex } from '../out/core/advisories/kevIndex.js';
+import { isHostToWebviewMessage } from '../out/host/webviewProtocol.js';
 import { panel, row } from './helpers/dashboard-startup.mjs';
 
 const catalog = JSON.parse(await readFile(new URL('./fixtures/kev/catalog.json', import.meta.url), 'utf8'));
@@ -28,7 +29,7 @@ function memoryStore() {
   return { get: key => data.get(key), update: async (key, value) => data.set(key, value) };
 }
 
-function setup(t, getCatalog) {
+function setup(t, getCatalog, advisory = jquery) {
   const store = memoryStore();
   const etagStore = new MemoryEtagStore();
   const projectCacheStore = new PersistentProjectCacheStore(memoryStore());
@@ -45,7 +46,7 @@ function setup(t, getCatalog) {
     async post(url, body) {
       calls.push(url);
       posts.push(JSON.parse(body));
-      return response({ jquery: [jquery] });
+      return response({ jquery: [advisory] });
     },
   };
   const kev = new DashboardKev(client, store, etagStore);
@@ -59,7 +60,7 @@ function setup(t, getCatalog) {
         return { exitCode: 0, stdout: JSON.stringify({ auditReportVersion: 2, vulnerabilities: {} }) };
       } },
       publicAdvisoryCheckEnabled: enabled,
-      refreshKev: (rows, allowed) => kev.refresh(rows, allowed),
+      kev,
       ...extra,
     });
     t.after(() => value.dispose());
@@ -105,7 +106,7 @@ test('a GHSA-only scan finishes while the catalog is still downloading', async t
 
 test('opening saved results starts a catalog check without rescanning installed advisories', async t => {
   const { controller, kev, calls, posts } = setup(t, async () => response(catalog));
-  const first = controller('app', () => true, { refreshKev: undefined });
+  const first = controller('app', () => true, { kev: undefined });
   const sink = { postMessage() {} };
   await first.handleReady(sink);
   first.dispose();
@@ -183,6 +184,65 @@ test('the setting is checked again after reading shared storage and before reque
   reading.resolve(undefined);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(request.mock.callCount(), 0);
+});
+
+test('a clean installed tree publishes and updates the exact offered version warning', async t => {
+  const pending = deferred();
+  const { controller, kev, store, calls, posts } = setup(t, () => pending.promise,
+    { ...jquery, vulnerable_versions: '3.5.0' });
+  const app = controller('app');
+  const messages = [];
+  const sink = { postMessage: message => messages.push(message) };
+  kev.onDidChange(() => app.postKevUpdate(sink));
+  const offered = () => messages.findLast(message => message.status === 'update-advisories');
+  await app.handleReady(sink);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(app.lastResultRows()[0].advisories, []);
+  assert.equal(calls.filter(url => url === KEV_URL).length, 1);
+  assert.equal(offered().results[0].count, 1);
+  assert.equal(offered().results[0].knownExploited, undefined);
+
+  const changed = deferred();
+  const listener = kev.onDidChange(changed.resolve);
+  pending.resolve(response(catalog));
+  await changed.promise;
+  listener.dispose();
+  assert.equal(offered().results[0].knownExploited, true);
+  assert.equal(isHostToWebviewMessage(offered()), true);
+
+  await app.enrichUpdateVersions([{ name: 'jquery', version: '3.5.1' }], sink);
+  assert.deepEqual(offered().results.map(result => [result.version, result.count, result.knownExploited]),
+    [['3.5.0', 1, true], ['3.5.1', 0, undefined]]);
+
+  const saved = store.get(KEV_STORAGE_KEY);
+  const emptyIndex = { releasedAt: '2026-12-25T00:00:00Z', dates: {}, aliases: {} };
+  await store.update(KEV_STORAGE_KEY, { ...saved, catalog: { ...saved.catalog, index: emptyIndex } });
+  const requestCount = posts.length;
+  const updated = deferred();
+  kev.onDidChange(updated.resolve);
+  kev.refreshCatalog(() => true);
+  await updated.promise;
+  assert.equal(offered().results[0].count, 1);
+  assert.equal(offered().results[0].knownExploited, undefined);
+  assert.equal(posts.length, requestCount);
+  assert.equal(calls.filter(url => url === KEV_URL).length, 1);
+});
+
+test('the advisory setting suppresses offered checks even with a saved catalog', async t => {
+  const { controller, store, calls, posts } = setup(t, () => response(catalog),
+    { ...jquery, vulnerable_versions: '3.5.0' });
+  const checkedAt = Date.now();
+  await store.update(KEV_STORAGE_KEY, { catalog: { index: parseKevIndex(JSON.stringify(catalog)), etag: '', checkedAt },
+    retryAt: checkedAt + 60_000 });
+  const app = controller('app', () => false);
+  const messages = [];
+  const sink = { postMessage: message => messages.push(message) };
+  await app.handleReady(sink);
+  await app.enrichUpdateVersions([{ name: 'jquery', version: '3.5.0' }], sink);
+  assert.equal(calls.includes(KEV_URL), false);
+  assert.deepEqual(posts, []);
+  assert.equal(messages.some(message => message.status === 'update-advisories'), false);
+  assert.equal(messages.find(message => 'data' in message).data.kev, null);
 });
 
 for (const early of [true, false]) test(`the first rows after a restart already carry the saved list, ${early ? 'with' : 'without'} an early start`, async t => {

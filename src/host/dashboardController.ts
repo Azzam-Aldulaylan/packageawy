@@ -60,7 +60,7 @@ import { UpdateAdvisories, offeredVersionPairs } from './updateAdvisories.js';
 import type { UpdateVersionPair } from './updateAdvisories.js';
 import type { UpdateAdvisoryContext } from './webviewProtocol.js';
 import { updatesSettled } from './registrySignIn.js';
-import type { KevPresentation } from './kevPresentation.js';
+import type { DashboardKev } from './dashboardKev.js';
 
 export interface MessageSink {
   /** Shared by forwarding sinks for the same webview. */
@@ -121,8 +121,7 @@ export interface DashboardControllerOptions {
   /** reads `packageawy.cacheTtlMinutes` at the host boundary. Called fresh on every freshness check, so a config change takes effect on the next check, not just the next controller. */
   ttlMinutesProvider: () => number;
   onScanSettled?: () => void;
-  refreshKev?: (rows: readonly PackageRow[], enabled: () => boolean) => void;
-  presentKev?: (rows: readonly PackageRow[], enabled: boolean) => KevPresentation | null;
+  kev?: DashboardKev;
   /** injected clock for deterministic freshness tests. Defaults to the real clock. */
   now?: () => number;
   /** Local diagnostic switch. Read for each operation so settings changes apply without reopening VS Code. */
@@ -296,7 +295,7 @@ export class DashboardController {
     this.diskReadGenerations.set(options.root, 0);
     this.optionsDiskGeneration = options.scanGeneration?.();
     this.updateAdvisories = new UpdateAdvisories(options.httpClient, () => this.publicAdvisoryCheckEnabled(),
-      () => this.options.log?.(diagnosticLine({ area: 'version-advisories', code: 'UNKNOWN' })));
+      () => this.options.log?.(diagnosticLine({ area: 'version-advisories', code: 'UNKNOWN' })), options.kev);
     this.declaredDependencies = DashboardController.parseDeclaredDependencies(options.manifestText);
   }
 
@@ -314,7 +313,7 @@ export class DashboardController {
   private performanceEnabled(): boolean { return this.options.performanceEnabled?.() ?? false; }
 
   private refreshKev(rows: readonly PackageRow[]): void {
-    this.options.refreshKev?.(rows, () => !this.disposed && this.publicAdvisoryCheckEnabled());
+    this.options.kev?.refresh(rows, () => !this.disposed && this.publicAdvisoryCheckEnabled());
   }
 
   /** Absolute path to the directory holding package.json: the Upgrade task's cwd. */
@@ -1024,20 +1023,25 @@ export class DashboardController {
 
   postKevUpdate(sink: MessageSink): void {
     if (this.disposed || this.lastResult === undefined || this.lastGeneratedAt === undefined ||
-        this.options.presentKev === undefined) return;
+        this.options.kev === undefined) return;
     sink.postMessage({ status: 'kev-update', projectId: this.options.projectInfo.id, generatedAt: this.lastGeneratedAt,
-      kev: this.options.presentKev(this.lastResult.rows, this.publicAdvisoryCheckEnabled()) });
+      kev: this.options.kev.presentation(this.lastResult.rows, this.publicAdvisoryCheckEnabled()) });
+    if (this.updateContext === undefined) return;
+    const results = this.updateAdvisories.results();
+    if (results.length > 0) {
+      sink.postMessage({ status: 'update-advisories', context: this.updateContext, results });
+    }
   }
 
   private postSnapshot(sink: MessageSink, message: HostToWebviewMessage): void {
     if (this.observationPending && 'data' in message) message = { ...message, status: 'stale' };
-    if ('data' in message && this.options.presentKev !== undefined) {
+    if ('data' in message && this.options.kev !== undefined) {
       message = { ...message, data: { ...message.data,
-        kev: this.options.presentKev(message.data.rows, this.publicAdvisoryCheckEnabled()) } };
+        kev: this.options.kev.presentation(message.data.rows, this.publicAdvisoryCheckEnabled()) } };
     }
     if ('data' in message && this.updateContext !== undefined) {
       message = { ...message, data: { ...message.data, updateAdvisoryContext: this.updateContext,
-        updateAdvisories: this.publicAdvisoryCheckEnabled() ? this.updateAdvisories.results() : [] } };
+        updateAdvisories: this.updateAdvisories.results() } };
     }
     const key = sink.presentationKey ?? sink;
     const presentation = JSON.stringify(message);

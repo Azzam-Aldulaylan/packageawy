@@ -1,5 +1,5 @@
 import { isRequestTrace, type RequestTrace } from './requestTrace.js';
-import { isKevPresentation, type KevPresentation } from './kevPresentation.js';
+import { isKevMatch, isKevPresentation, type KevPresentation } from './kevPresentation.js';
 /**
  * The postMessage contract between the extension host and the webview.
  *
@@ -26,6 +26,7 @@ import { isUndoOperation, isRecoveryReinstall, type UndoOperation, type Recovery
 import type {
   Advisory,
   AttributedAdvisory,
+  KevMatch,
   PackageRow,
   PatchedVersionResult,
   RemovalAssessment,
@@ -133,6 +134,7 @@ export interface RemainingVulnerability {
   status: 'remains' | 'unknown';
   resolvedVersion: string | null;
   patchedVersion: PatchedVersionResult;
+  kevMatch?: KevMatch;
 }
 
 export interface VulnerabilityContext {
@@ -148,6 +150,7 @@ export interface VulnerabilityContext {
   provenResolution: {
     directDependencyChanges: Array<{ packageName: string; fromVersion: string | null; targetVersion: string }>;
   } | null;
+  kevMatch?: KevMatch;
 }
 
 export interface SecurityOutcome {
@@ -205,6 +208,7 @@ export interface TransitiveRemediationAdvisorySummary {
   severity: Severity;
   flaggedPackage: string;
   affectedPaths: string[][];
+  kevMatch?: KevMatch;
 }
 
 export type TransitiveRemediationPlanOutcome = 'full' | 'partial' | 'no-fix' | 'unsafe' | 'unavailable';
@@ -683,7 +687,7 @@ export interface SelectedProjectInfo {
 
 /** Exact-version facts, separate from the installed dependency tree. */
 export type UpdateAdvisoryResult = { name: string; version: string } & (
-  | { status: 'checked'; count: number; highestSeverity: Severity | null }
+  | { status: 'checked'; count: number; highestSeverity: Severity | null; knownExploited?: true }
   | { status: 'unavailable' }
 );
 
@@ -1693,7 +1697,7 @@ function isCompatibilityCompleteness(value: unknown): value is CompatibilityComp
 function isRemainingVulnerability(value: unknown): value is RemainingVulnerability {
   if (
     !isRecord(value) ||
-    !hasOnlyKeys(value, ['advisory', 'flaggedPackage', 'path', 'status', 'resolvedVersion', 'patchedVersion'])
+    !hasOnlyKeys(value, ['advisory', 'flaggedPackage', 'path', 'status', 'resolvedVersion', 'patchedVersion', 'kevMatch'])
   ) {
     return false;
   }
@@ -1706,7 +1710,8 @@ function isRemainingVulnerability(value: unknown): value is RemainingVulnerabili
     path.every((segment) => typeof segment === 'string') &&
     (status === 'remains' || status === 'unknown') &&
     isStringOrNullField(value['resolvedVersion']) &&
-    isPatchedVersionResult(value['patchedVersion'])
+    isPatchedVersionResult(value['patchedVersion']) &&
+    isAbsentOr(value['kevMatch'], isKevMatch)
   );
 }
 
@@ -1724,7 +1729,7 @@ function isVulnerabilityPath(value: unknown): boolean {
 function isVulnerabilityContext(value: unknown): value is VulnerabilityContext {
   if (!isRecord(value) || !hasOnlyKeys(value, [
     'advisory', 'flaggedPackage', 'flaggedVersion', 'patchedVersion', 'primaryPath',
-    'paths', 'pathsTruncated', 'directRoots', 'provenResolution',
+    'paths', 'pathsTruncated', 'directRoots', 'provenResolution', 'kevMatch',
   ])) return false;
   const paths = value['paths'];
   const roots = value['directRoots'];
@@ -1757,7 +1762,8 @@ function isVulnerabilityContext(value: unknown): value is VulnerabilityContext {
       isStringOrNullField(root['version']) &&
       typeof root['pathCount'] === 'number' && Number.isInteger(root['pathCount']) && root['pathCount'] > 0
     ) &&
-    resolutionOk
+    resolutionOk &&
+    isAbsentOr(value['kevMatch'], isKevMatch)
   );
 }
 
@@ -2190,14 +2196,15 @@ function isTransitiveRemediationChange(value: unknown): value is TransitiveRemed
 function isTransitiveRemediationAdvisorySummary(value: unknown): value is TransitiveRemediationAdvisorySummary {
   return (
     isRecord(value) &&
-    hasOnlyKeys(value, ['advisoryId', 'identifiers', 'title', 'severity', 'flaggedPackage', 'affectedPaths']) &&
+    hasOnlyKeys(value, ['advisoryId', 'identifiers', 'title', 'severity', 'flaggedPackage', 'affectedPaths', 'kevMatch']) &&
     isNonEmptyString(value['advisoryId']) &&
     isBoundedStringArray(value['identifiers'], 32) &&
     isNonEmptyString(value['title']) &&
     typeof value['severity'] === 'string' &&
     TRANSITIVE_REMEDIATION_SEVERITIES.has(value['severity'] as Severity) &&
     isNonEmptyString(value['flaggedPackage']) &&
-    isRemediationPaths(value['affectedPaths'])
+    isRemediationPaths(value['affectedPaths']) &&
+    isAbsentOr(value['kevMatch'], isKevMatch)
   );
 }
 
@@ -2523,8 +2530,9 @@ function isUpdateAdvisoryResults(value: unknown): value is UpdateAdvisoryResult[
   return Array.isArray(value) && value.every(result => {
     if (!isRecord(result) || !isNonEmptyString(result['name']) || !isNonEmptyString(result['version'])) return false;
     if (result['status'] === 'unavailable') return hasOnlyKeys(result, ['name', 'version', 'status']);
-    return result['status'] === 'checked' && hasOnlyKeys(result, ['name', 'version', 'status', 'count', 'highestSeverity']) &&
+    return result['status'] === 'checked' && hasOnlyKeys(result, ['name', 'version', 'status', 'count', 'highestSeverity', 'knownExploited']) &&
       Number.isSafeInteger(result['count']) && (result['count'] as number) >= 0 &&
+      (result['knownExploited'] === undefined || (result['knownExploited'] === true && (result['count'] as number) > 0)) &&
       (result['count'] === 0 ? result['highestSeverity'] === null :
         ['critical', 'high', 'moderate', 'low', 'info'].includes(result['highestSeverity'] as string));
   });

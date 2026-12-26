@@ -35,7 +35,8 @@ function savedState(raw: unknown): SavedState | undefined {
 
 export class KevCatalog {
   private pending: Promise<void> | undefined;
-  private readonly enabledChecks = new Map<() => boolean, (() => void) | undefined>();
+  private readonly enabledChecks = new Set<() => boolean>();
+  private readonly listeners = new Set<() => void>();
   private state: SavedState | undefined;
   private nextAttemptAt = 0;
 
@@ -60,18 +61,29 @@ export class KevCatalog {
     return this.pending !== undefined;
   }
 
-  refresh(isEnabled: () => boolean, onSavedCatalog?: () => void): Promise<void> {
+  onDidChange(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  private changed(): void {
+    for (const listener of this.listeners) listener();
+  }
+
+  refresh(isEnabled: () => boolean): Promise<void> {
     if (!isEnabled()) return Promise.resolve();
-    this.enabledChecks.set(isEnabled, onSavedCatalog);
+    this.enabledChecks.add(isEnabled);
     this.pending ??= Promise.resolve().then(() => this.check()).catch(() => undefined).finally(() => {
       this.pending = undefined;
+      const enabled = this.enabled();
       this.enabledChecks.clear();
+      if (enabled) this.changed();
     });
     return this.pending;
   }
 
   private enabled(): boolean {
-    return [...this.enabledChecks.keys()].some(check => check());
+    return [...this.enabledChecks].some(check => check());
   }
 
   private async check(): Promise<void> {
@@ -84,9 +96,7 @@ export class KevCatalog {
       this.state = saved;
       if (saved.catalog !== undefined &&
           (previous?.checkedAt !== saved.catalog.checkedAt || previous.index.releasedAt !== saved.catalog.index.releasedAt)) {
-        for (const [enabled, publish] of this.enabledChecks) {
-          if (enabled()) publish?.();
-        }
+        this.changed();
       }
     }
     const startedAt = this.now();

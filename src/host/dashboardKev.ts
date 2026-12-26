@@ -2,6 +2,7 @@ import { KevCatalog } from '../core/advisories/kevCatalog.js';
 import { readGitHubAdvisoryEvidence } from '../core/advisories/githubIdentifiers.js';
 import type { GitHubAdvisoryEvidence } from '../core/advisories/githubIdentifiers.js';
 import { advisoryCves, advisoryGhsa } from '../core/advisories/identifiers.js';
+import type { KevIndex } from '../core/advisories/kevIndex.js';
 import { matchKevAdvisories } from '../core/advisories/kevMatch.js';
 import type { KeyValueStore } from '../core/cache/keyValueStore.js';
 import type { HttpClient } from '../core/registry/http.js';
@@ -13,6 +14,8 @@ import type { KevPresentation } from './kevPresentation.js';
 import type { Disposable } from './platform/hostPlatform.js';
 
 const catalogs = new WeakMap<KeyValueStore, KevCatalog>();
+
+export type KevMatcher = (advisories: readonly Advisory[]) => ReadonlyMap<Advisory, KevMatch>;
 
 export interface DashboardKevState {
   checkedAt: number | null;
@@ -28,10 +31,14 @@ function advisoriesFrom(rows: readonly PackageRow[]): Advisory[] {
 export class DashboardKev {
   private readonly catalog: KevCatalog;
   private readonly listeners = new Set<() => void>();
+  private readonly unsubscribe: () => void;
 
   constructor(client: HttpClient, store: KeyValueStore, private readonly evidenceStore: EtagStore) {
     this.catalog = catalogs.get(store) ?? new KevCatalog(client, store);
     catalogs.set(store, this.catalog);
+    this.unsubscribe = this.catalog.onDidChange(() => {
+      for (const listener of this.listeners) listener();
+    });
   }
 
   get loaded(): Promise<void> {
@@ -41,14 +48,28 @@ export class DashboardKev {
   refresh(rows: readonly PackageRow[], enabled: () => boolean): void {
     if (!enabled() || !advisoriesFrom(rows).some(advisory =>
       advisoryGhsa(advisory) !== undefined || advisoryCves(advisory).length > 0)) return;
-    this.catalog.refresh(enabled, () => this.changed()).then(() => {
-      if (enabled()) this.changed();
-    }).catch(() => undefined);
+    this.refreshCatalog(enabled);
+  }
+
+  refreshCatalog(enabled: () => boolean): void {
+    this.catalog.refresh(enabled).catch(() => undefined);
+  }
+
+  capture(enabled: boolean): KevMatcher | undefined {
+    const index = enabled ? this.catalog.current?.index : undefined;
+    return index === undefined ? undefined : advisories => this.matchSaved(advisories, index)?.matches ?? new Map();
   }
 
   current(rows: readonly PackageRow[], enabled: boolean): DashboardKevState | undefined {
     if (!enabled) return undefined;
-    const advisories = advisoriesFrom(rows);
+    const catalog = this.catalog.current;
+    const evidence = this.matchSaved(advisoriesFrom(rows), catalog?.index);
+    return evidence === undefined ? undefined :
+      { checkedAt: catalog?.checkedAt ?? null, checking: this.catalog.checking, ...evidence };
+  }
+
+  private matchSaved(advisories: readonly Advisory[], index: KevIndex | undefined):
+    Pick<DashboardKevState, 'matches' | 'unanswered'> | undefined {
     const evidence = new Map<string, GitHubAdvisoryEvidence>();
     const unanswered = new Set<Advisory>();
     const ghsas = new Set<string>();
@@ -63,10 +84,9 @@ export class DashboardKev {
       if (!evidence.has(ghsa) && advisoryCves(advisory).length === 0) unanswered.add(advisory);
     }
     if (ghsas.size === 0 && !advisories.some(advisory => advisoryCves(advisory).length > 0)) return undefined;
-    const catalog = this.catalog.current;
-    const matches = matchKevAdvisories(advisories, evidence, catalog?.index);
+    const matches = matchKevAdvisories(advisories, evidence, index);
     for (const advisory of matches.keys()) unanswered.delete(advisory);
-    return { checkedAt: catalog?.checkedAt ?? null, checking: this.catalog.checking, matches, unanswered };
+    return { matches, unanswered };
   }
 
   presentation(rows: readonly PackageRow[], enabled: boolean): KevPresentation | null {
@@ -101,11 +121,8 @@ export class DashboardKev {
     return { dispose: () => this.listeners.delete(listener) };
   }
 
-  changed(): void {
-    for (const listener of this.listeners) listener();
-  }
-
   dispose(): void {
+    this.unsubscribe();
     this.listeners.clear();
   }
 }

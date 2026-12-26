@@ -1,4 +1,5 @@
 import type { OutcomeDisplay } from './outcomeCopy.js';
+import { introducesKnownExploited } from './upgradeSecuritySummary.js';
 import type { ProjectCompatibilityAnalysis, SecurityOutcome, UpgradeAnalysisCompatibility } from './webviewProtocol.js';
 
 export type UpgradeProjectReviewState = 'confirmed' | 'review' | 'incomplete' | 'missing' | 'checked';
@@ -53,6 +54,7 @@ function securityRecommendation(security: SecurityOutcome | null | undefined): s
   const unknown = security.remaining.some((entry) => entry.status === 'unknown') || security.status === 'unknown';
   const parts: string[] = [];
   const introduced = security.introduced?.length ?? 0;
+  if (introducesKnownExploited(security)) parts.push('This upgrade adds a known exploited vulnerability.');
   if (introduced > 0) parts.push(`${introduced} known vulnerabilit${introduced === 1 ? 'y is' : 'ies are'} added by this upgrade. Review Security outcome.`);
   if (resolved > 0) parts.push(`${resolved} known vulnerabilit${resolved === 1 ? 'y is' : 'ies are'} confirmed resolved by this plan.`);
   if (remaining > 0) parts.push(`${remaining} known vulnerabilit${remaining === 1 ? 'y remains' : 'ies remain'}. Review Security outcome.`);

@@ -6,11 +6,11 @@ All notable changes to Packageawy are listed here. The format follows [Keep a Ch
 
 ### Added
 
-- A Known exploited badge and CISA catalog links for matching vulnerabilities in installed dependencies, including nested dependencies.
+- Known exploited warnings on offered updates, badges in vulnerability details and reviews, and CISA catalog links in vulnerability details.
 
 ### Changed
 
-- Known exploited findings sort first in the dashboard and vulnerability details, and appear in Needs Attention at every severity.
+- Known exploited findings sort first and appear in Needs Attention at every severity. Upgrades that add one require acknowledgement.
 
 ## [1.2.1] - 2026-12-25
 

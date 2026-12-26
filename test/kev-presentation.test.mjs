@@ -137,7 +137,7 @@ test('saved rows are paired with the current catalog and late changes use a scop
     auditRunner: { async run() {
       return { exitCode: 0, stdout: JSON.stringify({ auditReportVersion: 2, vulnerabilities: {} }) };
     } },
-    presentKev: (rows, enabled) => kev.presentation(rows, enabled),
+    kev,
   };
   const messages = [];
   const sink = { postMessage: message => messages.push(message) };

@@ -345,6 +345,7 @@ export class DashboardPanel {
       sink: this.sink,
       httpClient: this.httpClient,
       etagStore: this.etagStore,
+      captureKev: (enabled) => this.kev.capture(enabled),
       ensureController: (strict) => this.ensureController(strict),
       getSelectedProject: () => this.selectedProject,
       gitHeadGeneration: () => this.gitHeadGeneration,
@@ -1843,8 +1844,7 @@ export class DashboardPanel {
       progressEnabled: true,
       scanGeneration: () => this.reloadGeneration,
       publicAdvisoryCheckEnabled: this.publicAdvisoryCheckEnabled,
-      refreshKev: (rows, enabled) => this.kev.refresh(rows, enabled),
-      presentKev: (rows, enabled) => this.kev.presentation(rows, enabled),
+      kev: this.kev,
       log: (line) => this.platform.log?.(line),
     });
   }

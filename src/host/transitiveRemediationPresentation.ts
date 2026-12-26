@@ -1,5 +1,6 @@
 import type {
   RemediationAdvisoryEvidence,
+  RemediationGraphSnapshot,
   TransitiveRemediationPlan,
   TransitiveRemediationReason,
 } from '../core/advisories/transitiveRemediationPlan.js';
@@ -10,6 +11,7 @@ import type {
   UpgradeAnalysisVerification,
 } from './webviewProtocol.js';
 import type { DependencyGraph } from '../core/types.js';
+import type { KevMatcher } from './dashboardKev.js';
 
 const REASON_TEXT: Record<TransitiveRemediationReason, string> = {
   MANIFEST_CHANGED: 'The package manager changed package.json while preparing the candidate.',
@@ -147,8 +149,9 @@ export interface BuildTransitiveRemediationPresentationOptions {
   manifestPath: string;
   lockfilePath: string;
   plan: TransitiveRemediationPlan;
-  /** The dependency graph the plan resolves to. */
-  afterGraph: DependencyGraph;
+  before: RemediationGraphSnapshot;
+  after: RemediationGraphSnapshot;
+  matchKev?: KevMatcher | undefined;
   targetedPackages: ReadonlySet<string>;
   verification: UpgradeAnalysisVerification;
 }
@@ -156,6 +159,22 @@ export interface BuildTransitiveRemediationPresentationOptions {
 export function buildTransitiveRemediationPresentation(
   options: BuildTransitiveRemediationPresentationOptions
 ): TransitiveRemediationPlanSummary {
+  const beforeAdvisories = options.before.advisoriesByName;
+  const afterAdvisories = options.after.advisoriesByName;
+  const matches = options.matchKev?.([...beforeAdvisories.values(), ...afterAdvisories.values()].flat());
+  const summarize = (evidence: RemediationAdvisoryEvidence): TransitiveRemediationAdvisorySummary => {
+    const summary = advisorySummary(evidence);
+    if (matches === undefined || matches.size === 0) return summary;
+    const advisories = [...(beforeAdvisories.get(evidence.flaggedPackage) ?? []),
+      ...(afterAdvisories.get(evidence.flaggedPackage) ?? [])];
+    for (const advisory of advisories) {
+      const match = matches.get(advisory);
+      if (match !== undefined && evidence.aliases.includes(`NPM:${String(advisory.id).toUpperCase()}`)) {
+        return { ...summary, kevMatch: match };
+      }
+    }
+    return summary;
+  };
   return {
     analysisId: options.analysisId,
     rootPackage: options.rootPackage,
@@ -174,10 +193,10 @@ export function buildTransitiveRemediationPresentation(
       manifestChanged: !options.plan.manifestUnchanged,
       lockfileChanged: options.plan.packageChanges.length > 0,
     },
-    changes: changesFor(options.plan, options.targetedPackages, options.afterGraph),
-    resolvedAdvisories: options.plan.target.resolved.slice(0, MAX_PRESENTED_ADVISORIES).map(advisorySummary),
-    remainingAdvisories: options.plan.target.remaining.slice(0, MAX_PRESENTED_ADVISORIES).map(advisorySummary),
-    introducedAdvisories: options.plan.security.introduced.slice(0, MAX_PRESENTED_ADVISORIES).map(advisorySummary),
+    changes: changesFor(options.plan, options.targetedPackages, options.after.graph),
+    resolvedAdvisories: options.plan.target.resolved.slice(0, MAX_PRESENTED_ADVISORIES).map(summarize),
+    remainingAdvisories: options.plan.target.remaining.slice(0, MAX_PRESENTED_ADVISORIES).map(summarize),
+    introducedAdvisories: options.plan.security.introduced.slice(0, MAX_PRESENTED_ADVISORIES).map(summarize),
     blockingReasons: options.plan.reasons.map((reason) => REASON_TEXT[reason]),
     verification: options.verification,
   };
