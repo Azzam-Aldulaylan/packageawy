@@ -7,6 +7,8 @@ import { KEV_STORAGE_KEY, KEV_URL } from '../out/core/advisories/kevCatalog.js';
 import { MemoryEtagStore } from '../out/core/registry/versions.js';
 import { DashboardController } from '../out/host/dashboardController.js';
 import { DashboardKev } from '../out/host/dashboardKev.js';
+import { parseKevIndex } from '../out/core/advisories/kevIndex.js';
+import { panel, row } from './helpers/dashboard-startup.mjs';
 
 const catalog = JSON.parse(await readFile(new URL('./fixtures/kev/catalog.json', import.meta.url), 'utf8'));
 const registry = 'https://registry.npmjs.org';
@@ -181,4 +183,23 @@ test('the setting is checked again after reading shared storage and before reque
   reading.resolve(undefined);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(request.mock.callCount(), 0);
+});
+
+for (const early of [true, false]) test(`the first rows after a restart already carry the saved list, ${early ? 'with' : 'without'} an early start`, async t => {
+  const checkedAt = Date.now();
+  const saved = { catalog: { index: parseKevIndex(JSON.stringify(catalog)), etag: '', checkedAt }, retryAt: checkedAt + 60_000 };
+  const read = deferred();
+  const advisory = { id: 1, title: jquery.title, severity: 'moderate', url: jquery.url, vulnerableVersions: '<3.5.0' };
+  const tagged = { ...row, worstSeverity: 'moderate',
+    advisories: [{ advisory, flaggedPackage: 'clean-pkg', path: ['clean-pkg'], flaggedVersion: '1.0.0', patchedVersion: { status: 'unknown' } }] };
+  const s = await panel(t, { early, saved: { rows: [tagged] }, configurePlatform: platform => {
+    platform.kevStore = { get() {}, async update() {}, readLatest: () => read.promise };
+  } });
+  s.gate.resolve();
+  const ready = s.ready();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(s.snapshots().length, 0);
+  read.resolve(saved);
+  await ready;
+  assert.equal(Object.values(s.snapshots()[0].data.kev.matches)[0]?.cve, 'CVE-2020-11023');
 });

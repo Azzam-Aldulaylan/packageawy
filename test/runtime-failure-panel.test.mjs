@@ -174,7 +174,7 @@ test('every webview message type is classified as change-starting or read-only',
   const readOnly = new Set([
     'query-operation-status', 'inspect-recovery', 'start-recovery', 'apply-recovery', 'dismiss-recovery',
     'request-trace', 'ready', 'rendered', 'refresh', 'reveal-check-terminal', 'change-project', 'load-upgrade-targets', 'cancel-upgrade-targets', 'upgrade',
-    'bulk-upgrade', 'bulk-remove', 'smart-cleanup-remove', 'open-advisory', 'cancel-upgrade', 'retry-upgrade-enrichment',
+    'bulk-upgrade', 'bulk-remove', 'smart-cleanup-remove', 'open-advisory', 'open-kev-entry', 'cancel-upgrade', 'retry-upgrade-enrichment',
     'cancel-remove', 'configure-verification', 'configure-advisory-check', 'analyze-remediation', 'cancel-remediation',
     'retry-remediation', 'cancel-remediation-analysis', 'where-used', 'reanalyze-usage',
     'analyze-cleanup', 'analyze-smart-cleanup-metadata', 'cancel-smart-cleanup-metadata', 'analyze-removal-impact',

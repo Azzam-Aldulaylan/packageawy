@@ -1,12 +1,14 @@
-import { useEffect, useState } from 'react';
+import { useContext, useEffect, useState } from 'react';
 import type { ReactElement, ReactNode } from 'react';
 
 import type { PackageRow } from '../../../src/core/types.js';
 import type { DependencyFinding } from '../../../src/core/hygiene/types.js';
 import { dependencyRowSearchTargetsAdvisory } from '../../../src/host/vulnerabilityUiState.js';
+import { rowHasKev } from '../../../src/host/kevPresentation.js';
 import type { SortColumn, TableSortState } from '../../../src/host/tableSort.js';
 import { IconChevronRight, IconSliders, IconSortArrow, IconSortNeutral } from '../icons.js';
 import { AdvisoryDetails } from './AdvisoryDetails.js';
+import { KevContext, KnownExploitedBadge } from './KnownExploited.js';
 import { PackageIcon } from './PackageIcon.js';
 import { SeverityBadge } from './SeverityBadge.js';
 import { StatusBadge } from './StatusBadge.js';
@@ -36,6 +38,8 @@ function PackageTagsInfo(): ReactElement {
           <dd>Declared in devDependencies. Used while developing, not at runtime.</dd>
           <dt>Deprecated</dt>
           <dd>The maintainer marked this exact version unsupported on the registry.</dd>
+          <dt>Known exploited</dt>
+          <dd>CISA lists a vulnerability in this package or one of its dependencies as known exploited.</dd>
           <dt>Likely / possibly unused</dt>
           <dd>No reference to this package was found in your source files. "Possibly" means the scan was less certain: the file scan hit its cap, or this package is commonly loaded without a direct import (a CLI tool, a config-driven plugin).</dd>
         </dl>
@@ -181,6 +185,7 @@ export function PackageTable({
   hygieneFindings: readonly DependencyFinding[];
   onOpenManage: (packageName: string) => void;
 }): ReactElement {
+  const { kev } = useContext(KevContext);
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
   const normalizedSearchQuery = searchQuery.trim().toLowerCase();
   const [suppressedSearchExpansion, setSuppressedSearchExpansion] = useState<{
@@ -257,6 +262,7 @@ export function PackageTable({
         </thead>
         {rows.map((row) => {
           const expandable = row.advisories.length > 0;
+          const knownExploited = !advisoriesOff && rowHasKev(row, kev?.matches);
           const autoExpansionEligible =
             expandable && dependencyRowSearchTargetsAdvisory(row, searchQuery);
           const autoExpanded =
@@ -299,6 +305,9 @@ export function PackageTable({
                     <PackageIcon name={row.name} />
                     <span className="packages__name-text">{row.name}</span>
                   </button>
+                  {knownExploited ? (
+                    <span className="packages__name-tags"><KnownExploitedBadge /></span>
+                  ) : null}
                   {row.dev ||
                   row.deprecated !== undefined ||
                   unusedFinding !== undefined ? (

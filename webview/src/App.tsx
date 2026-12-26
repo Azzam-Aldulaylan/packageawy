@@ -1,6 +1,6 @@
 import { ChangeResultContext } from './components/ChangeResult.js';
 import { ChangeResultModal, RemovalChangeResultModal, DisplayUnavailableReview } from './components/ChangeResultModal.js';
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import type { ReactElement } from 'react';
 import { createSnapshotRenderTracker } from './snapshotRender.js';
 
@@ -16,6 +16,8 @@ import { hygieneFilterCounts, hygieneFilterPredicate } from '../../src/host/hygi
 import { manageRemovalReadyPackage } from '../../src/host/manageRemovalFlow.js';
 import { dashboardReadOnlyReason, partialResultsText } from '../../src/host/partialResultsCopy.js';
 import { ADVISORY_CHECK_OFF_TEXT } from '../../src/host/severityDisplay.js';
+import { rowHasKev, type KevMatches, type KevPresentation } from '../../src/host/kevPresentation.js';
+import { KevContext } from './components/KnownExploited.js';
 import { signInHostsByPackage, updatesSettled } from '../../src/host/registrySignIn.js';
 import type { PageSize } from '../../src/host/pagination.js';
 import { DEFAULT_PAGE_SIZE, paginate } from '../../src/host/pagination.js';
@@ -179,6 +181,20 @@ interface UpgradeErrorState {
 
 export function App(): ReactElement {
   const [message, setMessage] = useState<HostToWebviewMessage | undefined>(undefined);
+  const [kev, setKev] = useState<KevPresentation | null | undefined>();
+  // Once the dashboard has been used, keep the displayed order until the next snapshot or sort.
+  const [kevOrdering, setKevOrdering] = useState<{ order: KevMatches | undefined; lateAttention: readonly string[] }>({
+    order: undefined, lateAttention: [],
+  });
+  const dashboardUsed = useRef(false);
+  useEffect(() => {
+    const events = ['pointerdown', 'click', 'keydown', 'scroll'] as const;
+    const markUsed = () => { dashboardUsed.current = true; };
+    for (const event of events) window.addEventListener(event, markUsed, { capture: true, passive: true });
+    return () => {
+      for (const event of events) window.removeEventListener(event, markUsed, { capture: true });
+    };
+  }, []);
   const [observationCheckedAt, setObservationCheckedAt] = useState<string | undefined>();
   const [observationPending, setObservationPending] = useState(false);
   const [unavailableReads, setUnavailableReads] = useState<PendingRead[]>([]);
@@ -758,6 +774,28 @@ export function App(): ReactElement {
                 !sameUpdateAdvisoryContext(previous.data.updateAdvisoryContext, incoming.context)) return previous;
             return { ...previous, data: { ...previous.data, updateAdvisories: incoming.results } };
           });
+          return;
+        }
+        case 'kev-update': {
+          const current = dashboardDataRef.current;
+          if (current?.project.id === incoming.projectId && current.generatedAt === incoming.generatedAt &&
+              current.availability.advisories !== 'off') {
+            setKev(incoming.kev);
+            if (incoming.kev !== null) {
+              const matches = incoming.kev.matches;
+              if (!dashboardUsed.current) {
+                setKevOrdering({ order: matches, lateAttention: [] });
+                return;
+              }
+              const tagged = current.rows.filter(row => rowHasKev(row, matches)).map(row => row.name);
+              if (tagged.length > 0) {
+                setKevOrdering(previous => {
+                  const names = new Set([...previous.lateAttention, ...tagged]);
+                  return names.size === previous.lateAttention.length ? previous : { ...previous, lateAttention: [...names] };
+                });
+              }
+            }
+          }
           return;
         }
 
@@ -1587,6 +1625,12 @@ export function App(): ReactElement {
             const previousProjectKey = previousData === null ? null : smartCleanupProjectKey(previousData);
             const projectKey = smartCleanupProjectKey(incoming.data);
             const projectChanged = previousProjectKey !== null && previousProjectKey !== projectKey;
+            const nextKev = incoming.data.availability.advisories === 'off' ? null : incoming.data.kev;
+            setKev(nextKev);
+            if (previousData === null || projectChanged) dashboardUsed.current = false;
+            if (projectChanged || previousData?.generatedAt !== incoming.data.generatedAt) {
+              setKevOrdering({ order: nextKev?.matches, lateAttention: [] });
+            }
             if (projectChanged) {
               usageAttempts.current.clear();
               usageDialogSession.current = null;
@@ -2069,8 +2113,9 @@ export function App(): ReactElement {
   const handleSelectFilter = useCallback((filter: SummaryFilterId) => {
     setSelectedFilter(filter);
     setSortState(null);
+    setKevOrdering({ order: kev?.matches, lateAttention: [] });
     setPage(1);
-  }, []);
+  }, [kev]);
 
   const handleSearchChange = useCallback((value: string) => {
     setSearch(value);
@@ -2089,8 +2134,9 @@ export function App(): ReactElement {
 
   const handleSort = useCallback((column: SortColumn) => {
     setSortState((previous) => nextColumnSortState(previous, column));
+    setKevOrdering({ order: kev?.matches, lateAttention: [] });
     setPage(1);
-  }, []);
+  }, [kev]);
 
   const handlePageSizeChange = useCallback((size: PageSize) => {
     setPageSize(size);
@@ -2845,6 +2891,9 @@ export function App(): ReactElement {
     <ChangeResultContext.Provider value={{ analyze: refresh, analyzeDisabled: actionsDisabled, reveal: commandId => vscode.postMessage({ type: 'reveal-check-terminal', commandId }), terminals: checkTerminals }}>
     <UndoBackupContext.Provider value={{ entries: cleanupBackups, disabled: actionsDisabled, openingId: openingUndo, error: undoError, review: restoreSmartCleanup }}>
     <UpdateAdvisoryContext.Provider value={data?.availability.advisories === 'off' ? [] : data?.updateAdvisories ?? []}>
+    <KevContext.Provider value={{ kev, ...kevOrdering, openEntry: finding => {
+      vscode.postMessage({ type: 'open-kev-entry', package: finding.package, advisoryId: finding.advisoryId, path: [...finding.path] });
+    } }}>
     <VerificationOptInContext.Provider value={verificationOptInStore}>
     <main className="dashboard">
       {unavailableReview}
@@ -3226,6 +3275,7 @@ export function App(): ReactElement {
       ) : null}
     </main>
     </VerificationOptInContext.Provider>
+    </KevContext.Provider>
     </UpdateAdvisoryContext.Provider>
     </UndoBackupContext.Provider>
     </ChangeResultContext.Provider>
@@ -3321,7 +3371,9 @@ function Dashboard({
     !updatesSettled(data.availability) ||
     !advisoryFactsSettled(data);
 
-  const metrics = useMemo(() => summaryMetrics(data.rows), [data.rows]);
+  const { kev, order: kevOrder, lateAttention } = useContext(KevContext);
+  const matches = kev?.matches;
+  const metrics = useMemo(() => summaryMetrics(data.rows, matches), [data.rows, matches]);
   const unavailableUpdatePackages = useMemo(
     () => new Set(data.availability.unavailableUpdatePackages),
     [data.availability.unavailableUpdatePackages]
@@ -3356,18 +3408,22 @@ function Dashboard({
 
   const query = search.trim().toLowerCase();
   const filteredRows = useMemo(() => {
-    const matchesCard = summaryFilterPredicate(selectedFilter);
+    const matchesCard = summaryFilterPredicate(selectedFilter, kevOrder);
     const matchesType = dependencyTypeFilterPredicate(dependencyType);
     const matchesHygiene = hygieneFilterPredicate(hygieneFilter, hygieneFindings);
+    const late = new Set(selectedFilter === 'attention' ? lateAttention : []);
     const rows = data.rows.filter(
       (row) =>
-        matchesCard(row) &&
+        (matchesCard(row) || late.has(row.name)) &&
         matchesType(row) &&
         matchesHygiene(row) &&
         dependencyRowMatchesSearch(row, query)
     );
-    return sortRows(rows, sortState, selectedFilter);
-  }, [data.rows, selectedFilter, dependencyType, hygieneFilter, hygieneFindings, query, sortState]);
+    const ordered = sortRows(rows.filter(matchesCard), sortState, selectedFilter, kevOrder);
+    if (late.size === 0) return ordered;
+    const added = new Map(rows.filter(row => !matchesCard(row)).map(row => [row.name, row]));
+    return [...ordered, ...[...late].flatMap(name => added.get(name) ?? [])];
+  }, [data.rows, selectedFilter, dependencyType, hygieneFilter, hygieneFindings, query, sortState, kevOrder, lateAttention]);
 
   const pageResult = useMemo(
     () => paginate(filteredRows, page, pageSize),

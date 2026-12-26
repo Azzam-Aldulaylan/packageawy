@@ -60,6 +60,7 @@ import { UpdateAdvisories, offeredVersionPairs } from './updateAdvisories.js';
 import type { UpdateVersionPair } from './updateAdvisories.js';
 import type { UpdateAdvisoryContext } from './webviewProtocol.js';
 import { updatesSettled } from './registrySignIn.js';
+import type { KevPresentation } from './kevPresentation.js';
 
 export interface MessageSink {
   /** Shared by forwarding sinks for the same webview. */
@@ -121,6 +122,7 @@ export interface DashboardControllerOptions {
   ttlMinutesProvider: () => number;
   onScanSettled?: () => void;
   refreshKev?: (rows: readonly PackageRow[], enabled: () => boolean) => void;
+  presentKev?: (rows: readonly PackageRow[], enabled: boolean) => KevPresentation | null;
   /** injected clock for deterministic freshness tests. Defaults to the real clock. */
   now?: () => number;
   /** Local diagnostic switch. Read for each operation so settings changes apply without reopening VS Code. */
@@ -991,6 +993,7 @@ export class DashboardController {
   }
 
   handleAdvisorySettingChanged(sink?: MessageSink): void {
+    if (sink !== undefined) this.postKevUpdate(sink);
     if (sink !== undefined && this.updateContext !== undefined) {
       sink.postMessage({ status: 'update-advisories', context: this.updateContext, results: [] });
     }
@@ -1019,8 +1022,19 @@ export class DashboardController {
     this.presentations.delete(sink.presentationKey ?? sink);
   }
 
+  postKevUpdate(sink: MessageSink): void {
+    if (this.disposed || this.lastResult === undefined || this.lastGeneratedAt === undefined ||
+        this.options.presentKev === undefined) return;
+    sink.postMessage({ status: 'kev-update', projectId: this.options.projectInfo.id, generatedAt: this.lastGeneratedAt,
+      kev: this.options.presentKev(this.lastResult.rows, this.publicAdvisoryCheckEnabled()) });
+  }
+
   private postSnapshot(sink: MessageSink, message: HostToWebviewMessage): void {
     if (this.observationPending && 'data' in message) message = { ...message, status: 'stale' };
+    if ('data' in message && this.options.presentKev !== undefined) {
+      message = { ...message, data: { ...message.data,
+        kev: this.options.presentKev(message.data.rows, this.publicAdvisoryCheckEnabled()) } };
+    }
     if ('data' in message && this.updateContext !== undefined) {
       message = { ...message, data: { ...message.data, updateAdvisoryContext: this.updateContext,
         updateAdvisories: this.publicAdvisoryCheckEnabled() ? this.updateAdvisories.results() : [] } };

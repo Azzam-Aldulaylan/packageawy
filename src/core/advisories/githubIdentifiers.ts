@@ -111,6 +111,8 @@ function cachedEvidence(store: EtagStore, ghsa: string): { evidence: GitHubAdvis
     const parsed: unknown = JSON.parse(cached.body);
     if (!isRecord(parsed)) return undefined;
     const evidence = parseGitHubAdvisoryEvidence(parsed, ghsa, url, true);
+    // Entries saved by 1.2 and earlier have no upstream CVEs, so an advisory without its own CVE is asked again.
+    if (!Array.isArray(parsed['upstream_cves']) && !evidence.identifiers.some(({ type }) => type === 'CVE')) return undefined;
     const timestamp = parsed['cached_at'];
     return { evidence, cachedAt: typeof timestamp === 'number' ? timestamp : 0 };
   } catch {
