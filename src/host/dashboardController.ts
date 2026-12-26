@@ -120,6 +120,7 @@ export interface DashboardControllerOptions {
   /** reads `packageawy.cacheTtlMinutes` at the host boundary. Called fresh on every freshness check, so a config change takes effect on the next check, not just the next controller. */
   ttlMinutesProvider: () => number;
   onScanSettled?: () => void;
+  refreshKev?: (rows: readonly PackageRow[], enabled: () => boolean) => void;
   /** injected clock for deterministic freshness tests. Defaults to the real clock. */
   now?: () => number;
   /** Local diagnostic switch. Read for each operation so settings changes apply without reopening VS Code. */
@@ -309,6 +310,10 @@ export class DashboardController {
   private now(): number { return this.options.now?.() ?? Date.now(); }
 
   private performanceEnabled(): boolean { return this.options.performanceEnabled?.() ?? false; }
+
+  private refreshKev(rows: readonly PackageRow[]): void {
+    this.options.refreshKev?.(rows, () => !this.disposed && this.publicAdvisoryCheckEnabled());
+  }
 
   /** Absolute path to the directory holding package.json: the Upgrade task's cwd. */
   get root(): string {
@@ -871,6 +876,7 @@ export class DashboardController {
       sink.postMessage({ status: 'loading' });
       return startup?.running ? startup.promise : this.run(sink);
     }
+    this.refreshKev(cached.rows);
 
     const endFreshness = cachePerformance.start('cache freshness');
     const freshness = classifyFreshness(this.lastGeneratedAt, this.options.ttlMinutesProvider(), this.now());
@@ -1145,6 +1151,7 @@ export class DashboardController {
       const generatedAt = new Date().toISOString();
       const snapshot = toScanSnapshot({ ...result, ...scanSource.projectFacts });
       this.lastResult = snapshot;
+      this.refreshKev(snapshot.rows);
       this.lastResultSourceFingerprint = scanSource.sourceFingerprint;
       this.lastResultDiskReadGeneration = diskReadGeneration;
       this.lastGeneratedAt = generatedAt;

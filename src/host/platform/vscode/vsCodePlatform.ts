@@ -28,7 +28,7 @@ import { REGISTRY_CACHE_STORAGE_KEY } from '../../../core/cache/persistentEtagSt
 import { editorActionFailureText, runtimeFailureLine } from '../../../core/diagnostics.js';
 import type { RuntimeFailureContext } from '../../../core/diagnostics.js';
 import { fireAndForget } from '../../../core/fireAndForget.js';
-import { createCacheStore, migrateStoreKeys } from '../fileKeyValueStore.js';
+import { createCacheStore, FileKeyValueStore, migrateStoreKeys } from '../fileKeyValueStore.js';
 import { watchGitHead } from './gitHead.js';
 import { openScopedSettings } from './settingsScope.js';
 import { TaskTerminal } from './taskTerminal.js';
@@ -211,7 +211,7 @@ export class VsCodePlatform implements HostPlatform {
   readonly globalState: KeyValueStore;
   readonly cacheStore: KeyValueStore;
 
-  private constructor(context: Pick<vscode.ExtensionContext, 'workspaceState' | 'globalState'>, cacheStore: KeyValueStore) {
+  private constructor(context: Pick<vscode.ExtensionContext, 'workspaceState' | 'globalState'>, cacheStore: KeyValueStore, readonly kevStore: KeyValueStore) {
     this.workspaceState = context.workspaceState;
     this.globalState = context.globalState;
     this.cacheStore = cacheStore;
@@ -221,12 +221,12 @@ export class VsCodePlatform implements HostPlatform {
     // Registry responses live in files under the extension's global storage
     // folder, not in global state, which VS Code loads as one value.
     // When that folder cannot be written, the cache stays in global state.
-    const cache = await createCacheStore(vscode.Uri.joinPath(context.globalStorageUri, 'cache').fsPath,
-      context.globalState, [REGISTRY_CACHE_STORAGE_KEY]);
+    const directory = vscode.Uri.joinPath(context.globalStorageUri, 'cache').fsPath;
+    const cache = await createCacheStore(directory, context.globalState, [REGISTRY_CACHE_STORAGE_KEY]);
     if (cache.fileBacked) {
       await migrateStoreKeys(context.globalState, cache.store, [REGISTRY_CACHE_STORAGE_KEY]).catch(() => undefined);
     }
-    return new VsCodePlatform(context, cache.store);
+    return new VsCodePlatform(context, cache.store, cache.fileBacked ? cache.store : new FileKeyValueStore(directory));
   }
 
   log(line: string): void {

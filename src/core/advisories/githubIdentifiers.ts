@@ -13,6 +13,10 @@ import type { HttpClient } from '../registry/http.js';
 import { FetchError, errorForStatus, getAtDispatch } from '../registry/http.js';
 import type { EtagStore } from '../registry/versions.js';
 import { prepareCacheRequest } from '../registry/cacheOrdering.js';
+import { isRecord } from '../validation.js';
+import { ghsaIdentifierFromAdvisoryUrl, normalizedIdentifier } from './identifiers.js';
+
+export { ghsaIdentifierFromAdvisoryUrl } from './identifiers.js';
 
 export const GITHUB_ADVISORIES_API = 'https://api.github.com/advisories';
 export const GITHUB_API_VERSION = '2022-11-28';
@@ -22,15 +26,12 @@ export const MAX_GITHUB_IDENTIFIER_BATCH_URL_LENGTH = 7_000;
 export const GITHUB_IDENTIFIER_TIMEOUT_MS = 2_500;
 export const GITHUB_IDENTIFIER_CACHE_TTL_MS = 24 * 60 * 60 * 1_000;
 
-const GHSA_PATTERN = /^GHSA-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/i;
-const CVE_PATTERN = /^CVE-\d{4}-\d{4,}$/i;
 const SEVERITY_RANK: Record<Severity, number> = { critical: 4, high: 3, moderate: 2, low: 1, info: 0 };
+const UPSTREAM_CVE = /\btracked upstream as[ \t]+(?:\[(CVE-\d{4}-\d{4,})\]\([^)\r\n]+\)|(CVE-\d{4}-\d{4,})(?![\w-]))/gi;
 
-function normalizedIdentifier(type: 'CVE' | 'GHSA', value: unknown): AdvisoryIdentifier | null {
-  if (typeof value !== 'string') return null;
-  const normalized = value.trim().toUpperCase();
-  const valid = type === 'CVE' ? CVE_PATTERN.test(normalized) : GHSA_PATTERN.test(normalized);
-  return valid ? { type, value: normalized } : null;
+export interface GitHubAdvisoryEvidence {
+  identifiers: AdvisoryIdentifier[];
+  upstreamCves: string[];
 }
 
 function addIdentifier(
@@ -45,42 +46,12 @@ function addIdentifier(
   target.push(identifier);
 }
 
-/** Only npm-provided links to GitHub's public advisory route can create API requests. */
-export function ghsaIdentifierFromAdvisoryUrl(rawUrl: string): string | null {
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    return null;
-  }
-  if (
-    parsed.protocol !== 'https:' ||
-    parsed.hostname !== 'github.com' ||
-    parsed.port !== '' ||
-    parsed.username !== '' ||
-    parsed.password !== ''
-  ) {
-    return null;
-  }
-  const match = /^\/advisories\/(GHSA-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4})\/?$/i.exec(parsed.pathname);
-  return match?.[1]?.toUpperCase() ?? null;
-}
-
-function parseGitHubAdvisoryIdentifiers(
-  body: string,
+function parseGitHubAdvisoryEvidence(
+  record: Record<string, unknown>,
   expectedGhsa: string,
-  url: string
-): AdvisoryIdentifier[] {
-  let raw: unknown;
-  try {
-    raw = JSON.parse(body);
-  } catch {
-    throw new FetchError('PARSE_ERROR', `invalid JSON from ${url}`);
-  }
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
-    throw new FetchError('PARSE_ERROR', `unexpected JSON shape from ${url}`);
-  }
-  const record = raw as Record<string, unknown>;
+  url: string,
+  cached = false
+): GitHubAdvisoryEvidence {
   const responseGhsa = normalizedIdentifier('GHSA', record['ghsa_id']);
   if (responseGhsa?.value !== expectedGhsa) {
     throw new FetchError('PARSE_ERROR', `GitHub advisory identifier mismatch from ${url}`);
@@ -105,52 +76,58 @@ function parseGitHubAdvisoryIdentifiers(
     }
   }
 
-  return identifiers.sort((left, right) => {
+  identifiers.sort((left, right) => {
     const leftRank = left.type === 'CVE' ? 0 : 1;
     const rightRank = right.type === 'CVE' ? 0 : 1;
     return leftRank - rightRank || left.value.localeCompare(right.value);
   });
+
+  const upstreamCves = new Set<string>();
+  const description = record['description'];
+  const savedCves = record['upstream_cves'];
+  if (!identifiers.some(({ type }) => type === 'CVE')) {
+    const candidates = cached
+      ? Array.isArray(savedCves) ? savedCves.slice(0, 16) : []
+      : typeof description === 'string' ? description.matchAll(UPSTREAM_CVE) : [];
+    for (const candidate of candidates) {
+      const value: unknown = !cached && Array.isArray(candidate) ? candidate[1] ?? candidate[2] : candidate;
+      const cve = normalizedIdentifier('CVE', value);
+      if (cve !== null) upstreamCves.add(cve.value);
+      if (upstreamCves.size === 16) break;
+    }
+  }
+  return { identifiers, upstreamCves: [...upstreamCves] };
 }
 
-function cachedIdentifiers(
-  store: EtagStore,
-  url: string,
-  ghsa: string
-): { identifiers: AdvisoryIdentifier[]; etag: string; cachedAt: number | null } | null {
+function advisoryCacheKey(ghsa: string): string {
+  return `${GITHUB_ADVISORIES_API}/${encodeURIComponent(ghsa)}`;
+}
+
+function cachedEvidence(store: EtagStore, ghsa: string): { evidence: GitHubAdvisoryEvidence; cachedAt: number } | undefined {
+  const url = advisoryCacheKey(ghsa);
   const cached = store.get(url);
-  if (cached === undefined) return null;
+  if (cached === undefined) return undefined;
   try {
-    const parsed = JSON.parse(cached.body) as unknown;
-    const cachedAt =
-      typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed) &&
-      typeof (parsed as Record<string, unknown>)['cached_at'] === 'number'
-        ? (parsed as Record<string, unknown>)['cached_at'] as number
-        : null;
-    return { identifiers: parseGitHubAdvisoryIdentifiers(cached.body, ghsa, url), etag: cached.etag, cachedAt };
+    const parsed: unknown = JSON.parse(cached.body);
+    if (!isRecord(parsed)) return undefined;
+    const evidence = parseGitHubAdvisoryEvidence(parsed, ghsa, url, true);
+    const timestamp = parsed['cached_at'];
+    return { evidence, cachedAt: typeof timestamp === 'number' ? timestamp : 0 };
   } catch {
-    return null;
+    return undefined;
   }
 }
 
-function hasFreshCachedCve(
-  cached: { identifiers: AdvisoryIdentifier[]; cachedAt: number | null } | null,
-  now: number
-): boolean {
-  if (cached === null || !cached.identifiers.some((identifier) => identifier.type === 'CVE')) return false;
-  if (cached.cachedAt === null || !Number.isFinite(cached.cachedAt)) return false;
-  const age = now - cached.cachedAt;
-  return age >= 0 && age < GITHUB_IDENTIFIER_CACHE_TTL_MS;
+export function readGitHubAdvisoryEvidence(store: EtagStore, ghsa: string): GitHubAdvisoryEvidence | undefined {
+  return cachedEvidence(store, ghsa)?.evidence;
 }
 
-function compactCachedBody(
-  ghsa: string,
-  identifiers: readonly AdvisoryIdentifier[],
-  cachedAt: number
-): string {
+function compactCachedBody(ghsa: string, evidence: GitHubAdvisoryEvidence, cachedAt: number): string {
   return JSON.stringify({
     ghsa_id: ghsa,
-    cve_id: identifiers.find((identifier) => identifier.type === 'CVE')?.value ?? null,
-    identifiers,
+    cve_id: evidence.identifiers.find((identifier) => identifier.type === 'CVE')?.value ?? null,
+    identifiers: evidence.identifiers,
+    upstream_cves: evidence.upstreamCves,
     cached_at: cachedAt,
   });
 }
@@ -226,7 +203,7 @@ function parseBatchIdentifiers(
   body: string,
   url: string,
   targetGhsas: ReadonlySet<string>
-): Map<string, AdvisoryIdentifier[]> {
+): Map<string, GitHubAdvisoryEvidence> {
   let raw: unknown;
   try {
     raw = JSON.parse(body);
@@ -235,18 +212,18 @@ function parseBatchIdentifiers(
   }
   if (!Array.isArray(raw)) throw new FetchError('PARSE_ERROR', `unexpected JSON shape from ${url}`);
 
-  const identifiers = new Map<string, AdvisoryIdentifier[]>();
+  const identifiers = new Map<string, GitHubAdvisoryEvidence>();
   for (const record of raw.slice(0, GITHUB_IDENTIFIER_BATCH_PAGE_SIZE)) {
-    if (typeof record !== 'object' || record === null || Array.isArray(record)) continue;
-    const ghsa = normalizedIdentifier('GHSA', (record as Record<string, unknown>)['ghsa_id'])?.value;
+    if (!isRecord(record)) continue;
+    const ghsa = normalizedIdentifier('GHSA', record['ghsa_id'])?.value;
     if (ghsa === undefined || !targetGhsas.has(ghsa)) continue;
-    identifiers.set(ghsa, parseGitHubAdvisoryIdentifiers(JSON.stringify(record), ghsa, url));
+    identifiers.set(ghsa, parseGitHubAdvisoryEvidence(record, ghsa, url));
   }
   return identifiers;
 }
 
 interface BatchIdentifiers {
-  values: AdvisoryIdentifier[];
+  values: GitHubAdvisoryEvidence;
   request: ReturnType<typeof prepareCacheRequest>;
 }
 
@@ -323,12 +300,11 @@ export async function enrichAdvisoriesWithGitHubIdentifiers(
   );
   const cachedByGhsa = new Map<string, AdvisoryIdentifier[]>();
   const missingGhsas = new Set<string>();
-  for (const entry of allEntries) {
-    const [ghsa] = entry;
-    const url = `${GITHUB_ADVISORIES_API}/${encodeURIComponent(ghsa)}`;
-    const cached = cachedIdentifiers(store, url, ghsa);
-    if (cached !== null && hasFreshCachedCve(cached, Date.now())) {
-      cachedByGhsa.set(ghsa, cached.identifiers);
+  for (const [ghsa] of allEntries) {
+    const cached = cachedEvidence(store, ghsa);
+    const age = cached === undefined ? Infinity : Date.now() - cached.cachedAt;
+    if (cached !== undefined && age >= 0 && age < GITHUB_IDENTIFIER_CACHE_TTL_MS) {
+      cachedByGhsa.set(ghsa, cached.evidence.identifiers);
     } else {
       missingGhsas.add(ghsa);
     }
@@ -346,11 +322,11 @@ export async function enrichAdvisoriesWithGitHubIdentifiers(
     try {
       const fetched = await fetchBatchIdentifiers(client, store, packageNames, missingGhsas, signal);
       for (const [ghsa, { values, request }] of fetched) {
-        identifiersByGhsa.set(ghsa, values);
+        identifiersByGhsa.set(ghsa, values.identifiers);
         request.set({
           etag: '',
           body: compactCachedBody(ghsa, values, Date.now()),
-        }, `${GITHUB_ADVISORIES_API}/${encodeURIComponent(ghsa)}`);
+        }, advisoryCacheKey(ghsa));
       }
     } catch (cause) {
       if (cause instanceof FetchError && cause.code === 'CANCELLED') throw cause;
