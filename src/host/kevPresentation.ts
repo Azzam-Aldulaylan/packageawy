@@ -55,7 +55,7 @@ export function isKevPresentation(value: unknown): value is KevPresentation {
     Array.isArray(unanswered) && unanswered.every((key: unknown) => typeof key === 'string');
 }
 
-function isKevMatch(value: unknown): value is KevMatch {
+export function isKevMatch(value: unknown): value is KevMatch {
   if (!isRecord(value)) return false;
   const { cve, dateAdded, relation } = value;
   return typeof cve === 'string' && normalizedIdentifier('CVE', cve)?.value === cve &&

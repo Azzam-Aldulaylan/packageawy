@@ -3245,14 +3245,15 @@ body.vscode-high-contrast-light .dialog-footer .button--primary:hover:not(:disab
 }
 
 .transitive-review__advisories li {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  align-items: start;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
   gap: 0.5rem;
 }
 
 .transitive-review__advisory-copy {
   display: flex;
+  flex: 1 1 9rem;
   min-width: 0;
   flex-direction: column;
   gap: 0.1rem;
@@ -5111,6 +5112,10 @@ body.vscode-high-contrast-light .dialog-footer .button--primary:hover:not(:disab
   display: flex;
   align-items: flex-start;
   gap: 0.6rem;
+}
+
+.security-outcome__introduced {
+  margin-bottom: 0.8rem;
 }
 
 .security-outcome > .usage-path__arrow {

@@ -5,6 +5,10 @@ import { auditUpgradeReview } from '../out/host/upgradeReviewSecurity.js';
 import { summarizeUpgradeSecurity, requiresSecurityAcknowledgement } from '../out/host/upgradeSecuritySummary.js';
 import { IsolatedResolverVerifier } from '../out/host/resolverVerifier.js';
 import { UpgradeAssistantCoordinator } from '../out/host/upgradeAssistantCoordinator.js';
+import { DashboardKev } from '../out/host/dashboardKev.js';
+import { deriveUpgradeReviewDecision } from '../out/host/upgradeReviewDecision.js';
+import { KEV_STORAGE_KEY } from '../out/core/advisories/kevCatalog.js';
+import { MemoryEtagStore } from '../out/core/registry/versions.js';
 import { buildDependencyGraph } from '../out/core/lockfile/build.js';
 import { parseManifest } from '../out/core/manifest/parse.js';
 import { isHostToWebviewMessage, isWebviewToHostMessage } from '../out/host/webviewProtocol.js';
@@ -17,6 +21,20 @@ function graph(version, { child = false, alias = false, extra = false } = {}) {
     lockfileText: JSON.stringify({ lockfileVersion: 3, packages }), packageManager: 'npm' });
 }
 const advisory = (range = '>=2', severity = 'high') => ({ id: 100, url: 'https://github.com/advisories/GHSA-aaaa-bbbb-cccc', title: 'Fixture vulnerability', severity, vulnerable_versions: range });
+const listedCve = 'CVE-2026-10001';
+const dateAdded = '2026-12-01';
+const index = { releasedAt: '2026-12-01T00:00:00Z', dates: { [listedCve]: dateAdded },
+  aliases: { 'GHSA-AAAA-BBBB-CCCC': listedCve } };
+const saved = { catalog: { index, etag: '', checkedAt: Date.now() }, retryAt: Date.now() + 60_000 };
+
+async function savedKev(t, catalog = saved) {
+  const store = new Map(catalog === null ? [] : [[KEV_STORAGE_KEY, catalog]]);
+  const kev = new DashboardKev({ get: t.mock.fn(async () => { throw new Error('offline'); }) },
+    { get: key => store.get(key), update: async (key, value) => store.set(key, value) }, new MemoryEtagStore());
+  t.after(() => kev.dispose());
+  await kev.loaded;
+  return kev;
+}
 async function audit(before, after, response = { app: [advisory()] }, overrides = {}) {
   const requests = [];
   const security = await auditUpgradeReview({ before, after, signal: new AbortController().signal, enabled: () => true,
@@ -56,6 +74,47 @@ test('resolved findings and unchanged findings retain their separate counts', as
   assert.equal(unchanged.introduced.length, 0);
   assert.equal(unchanged.remaining[0].resolvedVersion, '2.0.0');
   assert.equal(requiresSecurityAcknowledgement(unchanged), false);
+});
+
+test('catalog evidence adds matches after comparison and leaves every finding when the list is missing or fails', async t => {
+  const from = graph('1.0.0');
+  const to = graph('2.0.0');
+  const advisories = { app: [advisory('>=2', 'low'),
+    { ...advisory('*'), id: 101, url: 'https://github.com/advisories/GHSA-aaaa-bbbb-dddd' },
+    { ...advisory('<2'), id: 102, url: 'https://github.com/advisories/GHSA-aaaa-bbbb-eeee' }] };
+  const kev = await savedKev(t);
+  const { security } = await audit(from, to, advisories, { matchKev: kev.capture(true) });
+  assert.deepEqual(security.introduced[0].kevMatch, { cve: listedCve, dateAdded, relation: 'own' });
+  assert.match(deriveUpgradeReviewDecision({ compatibility: { status: 'compatible', completeness: 'complete', findings: [] },
+    security }).recommendation, /This upgrade adds a known exploited vulnerability\. 1 known vulnerability is added by this upgrade\. Review Security outcome\./);
+  const malformed = structuredClone(security);
+  malformed.introduced[0].kevMatch.relation = 'invalid';
+  assert.equal(isHostToWebviewMessage({ status: 'upgrade-analysis-partial', requestId: 'review', package: 'app',
+    section: { kind: 'security', security: malformed } }), false);
+  const missing = await savedKev(t, null);
+  const withoutMatch = (await audit(from, to, advisories, { matchKev: missing.capture(true) })).security;
+  const completed = new Promise(resolve => missing.onDidChange(resolve));
+  missing.refreshCatalog(() => true);
+  await completed;
+  const failed = (await audit(from, to, advisories, { matchKev: missing.capture(true) })).security;
+  delete security.introduced[0].kevMatch;
+  assert.deepEqual(withoutMatch, security);
+  assert.deepEqual(failed, security);
+  assert.deepEqual([failed.resolvedAdvisories.length, failed.remaining.length, failed.introduced.length], [1, 1, 1]);
+  assert.equal(requiresSecurityAcknowledgement(failed), false);
+  const off = await audit(from, to, advisories, { matchKev: kev.capture(true), enabled: () => false });
+  assert.deepEqual(off.requests, []);
+  assert.deepEqual(off.security.introduced, []);
+});
+
+test('a known exploited vulnerability fixed by the upgrade keeps its match', async t => {
+  const kev = await savedKev(t);
+  const { security } = await audit(graph('1.0.0'), graph('2.0.0'), { app: [advisory('<2')] }, { matchKev: kev.capture(true) });
+  assert.equal(security.resolvedAdvisories.length, 1);
+  assert.equal(security.contexts[0].kevMatch.cve, listedCve);
+  assert.equal(requiresSecurityAcknowledgement(security), false);
+  assert.equal(isHostToWebviewMessage({ status: 'upgrade-analysis-partial', requestId: 'review', package: 'app',
+    section: { kind: 'security', security } }), true);
 });
 
 test('coordinated planner additions and bulk-substituted versions are audited from their proposed graph', async () => {
@@ -136,28 +195,41 @@ snapshots:
 }
 
 for (const coordinated of [false, true]) {
-  test(`host refuses unacknowledged introduced high findings for ${coordinated ? 'coordinated' : 'single'} confirmation`, async () => {
-    const { security } = await audit(graph('1.0.0'), graph('2.0.0'));
-    const messages = [];
-    let executions = 0;
-    const coordinator = new UpgradeAssistantCoordinator({ platform: {}, sink: { postMessage: message => messages.push(message) },
-      ensureController: async () => { executions++; return undefined; }, getSelectedProject: () => undefined,
-      isDisposed: () => false, flushDeferredChanges: async () => {}, reloadFinalState: async () => {} });
-    coordinator.analysis = { id: 'review', expiresAt: Date.now() + 60_000, security,
-      eligibility: { packageName: 'app' }, compatibilityStatus: coordinated ? 'conflict' : 'compatible',
-      smartPlanProposal: coordinated ? { changes: [] } : null, proposal: { changes: [] } };
-    const confirm = coordinated ? 'handleUseSmartPlan' : 'handleConfirmUpgrade';
-    await coordinator[confirm]({ analysisId: 'review' });
-    assert.equal(messages.at(-1).error.code, 'SECURITY_ACKNOWLEDGEMENT_REQUIRED');
-    assert.equal(executions, 0);
-    assert.ok(coordinator.analysis, 'refusal leaves the review available for acknowledgement');
-    const request = { type: coordinated ? 'use-smart-plan' : 'confirm-upgrade', analysisId: 'review', securityAcknowledged: true };
-    assert.equal(isWebviewToHostMessage(request), true);
-    assert.equal(isWebviewToHostMessage({ ...request, securityAcknowledged: 'true' }), false);
-    await coordinator[confirm](request);
-    assert.equal(executions, 1);
-    assert.equal(coordinator.analysis, undefined);
-  });
+  for (const [range, severity] of [['>=2', 'high'], ['>=2', 'low'], ['*', 'low']]) {
+    const remaining = range === '*';
+    const tagged = severity === 'low';
+    test(`host checks ${remaining ? 'remaining' : 'introduced'} ${tagged ? 'tagged low' : 'high'} findings for ${coordinated ? 'coordinated' : 'single'} confirmation`, async t => {
+      const kev = await savedKev(t);
+      const { security } = await audit(graph('1.0.0'), graph('2.0.0'), { app: [advisory(range, severity)] },
+        { matchKev: kev.capture(tagged) });
+      const findings = remaining ? security.remaining : security.introduced;
+      assert.equal(findings[0].kevMatch?.cve, tagged ? listedCve : undefined);
+      const messages = [];
+      let executions = 0;
+      const coordinator = new UpgradeAssistantCoordinator({ platform: {}, sink: { postMessage: message => messages.push(message) },
+        ensureController: async () => { executions += 1; return undefined; }, getSelectedProject: () => undefined,
+        isDisposed: () => false, flushDeferredChanges: async () => {}, reloadFinalState: async () => {} });
+      coordinator.analysis = { id: 'review', expiresAt: Date.now() + 60_000, security,
+        eligibility: { packageName: 'app' }, compatibilityStatus: coordinated ? 'conflict' : 'compatible',
+        smartPlanProposal: coordinated ? { changes: [] } : null, proposal: { changes: [] } };
+      const confirm = coordinated ? 'handleUseSmartPlan' : 'handleConfirmUpgrade';
+      await coordinator[confirm]({ analysisId: 'review' });
+      if (remaining) {
+        assert.equal(executions, 1);
+        return;
+      }
+      assert.equal(messages.at(-1).error.code, 'SECURITY_ACKNOWLEDGEMENT_REQUIRED');
+      assert.equal(executions, 0);
+      assert.ok(coordinator.analysis, 'the review stays available for acknowledgement');
+      const request = { type: coordinated ? 'use-smart-plan' : 'confirm-upgrade', analysisId: 'review', securityAcknowledged: true };
+      assert.equal(isWebviewToHostMessage(request), true);
+      assert.equal(isWebviewToHostMessage({ ...request, securityAcknowledged: 'true' }), false);
+      assert.equal(isWebviewToHostMessage({ ...request, security: { ...security, introduced: [] } }), false);
+      await coordinator[confirm](request);
+      assert.equal(executions, 1);
+      assert.equal(coordinator.analysis, undefined);
+    });
+  }
 }
 
 test('introduced advisory links use review-owned evidence and reject forged paths and references', async () => {

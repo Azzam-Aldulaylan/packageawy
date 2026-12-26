@@ -90,6 +90,7 @@ import { advisoriesByNameFromRows } from '../core/advisories/attribution.js';
 import { resolveRemediationRequest } from '../core/advisories/remediationRequest.js';
 import type { RemediationRequestRejection } from '../core/advisories/remediationRequest.js';
 import { auditUpgradeReview } from './upgradeReviewSecurity.js';
+import type { KevMatcher } from './dashboardKev.js';
 import { requiresSecurityAcknowledgement } from './upgradeSecuritySummary.js';
 import { resolveTrustedAttributedAdvisoryUrl } from '../core/advisories/resolve.js';
 import type { AdvisoryLookupRequest } from '../core/advisories/resolve.js';
@@ -243,6 +244,7 @@ export interface UpgradeAssistantCoordinatorOptions {
   sink: MessageSink;
   httpClient: HttpClient;
   etagStore: EtagStore;
+  captureKev?(enabled: boolean): KevMatcher | undefined;
   ensureController(strict?: boolean): Promise<DashboardController | undefined>;
   getSelectedProject(): DiscoveredProject | undefined;
   gitHeadGeneration?(): number;
@@ -598,6 +600,7 @@ interface StoredRemediationPlan {
   packageName: string;
   snapshot: ResolvedProject;
   before: RemediationGraphSnapshot;
+  matchKev: KevMatcher | undefined;
   targetAdvisories: AttributedAdvisory[];
   proposedLockfileText: string;
   packageManagerVersion: string | null;
@@ -1553,6 +1556,7 @@ export class UpgradeAssistantCoordinator {
       return;
     }
     const mutationTarget = required.target;
+    const matchKev = this.options.captureKev?.(this.publicAdvisoryCheckEnabled(controller.root));
 
     let publishedTargetsByPackage: ReadonlyMap<string, ReadonlySet<string>> = new Map();
     let batch = controller.validateBulkUpgradeRequest(messages);
@@ -1852,6 +1856,7 @@ export class UpgradeAssistantCoordinator {
         const security = await auditUpgradeReview({
           before: graph, after: proposedSecurityGraph, proposal, client: this.options.httpClient,
           enabled: () => this.publicAdvisoryCheckEnabled(controller.root), signal: advisoryAbort.signal,
+          matchKev,
         });
         if (!analysisAbort.signal.aborted && !this.droppedByCancellation(eligibility.packageName)) {
           this.options.sink.postMessage({
@@ -1963,6 +1968,7 @@ export class UpgradeAssistantCoordinator {
           security = await auditUpgradeReview({
             before: graph, after: coordinatedGraph, proposal: smartPlanProposal, client: this.options.httpClient,
             enabled: () => this.publicAdvisoryCheckEnabled(controller.root), signal: advisoryAbort.signal,
+            matchKev,
           });
           if (!analysisAbort.signal.aborted && !this.droppedByCancellation(eligibility.packageName)) {
             this.options.sink.postMessage({
@@ -2056,6 +2062,7 @@ export class UpgradeAssistantCoordinator {
         security = await auditUpgradeReview({
           before: graph, after: currentGraph, proposal: currentProposal, client: this.options.httpClient,
           enabled: () => this.publicAdvisoryCheckEnabled(controller.root), signal: advisoryAbort.signal,
+          matchKev,
         });
         if (analysisAbort.signal.aborted || this.droppedByCancellation(eligibility.packageName)) return;
         if (securitySettings.generation === this.advisorySettingsGeneration &&
@@ -2748,6 +2755,7 @@ export class UpgradeAssistantCoordinator {
     // type checker without weakening the check itself.
     if (row.current === null) return;
     const currentVersion = row.current;
+    const matchKev = this.options.captureKev?.(true);
     this.activeRemediationPackage = row.name;
 
     this.options.sink.postMessage({ status: 'remediation-analyzing', package: row.name });
@@ -2790,7 +2798,9 @@ export class UpgradeAssistantCoordinator {
         manifestPath: 'package.json',
         lockfilePath: path.relative(prepared.project.root, prepared.project.lockfilePath!).split(path.sep).join('/'),
         plan,
-        afterGraph: prepared.after.graph,
+        before: prepared.before,
+        after: prepared.after,
+        matchKev: this.publicAdvisoryCheckEnabled(controller.root) ? matchKev : undefined,
         targetedPackages: new Set(eligibility.transitiveAdvisories.map((entry) => entry.flaggedPackage)),
         verification: buildUpgradeAnalysisVerification(
           verificationScripts.map((entry) => entry.scriptName),
@@ -2804,6 +2814,7 @@ export class UpgradeAssistantCoordinator {
         packageName: row.name,
         snapshot: prepared.project,
         before: prepared.before,
+        matchKev,
         targetAdvisories: [...eligibility.transitiveAdvisories],
         proposedLockfileText: prepared.materialized.lockfileText,
         packageManagerVersion: prepared.packageManagerVersion,
@@ -3214,11 +3225,12 @@ export class UpgradeAssistantCoordinator {
                 npmAdvisories,
                 abort.signal
               );
+              const after = { graph, advisoriesByName, advisories: 'complete' } as const;
               finalPlan = createTransitiveRemediationPlan({
                 rootPackageName: stored.packageName,
                 targetAdvisories: stored.targetAdvisories,
                 before: stored.before,
-                after: { graph, advisoriesByName, advisories: 'complete' },
+                after,
                 manifestUnchanged: true,
               });
               finalPresentation = buildTransitiveRemediationPresentation({
@@ -3233,7 +3245,9 @@ export class UpgradeAssistantCoordinator {
                 manifestPath: 'package.json',
                 lockfilePath: path.relative(applied.root, lockfilePath).split(path.sep).join('/'),
                 plan: finalPlan,
-                afterGraph: graph,
+                before: stored.before,
+                after,
+                matchKev: this.publicAdvisoryCheckEnabled(applied.root) ? stored.matchKev : undefined,
                 targetedPackages: new Set(stored.targetAdvisories.map((entry) => entry.flaggedPackage)),
                 verification: stored.presentation.verification,
               });

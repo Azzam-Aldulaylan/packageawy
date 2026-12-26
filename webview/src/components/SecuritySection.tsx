@@ -2,6 +2,7 @@ import type { ReactElement } from 'react';
 
 import { IntroducedSecurityFindings } from './IntroducedSecurityFindings.js';
 import { securityOutcomeDisplay } from '../../../src/host/outcomeCopy.js';
+import { sortAdvisoriesBySeverity } from '../../../src/host/severityDisplay.js';
 import { unaffectedElsewhereText } from '../../../src/host/upgradeSecuritySummary.js';
 import type { SecurityOutcome } from '../../../src/host/webviewProtocol.js';
 import { IconShield } from '../icons.js';
@@ -70,7 +71,7 @@ export function SecuritySection({
       {security !== null ? <IntroducedSecurityFindings security={security} onOpenAdvisory={onOpenAdvisory} /> : null}
       {security !== null && security.remaining.length > 0 ? (
         <ul className="advisories analysis-card__vulnerabilities">
-          {security.remaining.map((entry) => (
+          {sortAdvisoriesBySeverity(security.remaining).map((entry) => (
             <VulnerabilityCard
               advisory={entry.advisory}
               flaggedPackage={entry.flaggedPackage}
@@ -79,6 +80,8 @@ export function SecuritySection({
               resolvedVersion={entry.resolvedVersion}
               rootPackageName={entry.path[0] ?? rootPackageName}
               onOpenAdvisory={onOpenAdvisory}
+              kevMatch={entry.kevMatch}
+              showKevDetails={false}
               key={`${String(entry.advisory.id)}:${entry.flaggedPackage}`}
             />
           ))}

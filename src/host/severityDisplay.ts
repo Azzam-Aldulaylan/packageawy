@@ -8,7 +8,7 @@
  * unaffected by which directory this lives in.
  */
 
-import type { AttributedAdvisory, Severity } from '../core/types.js';
+import type { AttributedAdvisory, KevMatch, Severity } from '../core/types.js';
 import { kevMatchFor, type KevMatches } from './kevPresentation.js';
 
 export interface SeverityDisplay {
@@ -55,19 +55,23 @@ export function severityDisplay(
 /** Higher is worse/more urgent: Critical > High > Moderate > Low > Info. */
 const SEVERITY_RANK: Record<Severity, number> = { critical: 4, high: 3, moderate: 2, low: 1, info: 0 };
 
+export function compareSeverityAndKev(a: Severity, b: Severity, aMatch?: KevMatch, bMatch?: KevMatch): number {
+  return Number(bMatch !== undefined) - Number(aMatch !== undefined) || SEVERITY_RANK[b] - SEVERITY_RANK[a];
+}
+
 /**
  * Worst-first order for a row's advisory list, never the raw order they
  * arrived from the registry/audit response. Tie-broken, stably, by the
  * flagged package name and then the advisory title so equal-severity
  * entries never visibly reshuffle between renders.
  */
-export function sortAdvisoriesBySeverity<T extends Pick<AttributedAdvisory, 'advisory' | 'flaggedPackage'>>(
+export function sortAdvisoriesBySeverity<T extends Pick<AttributedAdvisory, 'advisory' | 'flaggedPackage'> & { kevMatch?: KevMatch }>(
   advisories: readonly T[], matches?: KevMatches
 ): T[] {
   return [...advisories].sort(
     (a, b) =>
-      Number(kevMatchFor(b, matches) !== undefined) - Number(kevMatchFor(a, matches) !== undefined) ||
-      SEVERITY_RANK[b.advisory.severity] - SEVERITY_RANK[a.advisory.severity] ||
+      compareSeverityAndKev(a.advisory.severity, b.advisory.severity,
+        a.kevMatch ?? kevMatchFor(a, matches), b.kevMatch ?? kevMatchFor(b, matches)) ||
       a.flaggedPackage.localeCompare(b.flaggedPackage) ||
       a.advisory.title.localeCompare(b.advisory.title)
   );

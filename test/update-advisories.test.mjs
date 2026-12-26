@@ -3,6 +3,8 @@ import { FetchError } from '../out/core/registry/http.js';
 import test from 'node:test';
 import { DashboardController } from '../out/host/dashboardController.js';
 import { UpdateAdvisories, offeredVersionPairs } from '../out/host/updateAdvisories.js';
+import { DashboardKev } from '../out/host/dashboardKev.js';
+import { KEV_STORAGE_KEY } from '../out/core/advisories/kevCatalog.js';
 import { sameUpdateAdvisoryContext } from '../out/host/updateAdvisoryState.js';
 import { MemoryEtagStore } from '../out/core/registry/versions.js';
 import { computeSourceFingerprint } from '../out/core/cache/sourceFingerprint.js';
@@ -179,6 +181,34 @@ test('exact versions, invalid versions, aliases and ranges stay separate', async
   assert.equal(results.find(result => result.version === '3.0.0').count, 0);
   assert.equal(results.find(result => result.version === '^2').status, 'unavailable');
   memory.clear();
+});
+
+test('a saved catalog flags only the exact offered version with a listed advisory', async t => {
+  const get = t.mock.fn();
+  const cve = 'CVE-2026-10001';
+  const checkedAt = Date.now();
+  const saved = { catalog: { index: { releasedAt: '2026-12-01T00:00:00Z', dates: { [cve]: '2026-12-01' },
+    aliases: { 'GHSA-AAAA-BBBB-CCCC': cve } }, checkedAt, etag: '' }, retryAt: checkedAt + 60_000 };
+  const kev = new DashboardKev({ get }, { get: key => key === KEV_STORAGE_KEY ? saved : undefined }, new MemoryEtagStore());
+  t.after(() => kev.dispose());
+  await kev.loaded;
+  const memory = new UpdateAdvisories({ post: async () => json({ app: [
+    { ...raw('2.0.0'), url: 'https://github.com/advisories/GHSA-aaaa-bbbb-cccc' },
+    raw('2.1.0', 2),
+  ] }) }, () => true, undefined, kev);
+  let results;
+  const refresh = t.mock.method(kev, 'refreshCatalog');
+  const offered = ['2.0.0', '2.1.0', '2.2.0'].map(version => ({ name: 'app', version }));
+  await memory.enrich(offered, () => true, published => { results = published; });
+  await memory.enrich(offered, () => true, () => assert.fail('settled versions were published again'));
+  assert.equal(refresh.mock.callCount(), 1);
+  assert.deepEqual(results.map(result => [result.version, result.count, result.knownExploited]),
+    [['2.0.0', 1, true], ['2.1.0', 1, undefined], ['2.2.0', 0, undefined]]);
+  const message = { status: 'update-advisories', context: { scanId: 1, projectId: 'app', sourceGeneration: 0, settingsGeneration: 0 }, results };
+  assert.equal(isHostToWebviewMessage(message), true);
+  assert.equal(isHostToWebviewMessage({ ...message, results: [{ ...results[0], knownExploited: 'true' }] }), false);
+  assert.equal(isHostToWebviewMessage({ ...message, results: [{ ...results[2], knownExploited: true }] }), false);
+  assert.equal(get.mock.callCount(), 0);
 });
 
 test('picker-only releases are checked when the actual host version list loads and reused', async () => {

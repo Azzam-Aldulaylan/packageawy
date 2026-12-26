@@ -13,13 +13,14 @@ export function updateAdvisoryKey(name: string, version: string): string {
 
 export function updateAdvisoryWarning(result: UpdateAdvisoryResult | undefined): string | undefined {
   if (result?.status !== 'checked' || result.count === 0) return undefined;
-  return `${result.version} has ${result.count} known ${result.count === 1 ? 'vulnerability' : 'vulnerabilities'}. Highest severity: ${result.highestSeverity}.`;
+  const warning = `${result.version} has ${result.count} known ${result.count === 1 ? 'vulnerability' : 'vulnerabilities'}. Highest severity: ${result.highestSeverity}.`;
+  return result.knownExploited ? `${warning} Includes a known exploited vulnerability.` : warning;
 }
 
 /** Short form for the upgrade version list, e.g. "3 vulnerabilities (high)". */
 export function updateAdvisoryTag(result: UpdateAdvisoryResult | undefined): string | undefined {
   if (result?.status !== 'checked' || result.count === 0) return undefined;
-  return `${result.count} ${result.count === 1 ? 'vulnerability' : 'vulnerabilities'} (${result.highestSeverity})`;
+  return `${result.count} ${result.count === 1 ? 'vulnerability' : 'vulnerabilities'} (${result.highestSeverity}${result.knownExploited ? ', known exploited' : ''})`;
 }
 
 /**
