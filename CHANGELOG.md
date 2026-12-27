@@ -4,7 +4,7 @@ All notable changes to Packageawy are listed here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
-## [1.3.0] - 2026-12-26
+## [1.3.0] - 2026-12-28
 
 ### Added
 
@@ -20,6 +20,8 @@ All notable changes to Packageawy are listed here. The format follows [Keep a Ch
 
 - The fixed version shows for vulnerabilities in packages with very long version histories, such as Next.js, Prisma, Wrangler and Gatsby.
 - The upgrade list always includes the newest release of the major version you are on.
+- The fixed version follows GitHub's advisory, such as 4.18.1 for lodash 4.17.23.
+- When the dashboard refreshes during the final check of a Smart Cleanup, the check stops and you can analyze again.
 
 ## [1.2.1] - 2026-12-25
 
