@@ -965,6 +965,10 @@ function TerminalView({ state }: { state: SmartCleanupState }): ReactElement {
   );
 }
 
+function phaseTitle(state: SmartCleanupState): string {
+  return state.phase === 'stale' && state.dashboardRefreshed ? 'Dashboard refreshed' : PHASE_TITLE[state.phase];
+}
+
 function announcementForState(state: SmartCleanupState, blockedMessage?: string, retryDiscovery = false): string {
   if (blockedMessage !== undefined) return `Finish dependency recovery. ${blockedMessage} ${retryDiscovery ? 'Retry discovery to find the backup before continuing.' : 'Open recovery to review the files and finish recovery.'}`;
   if (state.phase === 'analyzing') {
@@ -983,7 +987,7 @@ function announcementForState(state: SmartCleanupState, blockedMessage?: string,
     const { headline, headlineDetail, verificationDetail } = cleanupResultSummary(state.result, state.phase, restoredLater, state.restore?.status === 'resolved');
     return `${headline}. ${headlineDetail}${restoredLater || state.restore?.status === 'resolved' ? '' : ` ${verificationDetail}${state.result.metricsNote === undefined ? '' : ` ${state.result.metricsNote}`}`}`;
   }
-  return PHASE_TITLE[state.phase];
+  return phaseTitle(state);
 }
 
 export function SmartCleanupWorkspace({
@@ -1066,7 +1070,7 @@ export function SmartCleanupWorkspace({
         <header className="smart-cleanup-header">
           <span className="smart-cleanup-header__icon" aria-hidden="true"><IconBroom /></span>
           <div className="smart-cleanup-header__copy">
-            <h2 id="smart-cleanup-title" tabIndex={-1} ref={headingRef}>{PHASE_TITLE[state.phase]}</h2>
+            <h2 id="smart-cleanup-title" tabIndex={-1} ref={headingRef}>{phaseTitle(state)}</h2>
             <p id="smart-cleanup-project">Smart Cleanup · {state.projectName}</p>
           </div>
           <button
