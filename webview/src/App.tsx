@@ -153,6 +153,7 @@ interface SmartCleanupExecutionSnapshot {
   actionIds: readonly string[];
   packages: readonly string[];
   analysisId: string | null;
+  confirmed: boolean;
   /** Smart Cleanup analysis request, used to cancel the combined review. */
   requestId: string;
   removalRequestId: string;
@@ -528,6 +529,23 @@ export function App(): ReactElement {
   const smartCleanupRequestIdRef = useRef(0);
   const activeSmartCleanupRequestIdRef = useRef<string | null>(null);
   const smartCleanupExecutionRef = useRef<SmartCleanupExecutionSnapshot | null>(null);
+  const cancelSmartCleanupFinalCheck = useCallback(() => {
+    const snapshot = smartCleanupExecutionRef.current;
+    setRemovalRequest(null);
+    smartCleanupExecutionRef.current = null;
+    activeRemoveRef.current = null;
+    removeOriginRef.current = null;
+    setActiveRemove(null);
+    setActiveRemoveChanges([]);
+    setRemoveMatchTags(new Map());
+    setRemoveAnalysis(null);
+    setRemoveBusy(false);
+    setRemoveError(null);
+    setRemoveOrigin(null);
+    if (snapshot !== null) {
+      vscode.postMessage({ type: 'cancel-remove', analysisId: snapshot.analysisId, requestId: snapshot.requestId });
+    }
+  }, [setRemovalRequest]);
   const smartCleanupDrilldownRef = useRef(false);
   const dashboardDataRef = useRef<DashboardData | null>(null);
   const postUsageRequest = useCallback((type: 'where-used' | 'reanalyze-usage', packageName: string) => {
@@ -1618,13 +1636,18 @@ export function App(): ReactElement {
           // to the review the user is reading. Background enrichment must not
           // discard its results, target choice, or request correlation.
           const reviewEffect = upgradeReviewDashboardEffect(activeUpgradeRef.current, dashboardDataRef.current, incoming);
+          const cleanup = smartCleanupExecutionRef.current;
+          const finalCheckDiscarded = cleanup !== null && !cleanup.confirmed;
+          const invalidateCleanup = finalCheckDiscarded || ('data' in incoming &&
+            smartCleanupOpenRef.current && activeSmartCleanupRequestIdRef.current !== null && cleanup === null);
+          let projectChanged = false;
           let nextMessage = incoming;
           if ('data' in incoming) {
             // Keep Manage open for a result even if its package leaves the table.
             const previousData = dashboardDataRef.current;
             const previousProjectKey = previousData === null ? null : smartCleanupProjectKey(previousData);
             const projectKey = smartCleanupProjectKey(incoming.data);
-            const projectChanged = previousProjectKey !== null && previousProjectKey !== projectKey;
+            projectChanged = previousProjectKey !== null && previousProjectKey !== projectKey;
             const nextKev = incoming.data.availability.advisories === 'off' ? null : incoming.data.kev;
             setKev(nextKev);
             if (previousData === null || projectChanged) dashboardUsed.current = false;
@@ -1667,16 +1690,21 @@ export function App(): ReactElement {
             }
             dashboardDataRef.current = incoming.data;
             dashboardSnapshotStatusRef.current = incoming.status;
-            if (
-              smartCleanupOpenRef.current &&
-              activeSmartCleanupRequestIdRef.current !== null &&
-              smartCleanupExecutionRef.current === null
-            ) {
-              dispatchSmartCleanup({
-                type: 'source-invalidated',
-                message: 'The project dependency snapshot changed. Analyze Smart Cleanup again before removing anything.',
-              });
-            }
+          }
+          if (finalCheckDiscarded) {
+            activeSmartCleanupRequestIdRef.current = null;
+            cancelSmartCleanupFinalCheck();
+          }
+          if (invalidateCleanup) {
+            dispatchSmartCleanup({
+              type: 'source-invalidated',
+              dashboardRefreshed: !projectChanged,
+              message: projectChanged
+                ? 'The project dependency snapshot changed. Analyze Smart Cleanup again before removing anything.'
+                : finalCheckDiscarded
+                  ? 'The dashboard refreshed during the final check. Analyze again before removing anything.'
+                  : 'The dashboard refreshed. Analyze Smart Cleanup again before removing anything.',
+            });
           }
           const pendingUpgradeResult = upgradeResultRef.current;
           if (pendingUpgradeResult !== null && 'data' in incoming) {
@@ -1728,16 +1756,18 @@ export function App(): ReactElement {
             // this warning or re-authorize a host-revoked analysis.
             setHardStaleAnalysisId(analysisIdRef.current);
           }
-          activeRemoveRef.current = null;
-          setActiveRemove(null);
-          setActiveRemoveChanges([]);
-          setRemoveMatchTags(new Map());
-          setRemoveAnalysis(null);
-          setRemoveBusy(false);
-          setRemoveError(null);
-          if (!(removeOriginRef.current === 'smart-cleanup' && smartCleanupExecutionRef.current !== null)) {
-            removeOriginRef.current = null;
-            setRemoveOrigin(null);
+          if (!finalCheckDiscarded) {
+            activeRemoveRef.current = null;
+            setActiveRemove(null);
+            setActiveRemoveChanges([]);
+            setRemoveMatchTags(new Map());
+            setRemoveAnalysis(null);
+            setRemoveBusy(false);
+            setRemoveError(null);
+            if (!(removeOriginRef.current === 'smart-cleanup' && smartCleanupExecutionRef.current !== null)) {
+              removeOriginRef.current = null;
+              setRemoveOrigin(null);
+            }
           }
           // A post-remediation dependency refresh is expected while the task is
           // applying or immediately after it reaches a verified/restored result.
@@ -2548,22 +2578,13 @@ export function App(): ReactElement {
       requestCancelRemovalImpact();
     }
     const execution = smartCleanupExecutionRef.current;
-    if (smartCleanupState.phase === 'confirming' && execution !== null) {
-      setRemovalRequest(null);
-      vscode.postMessage({ type: 'cancel-remove', analysisId: execution.analysisId, requestId: execution.requestId });
-      smartCleanupExecutionRef.current = null;
-      activeRemoveRef.current = null;
-      removeOriginRef.current = null;
-      setActiveRemove(null);
-      setActiveRemoveChanges([]);
-      setRemoveAnalysis(null);
-      setRemoveBusy(false);
-      setRemoveOrigin(null);
+    if (smartCleanupState.phase === 'confirming' && execution !== null && !execution.confirmed) {
+      cancelSmartCleanupFinalCheck();
       dispatchSmartCleanup({ type: 'back-to-review' });
     }
     activeSmartCleanupRequestIdRef.current = null;
     setSmartCleanupOpen(false);
-  }, [dismissUndoOpening, requestCancelRemovalImpact, setRemovalRequest, smartCleanupState.phase]);
+  }, [cancelSmartCleanupFinalCheck, dismissUndoOpening, requestCancelRemovalImpact, smartCleanupState.phase]);
 
   const openDependencyReviewFromSmartCleanup = useCallback((packageName: string, tab: ManageTabId) => {
     const currentData = dashboardDataRef.current;
@@ -2717,6 +2738,7 @@ export function App(): ReactElement {
       actionIds: [...actionIds],
       packages,
       analysisId: null,
+      confirmed: false,
       requestId: smartCleanupState.requestId,
       removalRequestId,
     };
@@ -2742,7 +2764,9 @@ export function App(): ReactElement {
 
   const confirmSmartCleanup = useCallback((analysisId: string) => {
     const snapshot = smartCleanupExecutionRef.current;
-    if (snapshot === null || snapshot.analysisId !== analysisId || removeAnalysis?.analysisId !== analysisId) return;
+    if (snapshot === null || snapshot.confirmed || snapshot.analysisId !== analysisId || removeAnalysis?.analysisId !== analysisId) return;
+    // A snapshot can arrive before React renders the executing phase.
+    snapshot.confirmed = true;
     setRemoveBusy(true);
     dispatchSmartCleanup({
       type: 'execution-started',
@@ -2765,40 +2789,14 @@ export function App(): ReactElement {
   }, []);
 
   const keepDependencyFromSmartCleanupConfirmation = useCallback((actionId: string) => {
-    setRemovalRequest(null);
-    const snapshot = smartCleanupExecutionRef.current;
-    if (snapshot !== null) {
-      vscode.postMessage({ type: 'cancel-remove', analysisId: snapshot.analysisId, requestId: snapshot.requestId });
-    }
-    smartCleanupExecutionRef.current = null;
-    activeRemoveRef.current = null;
-    removeOriginRef.current = null;
-    setActiveRemove(null);
-    setActiveRemoveChanges([]);
-    setRemoveMatchTags(new Map());
-    setRemoveAnalysis(null);
-    setRemoveBusy(false);
-    setRemoveError(null);
-    setRemoveOrigin(null);
+    cancelSmartCleanupFinalCheck();
     dispatchSmartCleanup({ type: 'keep-dependency', actionId });
-  }, [setRemovalRequest]);
+  }, [cancelSmartCleanupFinalCheck]);
 
   const backFromSmartCleanupConfirmation = useCallback(() => {
-    setRemovalRequest(null);
-    const snapshot = smartCleanupExecutionRef.current;
-    if (snapshot !== null) {
-      vscode.postMessage({ type: 'cancel-remove', analysisId: snapshot.analysisId, requestId: snapshot.requestId });
-    }
-    smartCleanupExecutionRef.current = null;
-    activeRemoveRef.current = null;
-    removeOriginRef.current = null;
-    setActiveRemove(null);
-    setActiveRemoveChanges([]);
-    setRemoveAnalysis(null);
-    setRemoveBusy(false);
-    setRemoveOrigin(null);
+    cancelSmartCleanupFinalCheck();
     dispatchSmartCleanup({ type: 'back-to-review' });
-  }, [setRemovalRequest]);
+  }, [cancelSmartCleanupFinalCheck]);
   // Disabled while an upgrade or removal is active: a manual refresh or
   // project switch mid-operation would race the scan (and, for a project
   // switch, a controller replacement) against a package.json/lockfile the

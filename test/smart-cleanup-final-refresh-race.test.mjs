@@ -38,14 +38,18 @@ const html = view => renderToStaticMarkup(createElement(SmartCleanupWorkspace, w
 /** Real disk reads, panel reloads, controller scans, transaction and App handler.
  * Only registry/audit IO, usage inputs and the package-manager process are fake.
  */
-async function fixture(t, { autoClose = false, watcher = 'stable', hostKind = 'vscode', installFails = false } = {}) {
+async function setup(t, { autoClose = false, watcher = 'stable', hostKind = 'vscode', installFails = false, delayAnalysis = false } = {}) {
   globalThis.__BUILD_TIME__ = 'test';
   const root = await realpath(await mkdtemp(path.join(tmpdir(), 'packageawy-final-refresh-')));
   t.after(() => rm(root, { recursive: true, force: true }));
   const manifestPath = path.join(root, 'package.json'), lockfilePath = path.join(root, 'package-lock.json');
   await writeFile(manifestPath, JSON.stringify({ name: 'fixture', dependencies }));
   await writeFile(lockfilePath, lockfile());
-  const view = appHarness(t), posted = [], watches = [], tasks = [], scanOutcomes = [];
+  let panel, cancellation;
+  const view = appHarness(t, { postMessage(message) {
+    if (message.type === 'cancel-remove') cancellation = panel.handleRequest(message);
+  } });
+  const posted = [], watches = [], tasks = [], scanOutcomes = [];
   let dispose, finalScans = 0, terminalCloses = 0;
   const values = new Map(), store = { get: key => values.get(key), update: async (key, value) => { values.set(key, value); } };
   const folder = { id: root, name: 'fixture', path: root };
@@ -79,8 +83,12 @@ async function fixture(t, { autoClose = false, watcher = 'stable', hostKind = 'v
       } };
     },
   };
-  const panel = new DashboardPanel(platform, {
-    postMessage: message => { assert.ok(isHostToWebviewMessage(message), JSON.stringify(message)); posted.push(message); view.event(message); },
+  panel = new DashboardPanel(platform, {
+    postMessage: message => {
+      assert.ok(isHostToWebviewMessage(message), JSON.stringify(message));
+      posted.push(message);
+      if (!delayAnalysis || message.status !== 'remove-analysis') view.event(message);
+    },
     onDidReceiveMessage() {}, onDidDispose: listener => { dispose = listener; }, reveal() {},
   }, { extensionVersion: 'test', integrationTestMode: false });
   panel.observation.swapper.options.plan = fixtureWatchPlan;
@@ -114,6 +122,12 @@ async function fixture(t, { autoClose = false, watcher = 'stable', hostKind = 'v
   coordinator.options.smartCleanupRemovalEvidence = () => ({ isCurrent: () => true, revalidate: async () => true });
   coordinator.options.getSmartCleanupDeprecationEvidence = () => ({ deprecatedPackages: [], installedVersions: Object.fromEntries(packages.map(name => [name, '1.0.0'])) });
   view.find('Dashboard').props.onOpenSmartCleanup(); view.render();
+  return { root, manifestPath, lockfilePath, view, posted, coordinator, scanOutcomes, tasks, panel,
+    get terminalCloses() { return terminalCloses; }, get finalScans() { return finalScans; },
+    waitForCancellation: () => cancellation };
+}
+
+function completeAnalysis(view) {
   const requestId = view.sent.findLast(message => message.type === 'analyze-smart-cleanup-metadata').requestId;
   view.event({ status: 'cleanup-result', requestId: view.sent.findLast(m => m.type === 'analyze-cleanup').requestId, analyzedAt: new Date().toISOString(), cacheExpiresAt: new Date(Date.now() + 60_000).toISOString(),
     findings: packages.map(packageName => ({ packageName, kind: 'likely-unused', confidence: 'high', severity: 'info', summary: 'No usage found.',
@@ -122,17 +136,101 @@ async function fixture(t, { autoClose = false, watcher = 'stable', hostKind = 'v
   view.event({ status: 'removal-impact-result', requestId: impact.requestId, packages, generatedAt: new Date().toISOString(),
     assessments: packages.map(packageName => ({ packageName, usageId: 'usage', assessment: { status: 'low-risk', evidence: [] } })) });
   view.event({ status: 'smart-cleanup-metadata-result', requestId, findings: [], unavailablePackages: [], capability: { executionSupported: true } });
+  assert.equal(workspace(view).props.state.phase, 'ready');
+  return requestId;
+}
+
+function startFinalCheck(view) {
   workspace(view).props.dispatch({ type: 'show-confirmation' }); view.render();
   workspace(view).props.onPrepareRemoval(actionIds); view.render();
-  await coordinator.handleAnalyzeSmartCleanupRemove(view.sent.findLast(message => message.type === 'smart-cleanup-remove'));
+  return view.sent.findLast(message => message.type === 'smart-cleanup-remove');
+}
+
+async function fixture(t, options = {}) {
+  const f = await setup(t, options);
+  const { view, posted, coordinator } = f;
+  completeAnalysis(view);
+  await coordinator.handleAnalyzeSmartCleanupRemove(startFinalCheck(view));
   const analysis = posted.findLast(message => message.status === 'remove-analysis');
   assert.ok(analysis, JSON.stringify(posted.at(-1)));
-  workspace(view).props.onConfirmRemoval(analysis.analysis.analysisId); view.render();
+  workspace(view).props.onConfirmRemoval(analysis.analysis.analysisId);
+  options.onConfirmed?.(f);
+  view.render();
   await coordinator.handleConfirmRemove(view.sent.findLast(message => message.type === 'confirm-remove'));
   const result = posted.findLast(message => message.status === 'remove-result')?.result;
   assert.ok(result, JSON.stringify(posted.at(-1)));
-  return { root, manifestPath, lockfilePath, view, result, coordinator, scanOutcomes, tasks, terminalCloses, finalScans, panel };
+  return { ...f, result };
 }
+
+for (const delayAnalysis of [false, true]) {
+  test(`dashboard refresh discards a ${delayAnalysis ? 'pending' : 'prepared'} final check and allows another analysis`, async t => {
+    const { view, posted, panel, coordinator, waitForCancellation } = await setup(t, { delayAnalysis });
+    const requestId = completeAnalysis(view);
+    const request = startFinalCheck(view);
+    await panel.handleRequest(request);
+    const reply = posted.findLast(message => message.status === 'remove-analysis');
+    assert.equal(reply?.delivery.context.id, request.request.id);
+    assert.equal(coordinator.removal?.id, reply.analysis.analysisId);
+    assert.equal(workspace(view).props.preflightBusy, delayAnalysis);
+    assert.equal(workspace(view).props.removalPreflight?.analysisId, delayAnalysis ? undefined : reply.analysis.analysisId);
+
+    assert.equal((await panel.reloadAndScan()).status, 'succeeded');
+    await waitForCancellation();
+    const cancels = view.sent.filter(message => message.type === 'cancel-remove');
+    assert.equal(cancels.length, 1);
+    assert.equal(cancels[0].requestId, requestId);
+    assert.equal(cancels[0].analysisId, delayAnalysis ? null : reply.analysis.analysisId);
+    assert.equal(coordinator.removal, undefined);
+    assert.equal(workspace(view).props.state.phase, 'stale');
+    assert.match(html(view), /Dashboard refreshed/);
+    assert.match(html(view), /The dashboard refreshed during the final check\. Analyze again before removing anything\./);
+    assert.match(html(view), />Analyze again</);
+    assert.doesNotMatch(html(view), /Project changed|Preparing final check/);
+
+    workspace(view).props.onAnalyze(); view.render();
+    assert.notEqual(completeAnalysis(view), requestId);
+    const replacement = startFinalCheck(view);
+    if (delayAnalysis) {
+      view.event(reply);
+      view.event({ status: 'remove-error', package: request.packages[0], delivery: reply.delivery,
+        error: { code: 'STALE_SOURCE', message: 'Late error from the cancelled check.' } });
+      assert.equal(workspace(view).props.state.phase, 'confirming');
+      assert.equal(workspace(view).props.preflightBusy, true);
+      assert.equal(workspace(view).props.removalPreflight, null);
+      assert.equal(view.traces.filter(trace => trace.id === request.request.id && trace.reason === 'dismissed').length, 2);
+    }
+    await panel.handleRequest(replacement);
+    const replacementReply = posted.findLast(message => message.status === 'remove-analysis');
+    assert.equal(replacementReply?.delivery.context.id, replacement.request.id);
+    assert.equal(coordinator.removal?.id, replacementReply.analysis.analysisId);
+    if (delayAnalysis) view.event(replacementReply);
+    assert.equal(workspace(view).props.removalPreflight?.analysisId, replacementReply.analysis.analysisId);
+  });
+}
+
+test('a dashboard refresh still invalidates confirmation before the final check starts', async t => {
+  const { view, panel } = await setup(t);
+  completeAnalysis(view);
+  workspace(view).props.dispatch({ type: 'show-confirmation' }); view.render();
+  assert.equal((await panel.reloadAndScan()).status, 'succeeded');
+  assert.equal(workspace(view).props.state.phase, 'stale');
+  assert.match(html(view), /Dashboard refreshed/);
+  assert.equal(view.sent.some(message => message.type === 'cancel-remove'), false);
+});
+
+test('dashboard snapshots after confirmation preserve the running cleanup', async t => {
+  const f = await fixture(t, { onConfirmed({ view, panel, posted }) {
+    assert.equal(workspace(view).props.state.phase, 'confirming');
+    const { data } = posted.findLast(message => message.status === 'ready');
+    panel.sink.postMessage({ status: 'ready', data });
+    const running = workspace(view).props.state;
+    assert.equal(running.phase, 'executing');
+    panel.sink.postMessage({ status: 'ready', data });
+    assert.equal(workspace(view).props.state, running);
+    assert.equal(view.sent.some(message => message.type === 'cancel-remove'), false);
+  } });
+  await assertSuccess(f, false);
+});
 
 async function assertSuccess(f, autoClose) {
   assert.deepEqual(JSON.parse(await readFile(f.manifestPath, 'utf8')).dependencies, {});
