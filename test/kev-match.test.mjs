@@ -145,7 +145,7 @@ test('the last confirmed own CVE remains available after a failed refresh', asyn
   now += 24 * 60 * 60 * 1_000;
   const result = await enrichAdvisoriesWithGitHubIdentifiers({ get() { throw new Error('offline'); } },
     store, new Map([['next', [target]]]));
-  assert.deepEqual(vulnerabilityIdentifiers(result.get('next')[0]), [reactGhsa]);
+  assert.deepEqual(vulnerabilityIdentifiers(result.get('next')[0]), [reactCve, reactGhsa]);
   const evidence = readGitHubAdvisoryEvidence(store, reactGhsa);
   assert.deepEqual(evidence.upstreamCves, []);
   assert.equal(match(target, new Map([[reactGhsa, evidence]])).cve, reactCve);

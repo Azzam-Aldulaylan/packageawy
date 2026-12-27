@@ -4,16 +4,18 @@
  * npm's bulk endpoint is still the vulnerability detector. This module only
  * follows a trusted `github.com/advisories/GHSA-...` URL from that response
  * to GitHub's public Global Security Advisory API and copies its bounded,
- * validated identifier aliases. Failure is per-advisory and never removes or
+ * validated identifier aliases and npm patch evidence. Failure never removes or
  * changes the npm finding.
  */
 
+import semver from 'semver';
 import type { Advisory, AdvisoryIdentifier, Severity } from '../types.js';
 import type { HttpClient } from '../registry/http.js';
 import { FetchError, errorForStatus, getAtDispatch } from '../registry/http.js';
 import type { EtagStore } from '../registry/versions.js';
 import { prepareCacheRequest } from '../registry/cacheOrdering.js';
 import { isRecord } from '../validation.js';
+import { isSafeNpmPackageName } from '../upgrade/plan.js';
 import { ghsaIdentifierFromAdvisoryUrl, normalizedIdentifier } from './identifiers.js';
 
 export { ghsaIdentifierFromAdvisoryUrl } from './identifiers.js';
@@ -29,9 +31,40 @@ export const GITHUB_IDENTIFIER_CACHE_TTL_MS = 24 * 60 * 60 * 1_000;
 const SEVERITY_RANK: Record<Severity, number> = { critical: 4, high: 3, moderate: 2, low: 1, info: 0 };
 const UPSTREAM_CVE = /\btracked upstream as[ \t]+(?:\[(CVE-\d{4}-\d{4,})\]\([^)\r\n]+\)|(CVE-\d{4}-\d{4,})(?![\w-]))/gi;
 
+const MAX_NPM_PATCHES = 16;
+const MAX_PATCH_RANGE_LENGTH = 256;
+
+export type GitHubNpmPatch = readonly [packageName: string, range: string, version: string];
+
 export interface GitHubAdvisoryEvidence {
   identifiers: AdvisoryIdentifier[];
   upstreamCves: string[];
+  npmPatches: GitHubNpmPatch[];
+}
+
+function parseNpmPatches(record: Record<string, unknown>, cached: boolean): GitHubNpmPatch[] {
+  const entries = record[cached ? 'npm_patches' : 'vulnerabilities'];
+  if (!Array.isArray(entries)) return [];
+  const patches: GitHubNpmPatch[] = [];
+  for (const entry of entries.slice(0, MAX_NPM_PATCHES)) {
+    let fields: unknown[];
+    if (cached) {
+      if (!Array.isArray(entry) || entry.length !== 3) continue;
+      fields = entry;
+    } else {
+      if (!isRecord(entry) || !isRecord(entry['package']) || entry['package']['ecosystem'] !== 'npm') continue;
+      fields = [entry['package']['name'], entry['vulnerable_version_range'], entry['first_patched_version']];
+    }
+    const [name, range, version] = fields;
+    if (typeof name !== 'string' || !isSafeNpmPackageName(name) ||
+        typeof range !== 'string' || range.length > MAX_PATCH_RANGE_LENGTH ||
+        typeof version !== 'string' || semver.valid(version) === null) continue;
+    const parts = range.split(',').map(part => part.trim());
+    const npmRange = parts.join(' ');
+    if (parts.some(part => part === '') || semver.validRange(npmRange) === null) continue;
+    patches.push([name, npmRange, version]);
+  }
+  return patches;
 }
 
 function addIdentifier(
@@ -96,14 +129,14 @@ function parseGitHubAdvisoryEvidence(
       if (upstreamCves.size === 16) break;
     }
   }
-  return { identifiers, upstreamCves: [...upstreamCves] };
+  return { identifiers, upstreamCves: [...upstreamCves], npmPatches: parseNpmPatches(record, cached) };
 }
 
 function advisoryCacheKey(ghsa: string): string {
   return `${GITHUB_ADVISORIES_API}/${encodeURIComponent(ghsa)}`;
 }
 
-function cachedEvidence(store: EtagStore, ghsa: string): { evidence: GitHubAdvisoryEvidence; cachedAt: number } | undefined {
+function cachedEvidence(store: EtagStore, ghsa: string): { evidence: GitHubAdvisoryEvidence; cachedAt: number | undefined } | undefined {
   const url = advisoryCacheKey(ghsa);
   const cached = store.get(url);
   if (cached === undefined) return undefined;
@@ -114,7 +147,7 @@ function cachedEvidence(store: EtagStore, ghsa: string): { evidence: GitHubAdvis
     // Entries saved by 1.2 and earlier have no upstream CVEs, so an advisory without its own CVE is asked again.
     if (!Array.isArray(parsed['upstream_cves']) && !evidence.identifiers.some(({ type }) => type === 'CVE')) return undefined;
     const timestamp = parsed['cached_at'];
-    return { evidence, cachedAt: typeof timestamp === 'number' ? timestamp : 0 };
+    return { evidence, cachedAt: typeof timestamp === 'number' && Array.isArray(parsed['npm_patches']) ? timestamp : undefined };
   } catch {
     return undefined;
   }
@@ -130,6 +163,7 @@ function compactCachedBody(ghsa: string, evidence: GitHubAdvisoryEvidence, cache
     cve_id: evidence.identifiers.find((identifier) => identifier.type === 'CVE')?.value ?? null,
     identifiers: evidence.identifiers,
     upstream_cves: evidence.upstreamCves,
+    npm_patches: evidence.npmPatches,
     cached_at: cachedAt,
   });
 }
@@ -280,12 +314,12 @@ async function fetchBatchIdentifiers(
  * returned GHSA exactly matches an npm-issued advisory. Missing GitHub data
  * always returns the original map.
  */
-export async function enrichAdvisoriesWithGitHubIdentifiers(
+export async function enrichGitHubAdvisories(
   client: HttpClient,
   store: EtagStore,
   advisoriesByName: ReadonlyMap<string, readonly Advisory[]>,
   signal?: AbortSignal
-): Promise<Map<string, Advisory[]>> {
+): Promise<{ advisoriesByName: Map<string, Advisory[]>; evidenceByGhsa: Map<string, GitHubAdvisoryEvidence> }> {
   const byGhsa = new Map<string, Advisory>();
   for (const advisories of advisoriesByName.values()) {
     for (const advisory of advisories) {
@@ -293,26 +327,19 @@ export async function enrichAdvisoriesWithGitHubIdentifiers(
       if (ghsa !== null && !byGhsa.has(ghsa)) byGhsa.set(ghsa, advisory);
     }
   }
-  if (byGhsa.size === 0) {
-    return new Map([...advisoriesByName].map(([name, advisories]) => [name, [...advisories]]));
-  }
-
   const allEntries = [...byGhsa].sort((left, right) =>
     SEVERITY_RANK[right[1].severity] - SEVERITY_RANK[left[1].severity] || left[0].localeCompare(right[0])
   );
-  const cachedByGhsa = new Map<string, AdvisoryIdentifier[]>();
+  const evidenceByGhsa = new Map<string, GitHubAdvisoryEvidence>();
   const missingGhsas = new Set<string>();
   for (const [ghsa] of allEntries) {
     const cached = cachedEvidence(store, ghsa);
-    const age = cached === undefined ? Infinity : Date.now() - cached.cachedAt;
-    if (cached !== undefined && age >= 0 && age < GITHUB_IDENTIFIER_CACHE_TTL_MS) {
-      cachedByGhsa.set(ghsa, cached.evidence.identifiers);
-    } else {
-      missingGhsas.add(ghsa);
-    }
+    const age = cached?.cachedAt === undefined ? Infinity : Date.now() - cached.cachedAt;
+    // An expired entry still answers when the refresh below fails.
+    if (cached !== undefined) evidenceByGhsa.set(ghsa, cached.evidence);
+    if (age < 0 || age >= GITHUB_IDENTIFIER_CACHE_TTL_MS) missingGhsas.add(ghsa);
   }
 
-  const identifiersByGhsa = new Map(cachedByGhsa);
   if (missingGhsas.size > 0) {
     const packageNames = [...advisoriesByName]
       .filter(([, advisories]) => advisories.some((advisory) => {
@@ -324,7 +351,7 @@ export async function enrichAdvisoriesWithGitHubIdentifiers(
     try {
       const fetched = await fetchBatchIdentifiers(client, store, packageNames, missingGhsas, signal);
       for (const [ghsa, { values, request }] of fetched) {
-        identifiersByGhsa.set(ghsa, values.identifiers);
+        evidenceByGhsa.set(ghsa, values);
         request.set({
           etag: '',
           body: compactCachedBody(ghsa, values, Date.now()),
@@ -339,8 +366,17 @@ export async function enrichAdvisoriesWithGitHubIdentifiers(
   for (const [name, advisories] of advisoriesByName) {
     enriched.set(name, advisories.map((advisory) => {
       const ghsa = ghsaIdentifierFromAdvisoryUrl(advisory.url);
-      return ghsa === null ? advisory : mergeIdentifiers(advisory, identifiersByGhsa.get(ghsa) ?? []);
+      return ghsa === null ? advisory : mergeIdentifiers(advisory, evidenceByGhsa.get(ghsa)?.identifiers ?? []);
     }));
   }
-  return enriched;
+  return { advisoriesByName: enriched, evidenceByGhsa };
+}
+
+export async function enrichAdvisoriesWithGitHubIdentifiers(
+  client: HttpClient,
+  store: EtagStore,
+  advisoriesByName: ReadonlyMap<string, readonly Advisory[]>,
+  signal?: AbortSignal
+): Promise<Map<string, Advisory[]>> {
+  return (await enrichGitHubAdvisories(client, store, advisoriesByName, signal)).advisoriesByName;
 }

@@ -85,7 +85,8 @@ export function resolveLatest(
 }
 
 /**
- * The provable "first patched version" for an advisory: the lowest published,
+ * The first patched version named by the advisory source when validated.
+ * Otherwise, use the lowest published,
  * stable version that is strictly ahead of the actual resolved vulnerable
  * version and does not satisfy the advisory's vulnerable range.
  *
@@ -130,7 +131,8 @@ export function parsePublishedVersions(versions: readonly string[]): SemVer[] {
 export function resolveFirstPatchedVersion(
   published: readonly SemVer[],
   vulnerableVersions: string,
-  resolvedVersion: string | null
+  resolvedVersion: string | null,
+  preferredVersions: readonly string[] = []
 ): PatchedVersionResult {
   if (semver.validRange(vulnerableVersions) === null) return immutablePatchedVersion('unknown');
   const resolved = semver.parse(resolvedVersion);
@@ -138,10 +140,15 @@ export function resolveFirstPatchedVersion(
 
   const vulnerable = new semver.Range(vulnerableVersions, { includePrerelease: true });
   const includePrerelease = resolved.prerelease.length > 0;
-  const first = published.find((version) =>
+  const isPatch = (version: SemVer) =>
     (includePrerelease || version.prerelease.length === 0) &&
     version.compare(resolved) > 0 &&
-    !vulnerable.test(version));
+    !vulnerable.test(version);
+  for (const preferred of preferredVersions) {
+    const version = published.find(candidate => candidate.raw === preferred);
+    if (version !== undefined && isPatch(version)) return immutablePatchedVersion('known', version.raw);
+  }
+  const first = published.find(isPatch);
   return first === undefined ? immutablePatchedVersion('none') : immutablePatchedVersion('known', first.raw);
 }
 
