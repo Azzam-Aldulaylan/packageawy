@@ -210,6 +210,22 @@ for (const delayAnalysis of [false, true]) {
   });
 }
 
+test('Analyze again waits for the running dashboard refresh', async t => {
+  const { view, panel, posted } = await setup(t);
+  completeAnalysis(view);
+  workspace(view).props.dispatch({ type: 'show-confirmation' }); view.render();
+  const { data } = posted.findLast(message => message.status === 'ready');
+  const analyzeAgain = () => html(view).match(/<button[^>]*>(?:(?!<\/button>).)*Analyze again<\/button>/)?.[0];
+  panel.sink.postMessage({ status: 'stale', data }); view.render();
+  assert.equal(workspace(view).props.state.phase, 'stale');
+  assert.match(analyzeAgain(), /disabled/);
+  panel.sink.postMessage({ status: 'ready', data }); view.render();
+  assert.ok(analyzeAgain());
+  assert.doesNotMatch(analyzeAgain(), /disabled/);
+  workspace(view).props.onAnalyze(); view.render();
+  completeAnalysis(view);
+});
+
 test('a dashboard refresh still invalidates confirmation before the final check starts', async t => {
   const { view, panel } = await setup(t);
   completeAnalysis(view);
@@ -279,7 +295,8 @@ test('final counts show while file watching stays pending and changes stay block
   const { panel, result } = f;
   assert.equal(panel.observation.pending, true);
   assert.equal(result.smartCleanup.status, 'verified');
-  assert.ok(result.smartCleanup.metrics.length > 0);
+  const direct = result.smartCleanup.metrics.find(metric => /direct dependencies/i.test(metric.label) && metric.before === 3);
+  assert.equal(direct?.after, 0, JSON.stringify(result.smartCleanup.metrics));
   assert.doesNotMatch(html(f.view), /Final dashboard counts could not be refreshed/);
   assert.deepEqual(f.scanOutcomes, ['succeeded']);
   assert.equal(panel.controller?.lastResultRows().length, 0, 'the refreshed dashboard is kept');
