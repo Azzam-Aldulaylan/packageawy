@@ -8,6 +8,7 @@ export const KEV_URL = 'https://raw.githubusercontent.com/cisagov/kev-data/main/
 export const KEV_STORAGE_KEY = 'packageawy.kevCatalog';
 export const KEV_REFRESH_MS = 24 * 60 * 60 * 1_000;
 export const KEV_RETRY_MS = 60 * 60 * 1_000;
+export const KEV_MANUAL_RETRY_MS = 30_000;
 export const KEV_TIMEOUT_MS = 12_000;
 export const KEV_MAX_WIRE_BYTES = 4 * 1024 * 1024;
 export const KEV_MAX_RESPONSE_BYTES = 5 * 1024 * 1024;
@@ -39,6 +40,7 @@ export class KevCatalog {
   private readonly listeners = new Set<() => void>();
   private state: SavedState | undefined;
   private nextAttemptAt = 0;
+  private retryRequested = false;
 
   /** Settles once the list saved by an earlier session is available through `current`. */
   readonly loaded: Promise<void>;
@@ -68,6 +70,11 @@ export class KevCatalog {
 
   private changed(): void {
     for (const listener of this.listeners) listener();
+  }
+
+  /** While no list is saved, lets the next check try again before the hour is over. */
+  requestRetry(): void {
+    this.retryRequested = true;
   }
 
   refresh(isEnabled: () => boolean): Promise<void> {
@@ -100,7 +107,10 @@ export class KevCatalog {
       }
     }
     const startedAt = this.now();
-    if (startedAt < Math.max(saved?.retryAt ?? 0, this.nextAttemptAt)) return;
+    const retryAt = Math.max(saved?.retryAt ?? 0, this.nextAttemptAt);
+    const manual = this.retryRequested && saved?.catalog === undefined;
+    this.retryRequested = false;
+    if (startedAt < (manual ? retryAt - KEV_RETRY_MS + KEV_MANUAL_RETRY_MS : retryAt)) return;
     this.nextAttemptAt = startedAt + KEV_RETRY_MS;
 
     const etag = saved?.catalog?.etag ?? '';
@@ -143,8 +153,9 @@ export class KevCatalog {
       if (unchanged && catalog !== undefined && catalog.etag === etag) {
         return { catalog: { ...catalog, checkedAt }, retryAt: startedAt + KEV_REFRESH_MS };
       }
-      if ((previous?.retryAt ?? 0) > startedAt) return current;
-      return { ...(catalog === undefined ? {} : { catalog }), retryAt: startedAt + KEV_RETRY_MS };
+      if (catalog !== undefined && previous !== undefined && previous.retryAt > startedAt) return current;
+      return { ...(catalog === undefined ? {} : { catalog }),
+        retryAt: Math.max(previous?.retryAt ?? 0, startedAt + KEV_RETRY_MS) };
     };
 
     let latest: unknown;

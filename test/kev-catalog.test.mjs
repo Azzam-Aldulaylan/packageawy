@@ -5,7 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 
 import {
-  KEV_MAX_RESPONSE_BYTES, KEV_MAX_STORED_BYTES, KEV_MAX_WIRE_BYTES, KEV_REFRESH_MS, KEV_RETRY_MS,
+  KEV_MANUAL_RETRY_MS, KEV_MAX_RESPONSE_BYTES, KEV_MAX_STORED_BYTES, KEV_MAX_WIRE_BYTES, KEV_REFRESH_MS, KEV_RETRY_MS,
   KEV_STORAGE_KEY, KEV_TIMEOUT_MS, KEV_URL, KevCatalog,
 } from '../out/core/advisories/kevCatalog.js';
 import { parseKevIndex } from '../out/core/advisories/kevIndex.js';
@@ -101,6 +101,106 @@ test('a 304 without a saved catalog backs off across restarts', async t => {
   now += 1;
   await restarted.refresh(on);
   assert.equal(get.mock.callCount(), 2, 'a failed check is tried again after an hour');
+});
+
+function manualRefresh(catalog, enabled = on) {
+  catalog.requestRetry();
+  return catalog.refresh(enabled);
+}
+
+test('manual retry can download the missing catalog after 30 seconds', async t => {
+  const store = memoryStore();
+  let now = checkedAt;
+  const get = t.mock.fn(() => {
+    if (now === checkedAt) return offline();
+    return reply();
+  });
+  const catalog = new KevCatalog({ get }, store, () => now);
+  await catalog.refresh(on);
+  now += KEV_MANUAL_RETRY_MS - 1;
+  await manualRefresh(catalog);
+  assert.equal(get.mock.callCount(), 1);
+  now += 1;
+  await catalog.refresh(on);
+  await manualRefresh(catalog, () => false);
+  assert.equal(get.mock.callCount(), 1);
+  await manualRefresh(catalog);
+  assert.equal(get.mock.callCount(), 2);
+  assert.equal(catalog.current.checkedAt, now);
+});
+
+test('manual retry respects the backoff when a catalog is already saved', async t => {
+  const store = memoryStore();
+  await new KevCatalog({ get: () => reply() }, store, () => checkedAt).refresh(on);
+  const saved = store.get(KEV_STORAGE_KEY);
+  await store.update(KEV_STORAGE_KEY, { ...saved, retryAt: checkedAt + KEV_RETRY_MS });
+  const get = t.mock.fn(offline);
+  const catalog = new KevCatalog({ get }, store, () => checkedAt + KEV_MANUAL_RETRY_MS);
+  await manualRefresh(catalog);
+  assert.equal(get.mock.callCount(), 0);
+  assert.deepEqual(catalog.current, saved.catalog);
+});
+
+test('a failed manual retry restarts the delay for a fresh catalog', async t => {
+  const [first, second] = await sharedStores(t);
+  let now = checkedAt;
+  const get = t.mock.fn(offline);
+  const catalog = new KevCatalog({ get }, first, () => now);
+  await catalog.refresh(on);
+  now += KEV_MANUAL_RETRY_MS;
+  await manualRefresh(catalog);
+  assert.equal(get.mock.callCount(), 2);
+  assert.equal((await second.readLatest(KEV_STORAGE_KEY)).retryAt, now + KEV_RETRY_MS);
+
+  now += KEV_MANUAL_RETRY_MS - 1;
+  const restarted = new KevCatalog({ get }, second, () => now);
+  await manualRefresh(restarted);
+  assert.equal(get.mock.callCount(), 2);
+  now += 1;
+  await manualRefresh(restarted);
+  assert.equal(get.mock.callCount(), 3);
+});
+
+test('a failed manual retry keeps a list saved during the request', async t => {
+  const [first, second] = await sharedStores(t);
+  const entered = deferred();
+  const holding = deferred();
+  let now = checkedAt;
+  const catalog = new KevCatalog({ async get() {
+    if (now === checkedAt) return offline();
+    entered.resolve();
+    await holding.promise;
+    return offline();
+  } }, first, () => now);
+  await catalog.refresh(on);
+  now += KEV_MANUAL_RETRY_MS;
+  const pending = manualRefresh(catalog);
+  await entered.promise;
+  const other = new KevCatalog({ get: () => reply() }, second, () => now);
+  await manualRefresh(other);
+  const saved = await second.readLatest(KEV_STORAGE_KEY);
+  assert.equal(saved.retryAt, now + KEV_REFRESH_MS);
+  holding.resolve();
+  await pending;
+  assert.deepEqual(await first.readLatest(KEV_STORAGE_KEY), saved);
+  assert.deepEqual(catalog.current, saved.catalog);
+});
+
+test('manual retry can join a check reading the store and is used only once', async t => {
+  const reading = deferred();
+  const store = { ...memoryStore(), readLatest: () => reading.promise };
+  const get = t.mock.fn(offline);
+  let now = checkedAt + KEV_MANUAL_RETRY_MS;
+  const catalog = new KevCatalog({ get }, store, () => now);
+  const automatic = catalog.refresh(on);
+  await Promise.resolve();
+  assert.equal(manualRefresh(catalog), automatic);
+  reading.resolve({ retryAt: checkedAt + KEV_RETRY_MS });
+  await automatic;
+  assert.equal(get.mock.callCount(), 1);
+  now += KEV_MANUAL_RETRY_MS;
+  await catalog.refresh(on);
+  assert.equal(get.mock.callCount(), 1);
 });
 
 test('a 304 cannot renew a catalog removed during the request', async () => {

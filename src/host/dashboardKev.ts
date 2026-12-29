@@ -51,6 +51,10 @@ export class DashboardKev {
     this.refreshCatalog(enabled);
   }
 
+  requestRetry(): void {
+    this.catalog.requestRetry();
+  }
+
   refreshCatalog(enabled: () => boolean): void {
     this.catalog.refresh(enabled).catch(() => undefined);
   }
