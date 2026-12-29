@@ -22,6 +22,7 @@ All notable changes to Packageawy are listed here. The format follows [Keep a Ch
 - The upgrade list always includes the newest release of the major version you are on.
 - The fixed version follows GitHub's advisory, such as 4.18.1 for lodash 4.17.23.
 - When the dashboard refreshes during the final check of a Smart Cleanup, the check stops and you can analyze again.
+- In JetBrains IDEs, the final counts show after a Smart Cleanup and the dashboard stays in place.
 
 ## [1.2.1] - 2026-12-25
 

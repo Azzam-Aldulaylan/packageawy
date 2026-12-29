@@ -1497,7 +1497,7 @@ export class DashboardPanel {
       outcome = await this.reloadAndScan(candidate, { forceUsageRecheck: true, strict: true });
     }
     if (outcome?.status !== 'succeeded' || this.disposed || candidate !== this.selectedProject || controller !== this.controller) return undefined;
-    const evidence = controller.lastResultEvidence(true);
+    const evidence = controller.smartCleanupFinalEvidence();
     if (evidence === null) return undefined;
 
     const generationAtReadStart = this.smartCleanupSourceGeneration;

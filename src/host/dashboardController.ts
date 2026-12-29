@@ -678,15 +678,24 @@ export class DashboardController {
     return this.lastResult === undefined ? null : toScanSnapshot(this.lastResult);
   }
 
-  /** Reusable watch evidence requires coverage. Final reports instead require
-   * a current scan and perform their own confirmation reread. */
+  /** Reusable watch evidence requires coverage, or a current scan with settled file watching. */
   lastResultEvidence(requireCurrent = false): { snapshot: ScanSnapshot; sourceFingerprint: ProjectSourceFingerprint } | null {
-    return (requireCurrent ? !this.isEligible() : !this.observationComplete) || this.lastResult === undefined || this.lastResultSourceFingerprint === undefined
+    return (requireCurrent ? this.isEligible() : this.observationComplete) ? this.resultEvidence() : null;
+  }
+
+  /**
+   * Smart Cleanup's final counts need a current scan and confirm it with their
+   * own reread. File watching can stay pending here: JetBrains settles it only
+   * while the dashboard shows, and the Run window covers it until the result.
+   */
+  smartCleanupFinalEvidence(): { snapshot: ScanSnapshot; sourceFingerprint: ProjectSourceFingerprint } | null {
+    return this.hasCurrentResult() ? this.resultEvidence() : null;
+  }
+
+  private resultEvidence(): { snapshot: ScanSnapshot; sourceFingerprint: ProjectSourceFingerprint } | null {
+    return this.lastResult === undefined || this.lastResultSourceFingerprint === undefined
       ? null
-      : {
-          snapshot: toScanSnapshot(this.lastResult),
-          sourceFingerprint: this.lastResultSourceFingerprint,
-        };
+      : { snapshot: toScanSnapshot(this.lastResult), sourceFingerprint: this.lastResultSourceFingerprint };
   }
 
   /** Fingerprint of the exact manifest/lockfile inputs currently owned by this controller. */
