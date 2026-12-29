@@ -38,7 +38,7 @@ const html = view => renderToStaticMarkup(createElement(SmartCleanupWorkspace, w
 /** Real disk reads, panel reloads, controller scans, transaction and App handler.
  * Only registry/audit IO, usage inputs and the package-manager process are fake.
  */
-async function setup(t, { autoClose = false, watcher = 'stable', hostKind = 'vscode', installFails = false, delayAnalysis = false } = {}) {
+async function setup(t, { autoClose = false, watcher = 'stable', hostKind = 'vscode', installFails = false, delayAnalysis = false, holdWatching = false } = {}) {
   globalThis.__BUILD_TIME__ = 'test';
   const root = await realpath(await mkdtemp(path.join(tmpdir(), 'packageawy-final-refresh-')));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -71,6 +71,8 @@ async function setup(t, { autoClose = false, watcher = 'stable', hostKind = 'vsc
       assert.ok(request.args.includes('install'));
       assert.equal(request.cwd, root);
       await writeFile(lockfilePath, lockfile(!installFails));
+      // The Run window covers the dashboard until the result is posted.
+      if (holdWatching) panel.observation.setRefreshPending(true);
       return { onDidExit(listener) {
         let observing = true;
         setImmediate(() => {
@@ -272,6 +274,40 @@ for (const hostKind of ['vscode', 'jetbrains']) for (const autoClose of [true, f
   });
 }
 
+test('final counts show while file watching stays pending and changes stay blocked', async t => {
+  const f = await fixture(t, { hostKind: 'jetbrains', holdWatching: true });
+  const { panel, result } = f;
+  assert.equal(panel.observation.pending, true);
+  assert.equal(result.smartCleanup.status, 'verified');
+  assert.ok(result.smartCleanup.metrics.length > 0);
+  assert.doesNotMatch(html(f.view), /Final dashboard counts could not be refreshed/);
+  assert.deepEqual(f.scanOutcomes, ['succeeded']);
+  assert.equal(panel.controller?.lastResultRows().length, 0, 'the refreshed dashboard is kept');
+  assert.equal(panel.controller.lastResultEvidence(true), null);
+  assert.equal(panel.controller.validateUpgradeRequest({ packageName: 'chalk', targetVersion: '1.0.0' }).reason, 'revalidating');
+  panel.observation.setRefreshPending(false);
+  assert.ok(panel.controller.lastResultEvidence(true));
+  await assertSuccess(f, false);
+});
+
+for (const file of ['manifest', 'lockfile']) test(`a ${file} edit after the final scan withholds the counts without a watcher event`, async t => {
+  const f = await fixture(t, { hostKind: 'jetbrains', holdWatching: true, onConfirmed({ panel, manifestPath, lockfilePath }) {
+    const load = panel.loadProjectMeasured.bind(panel);
+    panel.loadProjectMeasured = async (candidate, label, ...rest) => {
+      if (label === 'Smart Cleanup final evidence reread') {
+        const target = file === 'manifest' ? manifestPath : lockfilePath;
+        await writeFile(target, `${await readFile(target, 'utf8')}\n`);
+      }
+      return load(candidate, label, ...rest);
+    };
+  } });
+  assert.equal(f.result.outcome, 'verified');
+  assert.deepEqual(f.result.smartCleanup.completedActionIds, actionIds);
+  assert.equal(f.result.smartCleanup.status, 'partial');
+  assert.deepEqual(f.result.smartCleanup.metrics, []);
+  assert.match(html(f.view), /Final dashboard counts could not be refreshed/);
+});
+
 for (const hostKind of ['vscode', 'jetbrains']) test(`${hostKind}: persistent supersession is bounded and keeps confirmed removals with a metrics caveat`, async t => {
   const f = await fixture(t, { hostKind, watcher: 'persistent' });
   await assertSuccess(f, false);
@@ -327,7 +363,7 @@ for (const status of ['failed', 'cancelled']) test(`${status} final refresh is n
 for (const change of ['project', 'controller']) test(`successful retry discards evidence if ${change} changed during the retry`, async () => {
   const panel = Object.create(DashboardPanel.prototype);
   let calls = 0;
-  Object.assign(panel, { selectedProject: {}, controller: { lastResultEvidence() { assert.fail('must not use another project or controller'); } }, disposed: false,
+  Object.assign(panel, { selectedProject: {}, controller: { smartCleanupFinalEvidence() { assert.fail('must not use another project or controller'); } }, disposed: false,
     reloadAndScan: async () => {
       if (++calls === 1) return { status: 'superseded' };
       if (change === 'project') panel.selectedProject = {};
