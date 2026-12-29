@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import path from 'node:path';
 import test from 'node:test';
 
 import { PersistentProjectCacheStore } from '../out/core/cache/projectCacheStore.js';
-import { KEV_STORAGE_KEY, KEV_URL } from '../out/core/advisories/kevCatalog.js';
+import { KEV_MANUAL_RETRY_MS, KEV_RETRY_MS, KEV_STORAGE_KEY, KEV_URL } from '../out/core/advisories/kevCatalog.js';
 import { MemoryEtagStore } from '../out/core/registry/versions.js';
 import { DashboardController } from '../out/host/dashboardController.js';
 import { DashboardKev } from '../out/host/dashboardKev.js';
@@ -184,6 +185,38 @@ test('the setting is checked again after reading shared storage and before reque
   reading.resolve(undefined);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(request.mock.callCount(), 0);
+});
+
+for (const source of ['webview', 'command']) test(`only the ${source} refresh retries the missing list`, async t => {
+  const store = memoryStore();
+  await store.update(KEV_STORAGE_KEY, { retryAt: Date.now() + KEV_RETRY_MS - KEV_MANUAL_RETRY_MS });
+  const s = await panel(t, { early: false, configurePlatform: platform => { platform.kevStore = store; } });
+  const download = t.mock.fn(() => response(catalog));
+  s.current.httpClient.get = (url, options) => url === KEV_URL ? download() : s.client.get(url, options);
+  s.current.httpClient.post = async () => response({ 'clean-pkg': [jquery] });
+  s.gate.resolve();
+  await s.ready();
+  assert.equal(download.mock.callCount(), 0);
+
+  s.current.advisorySettingRefreshPending = true;
+  await s.current.flushAdvisorySettingRefresh();
+  assert.equal(download.mock.callCount(), 0);
+
+  s.current.clearCurrentProject();
+  await s.current.openManifest(path.join(s.root, 'a', 'package.json'));
+  assert.equal(download.mock.callCount(), 0);
+  assert.ok(s.current.controller.lastResultRows().some(candidate => candidate.advisories.length > 0));
+
+  if (source === 'webview') {
+    const request = t.mock.method(s.current, 'handleRequest');
+    s.receive({ type: 'refresh' });
+    await request.mock.calls[0].result;
+  } else {
+    s.current.clearCurrentProject();
+    await s.refresh();
+  }
+  assert.equal(download.mock.callCount(), 1);
+  assert.ok(store.get(KEV_STORAGE_KEY).catalog);
 });
 
 test('a clean installed tree publishes and updates the exact offered version warning', async t => {

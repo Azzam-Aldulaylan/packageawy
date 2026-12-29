@@ -513,6 +513,7 @@ export class DashboardPanel {
   }
   /** The refresh command only refreshes what is already open. It never opens a panel. */
   static async refresh(): Promise<void> {
+    DashboardPanel.current?.kev.requestRetry();
     await DashboardPanel.current?.handle({ type: 'refresh' });
   }
   /**
@@ -644,6 +645,7 @@ export class DashboardPanel {
         return;
       }
       try {
+        if (message.type === 'refresh') this.kev.requestRetry();
         await this.handle(message);
       } catch (error) {
         if (change) await this.upgradeCoordinator.settleChangeFailure();
