@@ -3214,6 +3214,7 @@ export function App(): ReactElement {
           dispatch={dispatchSmartCleanup}
           onClose={closeSmartCleanup}
           onAnalyze={startSmartCleanup}
+          dashboardRefreshing={message?.status === 'stale' && !refreshStopped}
           onCancelAnalysis={closeSmartCleanup}
           removalPreflight={removeOrigin === 'smart-cleanup' ? removeAnalysis : null}
           preflightBusy={removeOrigin === 'smart-cleanup' && removeBusy}

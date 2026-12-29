@@ -75,6 +75,8 @@ export interface SmartCleanupWorkspaceProps {
   dispatch: Dispatch<SmartCleanupAction>;
   onClose: () => void;
   onAnalyze: () => void;
+  /** The running refresh would discard an analysis started now. */
+  dashboardRefreshing?: boolean;
   onCancelAnalysis: () => void;
   removalPreflight: RemoveAnalysisPresentation | null;
   preflightBusy: boolean;
@@ -996,6 +998,7 @@ export function SmartCleanupWorkspace({
   dispatch,
   onClose,
   onAnalyze,
+  dashboardRefreshing = false,
   onCancelAnalysis,
   removalPreflight,
   preflightBusy,
@@ -1176,7 +1179,7 @@ export function SmartCleanupWorkspace({
             <>
               <button type="button" className="button button--secondary" disabled={!canClose} onClick={onClose}>Close</button>
               {state.phase !== 'empty' && state.phase !== 'unsupported' ? (
-                <button type="button" className="button button--primary" onClick={onAnalyze}><IconRefresh />Analyze again</button>
+                <button type="button" className="button button--primary" disabled={dashboardRefreshing} onClick={onAnalyze}><IconRefresh />Analyze again</button>
               ) : null}
             </>
           ) : null}
