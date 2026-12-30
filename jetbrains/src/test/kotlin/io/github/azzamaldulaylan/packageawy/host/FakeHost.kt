@@ -1,6 +1,9 @@
 package io.github.azzamaldulaylan.packageawy.host
 
 import com.google.gson.JsonElement
+import io.github.azzamaldulaylan.packageawy.files.ExactWatch
+import io.github.azzamaldulaylan.packageawy.files.FileWatchEvent
+import io.github.azzamaldulaylan.packageawy.files.FileWatchRegistration
 import io.github.azzamaldulaylan.packageawy.rpc.CancelSignal
 import io.github.azzamaldulaylan.packageawy.rpc.ErrorCodes
 import io.github.azzamaldulaylan.packageawy.rpc.ResponseError
@@ -13,10 +16,12 @@ class FakeHost : HostServices {
     val events = LinkedBlockingQueue<String>()
     val messages = LinkedBlockingQueue<Pair<Severity, String>>()
     val webview = CopyOnWriteArrayList<JsonElement>()
-    val fileListeners = CopyOnWriteArrayList<(String) -> Unit>()
+    val fileListeners = CopyOnWriteArrayList<(FileWatchEvent) -> Unit>()
     var modalAnswer: String? = null
     var pickAnswer: Int? = null
     var holdQuickPick = false
+    var confirmQuickPick = true
+    var quickPickOpened: (() -> Unit)? = null
     var failProcessStart = false
     var holdProcess = false
     var immediateProcessExit: Int? = null
@@ -35,14 +40,16 @@ class FakeHost : HostServices {
         return CompletableFuture.completedFuture(modalAnswer)
     }
 
-    override fun showQuickPick(items: List<QuickPickEntry>, settings: QuickPickSettings, cancel: CancelSignal): CompletableFuture<Int?> {
-        events.add("pick:${items.joinToString("|") { it.label }}:${settings.title}")
+    override fun showQuickPick(items: List<QuickPickEntry>, settings: QuickPickSettings, cancel: CancelSignal, onOpened: () -> Unit): CompletableFuture<Int?> {
+        quickPickOpened = onOpened
+        if (confirmQuickPick) onOpened()
         val result = CompletableFuture<Int?>()
         if (holdQuickPick) {
             cancel.onCancel { result.complete(null).also { events.add("pick-cancelled") } }
         } else {
             result.complete(pickAnswer)
         }
+        events.add("pick:${items.joinToString("|") { it.label }}:${settings.title}")
         return result
     }
 
@@ -111,15 +118,26 @@ class FakeHost : HostServices {
         events.add("reveal")
     }
 
-    override fun watchFiles(baseDir: String, glob: String, onChange: (String) -> Unit): AutoCloseable {
+    var fileWatchReady: CompletableFuture<Unit>? = null
+
+    override fun watchFiles(baseDir: String, glob: String, exact: ExactWatch?,
+        onChange: (FileWatchEvent) -> Unit
+    ): FileWatchRegistration {
         openWatches.add("$baseDir|$glob")
         fileListeners.add(onChange)
         events.add("watch:$glob")
-        return AutoCloseable {
+        val registration = FileWatchRegistration()
+        registration.attach(AutoCloseable {
             openWatches.remove("$baseDir|$glob")
             fileListeners.remove(onChange)
             events.add("unwatch:$glob")
+        })
+        val pending = fileWatchReady
+        if (pending == null) registration.installed()
+        else pending.whenComplete { _, error ->
+            if (error == null) registration.installed() else registration.failed(error)
         }
+        return registration
     }
 
     override fun watchGitHead(projectPath: String, onChange: () -> Unit): AutoCloseable? {

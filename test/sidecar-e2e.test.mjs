@@ -12,12 +12,13 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { cp, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { encodeMessage, MessageDecoder } from '../out/host/platform/rpc/jsonRpc.js';
+import { appHarness } from './helpers/app-harness.mjs';
 import { recoveryFixture } from './helpers/recovery.mjs';
 import { RECOVERY_MESSAGES } from '../out/host/recovery/model.js';
 
@@ -55,7 +56,7 @@ async function findFiles({ folder, dir, include, exclude, maxResults }) {
   return maxResults === undefined ? matches : matches.slice(0, maxResults);
 }
 
-function startClient(home, selectedManifestPath) {
+function startClient(home, selectedManifestPath, cancelFirstPick = false) {
   const child = spawn(process.execPath, ['--import', REFUSE_HTTPS, SIDECAR], {
     cwd: home,
     env: {
@@ -84,9 +85,11 @@ function startClient(home, selectedManifestPath) {
   const respond = async (message) => {
     requests.push(message);
     let result = null;
+    if (message.method === 'files/watch') result = { ready: true, version: 1 };
     if (message.method === 'files/find') result = await findFiles(message.params);
     if (message.method === 'window/showQuickPick') {
-      result = message.params.items.findIndex((item) => item.description === selectedManifestPath);
+      if (cancelFirstPick) cancelFirstPick = false;
+      else result = message.params.items.findIndex((item) => item.description === selectedManifestPath);
     }
     if (message.method === 'git/watchHead') result = false;
     send({ jsonrpc: '2.0', id: message.id, result });
@@ -269,6 +272,38 @@ test('the sidecar dashboard shows the selected npm workspace member installed ve
   assert.equal(posted.params.message.data.readOnlyReason, undefined);
 });
 
+test('toolbar refresh displays the chosen project after the first picker is cancelled', async t => {
+  const home = await mkdtemp(path.join(tmpdir(), 'packageawy-toolbar-'));
+  await writeFile(path.join(home, '.npmrc'), `registry=${OFFLINE_REGISTRY}\n`);
+  const workspace = path.join(repositoryRoot, 'test', 'fixtures', 'npm-member-versions');
+  const manifestPath = 'packages/app/package.json';
+  const client = startClient(home, manifestPath, true);
+  const exited = new Promise(resolve => client.child.once('exit', resolve));
+  t.after(async () => {
+    client.close();
+    if (client.child.exitCode === null) client.child.kill();
+    await exited;
+    await rm(home, { recursive: true, force: true });
+  });
+  await client.request('initialize', {
+    workspaceFolders: [{ id: pathToFileURL(workspace).href, name: 'workspace', path: workspace }],
+    isWorkspaceTrusted: true,
+  });
+  const app = appHarness(t, { postMessage: message => client.notify('webview/didReceiveMessage', { message }) });
+  const cancelled = await client.waitFor(n => n.method === 'webview/postMessage' &&
+    n.params.message.error?.code === 'NoProjectSelectedError', 5_000);
+  app.event(cancelled.params.message);
+  assert.ok(app.elements().some(node => node.props?.children === 'Select a project to see its dependencies.'));
+
+  client.notify('dashboard/refresh', {});
+  const chosen = await client.waitFor(n => n.method === 'webview/postMessage' &&
+    n.params.message.data?.project.manifestPath === manifestPath, 5_000);
+  assert.equal(client.requests.filter(r => r.method === 'window/showQuickPick').length, 2);
+  app.event(chosen.params.message);
+  assert.ok(app.elements().some(node => node.type === 'strong' && node.props.children === chosen.params.message.data.project.label));
+  assert.equal(app.elements().some(node => node.props?.children === 'Select a project to see its dependencies.'), false);
+});
+
 test('the sidecar resolves the same mutation target as VS Code, with the client folder as the boundary', async (t) => {
   const home = await mkdtemp(path.join(tmpdir(), 'packageawy-sidecar-boundary-'));
   await writeFile(path.join(home, '.npmrc'), `registry=${OFFLINE_REGISTRY}\n`);
@@ -331,9 +366,10 @@ test('likely-unused findings come back after a package.json change event', async
   // The change an editor reports after a package manager rewrote the manifest.
   const manifestPath = path.join(project, 'package.json');
   await writeFile(manifestPath, (await readFile(manifestPath, 'utf8')).replace('"1.0.0"', '"1.0.1"'));
-  const watch = client.requests.find((r) => r.method === 'files/watch' && r.params.glob === 'package.json');
+  const canonicalManifestPath = await realpath(manifestPath);
+  const watch = client.requests.find((r) => r.method === 'files/watch' && r.params.exact?.files.includes(canonicalManifestPath));
   assert.ok(watch, 'package.json is watched');
-  client.notify('files/didChange', { watchId: watch.params.watchId, path: manifestPath });
+  client.notify('files/didChange', { watchId: watch.params.watchId, eventVersion: 1, events: [{ kind: 'change', path: canonicalManifestPath }] });
 
   await client.waitFor((n) => cleanupResults().indexOf(n) >= before && hasFindings(n), 30_000);
 });

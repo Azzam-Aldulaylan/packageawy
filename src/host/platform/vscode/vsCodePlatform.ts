@@ -1,7 +1,10 @@
-import { fileWatchMatcher, type FileWatchFilter, type FileWatcher } from '../fileWatchFilter.js';
+import { waitForUser } from '../../requestContext.js';
+import { vsCodeFileWatcher } from './vsCodeFileWatcher.js';
+import { watchExactFileMetadata } from './exactFileMetadataWatch.js';
+import type { ExactFileWatchRequest, ExactFileWatchListener } from '../fileWatchRegistration.js';
+import { type FileWatchFilter, type FileWatcher } from '../fileWatchFilter.js';
 /** HostPlatform on the VS Code extension API. */
 
-import { isRecoveryPath } from '../../../core/workspace/scan.js';
 import { readFile } from 'node:fs/promises';
 import { readFileChunks } from '../fileChunks.js';
 
@@ -25,7 +28,7 @@ import { REGISTRY_CACHE_STORAGE_KEY } from '../../../core/cache/persistentEtagSt
 import { editorActionFailureText, runtimeFailureLine } from '../../../core/diagnostics.js';
 import type { RuntimeFailureContext } from '../../../core/diagnostics.js';
 import { fireAndForget } from '../../../core/fireAndForget.js';
-import { createCacheStore, migrateStoreKeys } from '../fileKeyValueStore.js';
+import { createCacheStore, FileKeyValueStore, migrateStoreKeys } from '../fileKeyValueStore.js';
 import { watchGitHead } from './gitHead.js';
 import { openScopedSettings } from './settingsScope.js';
 import { TaskTerminal } from './taskTerminal.js';
@@ -208,7 +211,7 @@ export class VsCodePlatform implements HostPlatform {
   readonly globalState: KeyValueStore;
   readonly cacheStore: KeyValueStore;
 
-  private constructor(context: Pick<vscode.ExtensionContext, 'workspaceState' | 'globalState'>, cacheStore: KeyValueStore) {
+  private constructor(context: Pick<vscode.ExtensionContext, 'workspaceState' | 'globalState'>, cacheStore: KeyValueStore, readonly kevStore: KeyValueStore) {
     this.workspaceState = context.workspaceState;
     this.globalState = context.globalState;
     this.cacheStore = cacheStore;
@@ -218,12 +221,12 @@ export class VsCodePlatform implements HostPlatform {
     // Registry responses live in files under the extension's global storage
     // folder, not in global state, which VS Code loads as one value.
     // When that folder cannot be written, the cache stays in global state.
-    const cache = await createCacheStore(vscode.Uri.joinPath(context.globalStorageUri, 'cache').fsPath,
-      context.globalState, [REGISTRY_CACHE_STORAGE_KEY]);
+    const directory = vscode.Uri.joinPath(context.globalStorageUri, 'cache').fsPath;
+    const cache = await createCacheStore(directory, context.globalState, [REGISTRY_CACHE_STORAGE_KEY]);
     if (cache.fileBacked) {
       await migrateStoreKeys(context.globalState, cache.store, [REGISTRY_CACHE_STORAGE_KEY]).catch(() => undefined);
     }
-    return new VsCodePlatform(context, cache.store);
+    return new VsCodePlatform(context, cache.store, cache.fileBacked ? cache.store : new FileKeyValueStore(directory));
   }
 
   log(line: string): void {
@@ -314,18 +317,17 @@ export class VsCodePlatform implements HostPlatform {
   }
 
   watchFiles(baseDir: string, glob: string, listener: (filePath: string) => void, filter?: FileWatchFilter): FileWatcher {
-    const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(vscode.Uri.file(baseDir), glob));
-    const matcher = filter === undefined ? undefined : fileWatchMatcher(baseDir, filter);
-    const onEvent = (uri: vscode.Uri): void => {
-      if (!isRecoveryPath(uri.fsPath) && (matcher?.matches(uri.fsPath) ?? true)) listener(uri.fsPath);
-    };
-    watcher.onDidChange(onEvent);
-    watcher.onDidCreate(onEvent);
-    watcher.onDidDelete(onEvent);
-    return { dispose: () => watcher.dispose(), updatePaths: (paths, replace) => matcher?.updatePaths(paths, replace) };
+    return vsCodeFileWatcher(baseDir, glob, event => listener(event.path), filter);
   }
 
-  watchGitHead(projectPath: string, onHeadChanged: () => void): Promise<Disposable | undefined> {
+  watchExactFiles(request: ExactFileWatchRequest, listener: ExactFileWatchListener): FileWatcher {
+    if (process.platform === 'win32' && vscode.workspace.getWorkspaceFolder(vscode.Uri.file(request.parent)) === undefined) {
+      return watchExactFileMetadata(request, listener);
+    }
+    return vsCodeFileWatcher(request.parent, '*', listener, undefined, request);
+  }
+
+  watchGitHead(projectPath: string, onHeadChanged: (headMoved?: boolean) => void): Promise<Disposable | undefined> {
     return watchGitHead(projectPath, onHeadChanged);
   }
 
@@ -367,6 +369,7 @@ export class VsCodePlatform implements HostPlatform {
   }
 
   async showModalWarning(message: string, detail: string, actions: readonly string[]): Promise<string | undefined> {
+    // VS Code gives no modal open confirmation, so normal display deadlines apply.
     return vscode.window.showWarningMessage(message, { modal: true, detail }, ...actions);
   }
 
@@ -376,19 +379,30 @@ export class VsCodePlatform implements HostPlatform {
     token?: CancellationToken
   ): Promise<T | undefined> {
     const cancellation = toVsCodeToken(token);
+    const picker = vscode.window.createQuickPick<QuickPickItem<T>>();
+    const listeners: vscode.Disposable[] = [];
     try {
-      const picked = await vscode.window.showQuickPick(
-        items,
-        {
-          title: options.title,
-          placeHolder: options.placeholder,
-          matchOnDescription: options.matchOnDescription,
-          matchOnDetail: options.matchOnDetail,
-        },
-        cancellation.token
-      );
+      picker.items = items;
+      picker.title = options.title;
+      picker.placeholder = options.placeholder;
+      picker.matchOnDescription = options.matchOnDescription;
+      picker.matchOnDetail = options.matchOnDetail;
+      const picked = await waitForUser('picker', opened => new Promise<QuickPickItem<T> | undefined>(resolve => {
+        // Active item events come back from the IDE after it displays the picker.
+        listeners.push(picker.onDidChangeActive(opened));
+        listeners.push(picker.onDidAccept(() => {
+          const item = picker.selectedItems[0] ?? picker.activeItems[0];
+          if (item !== undefined) resolve(item);
+        }));
+        listeners.push(picker.onDidHide(() => resolve(undefined)));
+        if (cancellation.token !== undefined) listeners.push(cancellation.token.onCancellationRequested(() => resolve(undefined)));
+        if (cancellation.token?.isCancellationRequested) resolve(undefined);
+        else picker.show();
+      }));
       return picked?.value;
     } finally {
+      for (const listener of listeners) listener.dispose();
+      picker.dispose();
       cancellation.dispose();
     }
   }

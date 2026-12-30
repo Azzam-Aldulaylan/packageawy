@@ -17,6 +17,7 @@ export const ErrorCodes = {
   InvalidParams: -32602,
   InternalError: -32603,
   RequestCancelled: -32800,
+  WatchRegistrationTimeout: -32001,
 } as const;
 
 export type RequestId = number | string;
@@ -154,8 +155,8 @@ export class JsonRpcConnection {
     this.write(params === undefined ? { jsonrpc: '2.0', method } : { jsonrpc: '2.0', method, params });
   }
 
-  /** Cancelling `token` sends `$/cancelRequest`. The promise still settles with the peer's answer. */
-  sendRequest<T>(method: string, params?: unknown, token?: CancellationToken): Promise<T> {
+  /** Optional local settlement also releases bookkeeping when the peer never answers. */
+  sendRequest<T>(method: string, params?: unknown, token?: CancellationToken, options?: { settleOnCancel?: boolean }): Promise<T> {
     if (this.closed) return Promise.reject(new ResponseError(ErrorCodes.InternalError, 'Connection is closed'));
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
@@ -171,10 +172,20 @@ export class JsonRpcConnection {
         },
       });
       const message = params === undefined ? { jsonrpc: '2.0', id, method } : { jsonrpc: '2.0', id, method, params };
-      this.write(message);
-      if (token !== undefined) {
+      try { this.write(message); } catch (error) {
+        this.pending.delete(id);
+        reject(error);
+        return;
+      }
+      if (token !== undefined && this.pending.has(id)) {
         const sendCancel = (): void => {
-          if (this.pending.has(id)) this.sendNotification('$/cancelRequest', { id });
+          if (!this.pending.has(id)) return;
+          this.sendNotification('$/cancelRequest', { id });
+          if (options?.settleOnCancel) {
+            const request = this.pending.get(id);
+            this.pending.delete(id);
+            request?.reject(new ResponseError(ErrorCodes.RequestCancelled, 'Request cancelled'));
+          }
         };
         if (token.isCancellationRequested) sendCancel();
         else subscription = token.onCancellationRequested(sendCancel);
@@ -201,7 +212,9 @@ export class JsonRpcConnection {
       this.close();
       return;
     }
-    this.output.write(encodeMessage(message));
+    try { this.output.write(encodeMessage(message)); } catch {
+      this.close();
+    }
   }
 
   private onData(chunk: Buffer): void {

@@ -173,8 +173,8 @@ test('every webview message type is classified as change-starting or read-only',
   // an internal error.
   const readOnly = new Set([
     'query-operation-status', 'inspect-recovery', 'start-recovery', 'apply-recovery', 'dismiss-recovery',
-    'ready', 'rendered', 'refresh', 'reveal-check-terminal', 'change-project', 'load-upgrade-targets', 'cancel-upgrade-targets', 'upgrade',
-    'bulk-upgrade', 'bulk-remove', 'smart-cleanup-remove', 'open-advisory', 'cancel-upgrade', 'retry-upgrade-enrichment',
+    'request-trace', 'ready', 'rendered', 'refresh', 'reveal-check-terminal', 'change-project', 'load-upgrade-targets', 'cancel-upgrade-targets', 'upgrade',
+    'bulk-upgrade', 'bulk-remove', 'smart-cleanup-remove', 'open-advisory', 'open-kev-entry', 'cancel-upgrade', 'retry-upgrade-enrichment',
     'cancel-remove', 'configure-verification', 'configure-advisory-check', 'analyze-remediation', 'cancel-remediation',
     'retry-remediation', 'cancel-remediation-analysis', 'where-used', 'reanalyze-usage',
     'analyze-cleanup', 'analyze-smart-cleanup-metadata', 'cancel-smart-cleanup-metadata', 'analyze-removal-impact',
@@ -300,7 +300,10 @@ test('a disk read in flight when the failure lands starts no scan', async (t) =>
   const candidate = { id: 'project', dir: '', folder: { id: 'f', name: 'app', path: '/work/app' } };
   fixture.panel.selectedProject = candidate;
   fixture.panel.controller = {
+    root: '/work/app',
+    setObservationComplete() {}, setObservationPending() {}, displayValidationTime() {},
     beginRevalidation: () => 1,
+    readGeneration: () => 1,
     announceRevalidating() {},
     invalidateCache() {},
     updateProjectSnapshot() {},

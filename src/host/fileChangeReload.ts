@@ -32,6 +32,7 @@ export interface ReloadedProject {
   importerId?: string;
   lockfileName?: 'package-lock.json' | 'npm-shrinkwrap.json' | 'pnpm-lock.yaml' | null;
   otherPackageManager?: 'yarn' | 'bun' | 'unknown' | null;
+  omitLockfileInstallHint?: true;
   /** Re-resolved with every reload, so a topology or settings change reaches eligibility and the banner. */
   mutationTarget?: MutationTargetResolution;
 }
@@ -43,7 +44,8 @@ export interface ReloadSource<TCandidate> {
     candidate: TCandidate,
     registry: string,
     packageManager?: 'npm' | 'pnpm',
-    scopedRegistries?: Readonly<Record<string, string>>
+    scopedRegistries?: Readonly<Record<string, string>>,
+    blocked?: readonly string[]
   ): string;
 }
 
@@ -70,6 +72,8 @@ export interface ReloadControllerFromDiskParams<TCandidate> {
    * check (the caller has nothing else to compare against).
    */
   isStillCurrent?: () => boolean;
+  /** Watch preparation owns the synchronous publication boundary. */
+  prepare?: (discover: () => Promise<ReloadedProject>, publish: (project: ReloadedProject, generation: number) => void) => Promise<ReloadedProject | undefined>;
 }
 
 export type ReloadOutcome = { applied: true; project: ReloadedProject } | { applied: false; reason: 'superseded' };
@@ -84,43 +88,50 @@ export type ReloadOutcome = { applied: true; project: ReloadedProject } | { appl
 export async function reloadControllerFromDisk<TCandidate>(
   params: ReloadControllerFromDiskParams<TCandidate>
 ): Promise<ReloadOutcome> {
-  const project = await params.source.loadProject(params.candidate);
+  let applied: ReloadedProject | undefined;
+  const publish = (project: ReloadedProject, generation: number) => {
+    if (params.isStillCurrent?.() === false) return;
+    const projectInfo = params.source.toProjectInfo(params.candidate);
+    const resolvedRegistry = project.resolvedRegistry ?? { url: project.registry, source: 'default' as const, scoped: {} };
+    const cacheKey = params.source.cacheKeyFor(
+      params.candidate,
+      project.registry,
+      project.packageManager,
+      resolvedRegistry.scoped,
+      resolvedRegistry.blocked
+    );
 
-  if (params.isStillCurrent?.() === false) {
-    return { applied: false, reason: 'superseded' };
+    params.controller.invalidateCache();
+    params.controller.updateProjectSnapshot(
+      {
+        root: project.root,
+        manifestText: project.manifestText,
+        lockfileText: project.lockfileText,
+        lockfilePath: project.lockfilePath,
+        registry: project.registry,
+        resolvedRegistry,
+        peerPolicy: project.peerPolicy,
+        packageManager: project.packageManager ?? 'npm',
+        importerId: project.importerId ?? '.',
+        lockfileName: project.lockfileName ?? null,
+        otherPackageManager: project.otherPackageManager ?? null,
+        omitLockfileInstallHint: project.omitLockfileInstallHint,
+        mutationTarget: project.mutationTarget ?? null,
+        projectInfo,
+        canChangeProject: params.canChangeProject,
+        cacheKey,
+      },
+      generation
+    );
+    applied = project;
+  };
+  if (params.prepare !== undefined) {
+    await params.prepare(() => params.source.loadProject(params.candidate), publish);
+  } else {
+    publish(await params.source.loadProject(params.candidate), params.generationAtReadStart);
   }
-
-  const projectInfo = params.source.toProjectInfo(params.candidate);
-  const resolvedRegistry = project.resolvedRegistry ?? { url: project.registry, source: 'default' as const, scoped: {} };
-  const cacheKey = params.source.cacheKeyFor(
-    params.candidate,
-    project.registry,
-    project.packageManager,
-    resolvedRegistry.scoped
-  );
-
-  params.controller.invalidateCache();
-  params.controller.updateProjectSnapshot(
-    {
-      root: project.root,
-      manifestText: project.manifestText,
-      lockfileText: project.lockfileText,
-      lockfilePath: project.lockfilePath,
-      registry: project.registry,
-      resolvedRegistry,
-      peerPolicy: project.peerPolicy,
-      packageManager: project.packageManager ?? 'npm',
-      importerId: project.importerId ?? '.',
-      lockfileName: project.lockfileName ?? null,
-      otherPackageManager: project.otherPackageManager ?? null,
-      mutationTarget: project.mutationTarget ?? null,
-      projectInfo,
-      canChangeProject: params.canChangeProject,
-      cacheKey,
-    },
-    params.generationAtReadStart
-  );
+  if (applied === undefined) return { applied: false, reason: 'superseded' };
   await params.controller.refreshInBackground(params.sink);
 
-  return { applied: true, project };
+  return { applied: true, project: applied };
 }

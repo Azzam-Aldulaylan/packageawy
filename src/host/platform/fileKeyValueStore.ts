@@ -6,8 +6,8 @@
  *
  * `get` is synchronous, as `KeyValueStore` requires: known keys are loaded
  * asynchronously before exposing the store, then served from memory.
- * Like the old first-read cache, external file edits are not observed during
- * a session; `update` replaces the cached value, including cached misses.
+ * Shared entries use readLatest and updateLatest to see writes from other
+ * windows. Ordinary reads use memory.
  * `update` changes the in-memory value at once and writes the file in the
  * background, one write
  * at a time per key, through a temporary file and a rename so a crash never
@@ -15,8 +15,9 @@
  * `undefined`. Callers validate what they read anyway.
  */
 
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises';
 import * as path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 
 import type { KeyValueStore } from '../../core/cache/keyValueStore.js';
 
@@ -24,23 +25,19 @@ function fileNameFor(key: string): string {
   return `${encodeURIComponent(key)}.json`;
 }
 
+const STALE_LOCK_MS = 60_000;
+
 export class FileKeyValueStore implements KeyValueStore {
   private readonly values = new Map<string, unknown>();
   private readonly writes = new Map<string, Promise<void>>();
 
-  private constructor(private readonly directory: string) {}
+  constructor(private readonly directory: string) {}
 
   /** Load every persisted key the consumer will read before its synchronous hydration. */
   static async open(directory: string, keys: readonly string[]): Promise<FileKeyValueStore> {
     const store = new FileKeyValueStore(directory);
     for (const key of new Set(keys)) {
-      let value: unknown;
-      try {
-        value = JSON.parse(await readFile(store.filePath(key), 'utf8'));
-      } catch {
-        value = undefined;
-      }
-      store.values.set(key, value);
+      store.values.set(key, await store.readLatest(key));
     }
     return store;
   }
@@ -48,6 +45,42 @@ export class FileKeyValueStore implements KeyValueStore {
   /** Memory only: persisted keys must have been included in `open`. */
   get(key: string): unknown {
     return this.values.get(key);
+  }
+
+  async readLatest(key: string): Promise<unknown> {
+    try {
+      return JSON.parse(await readFile(this.filePath(key), 'utf8')) as unknown;
+    } catch {
+      return undefined;
+    }
+  }
+
+  async updateLatest(key: string, change: (current: unknown) => unknown): Promise<unknown> {
+    await mkdir(this.directory, { recursive: true });
+    const lock = `${this.filePath(key)}.lock`;
+    const deadline = Date.now() + 1_000;
+    for (;;) {
+      try {
+        await mkdir(lock);
+        break;
+      } catch (cause) {
+        if ((cause as NodeJS.ErrnoException).code !== 'EEXIST' || Date.now() >= deadline) throw cause;
+        const info = await stat(lock).catch(() => undefined);
+        if (info !== undefined && Date.now() - info.mtimeMs > STALE_LOCK_MS) {
+          await rmdir(lock).catch(() => undefined);
+        }
+        await delay(20);
+      }
+    }
+    try {
+      const current = await this.readLatest(key);
+      const value = change(current);
+      if (value !== current) await this.write(key, value);
+      this.values.set(key, value);
+      return value;
+    } finally {
+      await rmdir(lock);
+    }
   }
 
   /**

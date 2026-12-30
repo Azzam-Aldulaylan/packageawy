@@ -4,7 +4,7 @@ import type { UpgradeAnalysisPresentation } from '../../../src/host/webviewProto
 import { classifyUpdate } from '../../../src/host/updateClassification.js';
 import { dependencyWarningCount, deriveUpgradeReviewDecision } from '../../../src/host/upgradeReviewDecision.js';
 import { summarizeProjectCompatibility } from '../../../src/host/projectCompatibilityUiState.js';
-import { summarizeUpgradeSecurity } from '../../../src/host/upgradeSecuritySummary.js';
+import { introducesKnownExploited, summarizeUpgradeSecurity } from '../../../src/host/upgradeSecuritySummary.js';
 import { majorUpdateSummary } from '../../../src/host/findingCopy.js';
 import { usageSummaryCounts } from '../../../src/host/dependencyDetailsCopy.js';
 import { IconAlertTriangle, IconCheck, IconChevronRight, IconFile, IconHelpCircle, IconListChecks, IconRoute, IconShield, IconXCircle } from '../icons.js';
@@ -82,7 +82,12 @@ function upgradeReviewSummary(analysis: UpgradeAnalysisPresentation, coordinated
   if (analysis.security !== null) {
     const security = summarizeUpgradeSecurity(analysis.security);
     resolvedCount = analysis.security.resolvedAdvisories.length;
-    if (security.introducedCount > 0) findings.push(`${security.introducedCount} introduced vulnerabilit${security.introducedCount === 1 ? 'y' : 'ies'}`);
+    if (security.introducedCount > 0) {
+      const qualifier = introducesKnownExploited(analysis.security)
+        ? security.introducedCount === 1 ? ' (known exploited)' : ' (including a known exploited vulnerability)'
+        : '';
+      findings.push(`${security.introducedCount} introduced vulnerabilit${security.introducedCount === 1 ? 'y' : 'ies'}${qualifier}`);
+    }
     if (analysis.security.checkState === 'unavailable') findings.push('Security check unavailable');
     if (security.confirmedRemainingCount > 0) {
       findings.push(`${security.confirmedRemainingCount} ${security.confirmedRemainingCount === 1 ? 'vulnerability that remains' : 'vulnerabilities that remain'}`);

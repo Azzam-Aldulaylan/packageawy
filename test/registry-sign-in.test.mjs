@@ -78,7 +78,7 @@ const status = (code) => ({ status: code, headers: {}, body: '', wireBytes: 1 })
 test('a scan groups sign-in failures by registry host and leaves 404 generic', async () => {
   const resolvedRegistry = {
     url: 'https://registry.npmjs.org', source: 'project-npmrc',
-    scoped: { '@corp': 'https://token:abc@npm.corp.example/', '@other': 'https://other.example/npm/' },
+    scoped: { '@corp': 'https://token:abc@npm.corp.example:80/', '@other': 'https://npm.corp.example:8443/npm/' },
   };
   const result = await buildPackageRows({
     root: '/app', manifestText: MANIFEST, lockfileText: LOCKFILE,
@@ -86,8 +86,8 @@ test('a scan groups sign-in failures by registry host and leaves 404 generic', a
     etagStore: new MemoryEtagStore(), publicAdvisoryCheck: false,
     httpClient: {
       async get(url) {
-        if (url.startsWith('https://token:abc@npm.corp.example/')) return status(401);
-        if (url.startsWith('https://other.example/')) return status(403);
+        if (url.startsWith('https://token:abc@npm.corp.example:80/')) return status(401);
+        if (url.startsWith('https://npm.corp.example:8443/')) return status(403);
         if (url === 'https://registry.npmjs.org/lodash/latest') return json({ version: '4.17.21' });
         return status(404);
       },
@@ -96,11 +96,12 @@ test('a scan groups sign-in failures by registry host and leaves 404 generic', a
   });
 
   assert.equal(result.availability.updates, 'partial');
+  assert.ok(isScanDataAvailability(result.availability));
   assert.deepEqual(new Set(result.availability.unavailableUpdatePackages), new Set(['@corp/ui', '@corp/api', '@other/kit', 'missing']));
   const groups = Object.fromEntries(result.availability.signInRequired.map((g) => [g.registryHost, new Set(g.packages)]));
   assert.deepEqual(groups, {
-    'npm.corp.example': new Set(['@corp/ui', '@corp/api']),
-    'other.example': new Set(['@other/kit']),
+    'npm.corp.example:80': new Set(['@corp/ui', '@corp/api']),
+    'npm.corp.example:8443': new Set(['@other/kit']),
   });
   assert.doesNotMatch(JSON.stringify(result.availability), /token|abc/);
   assert.equal(isScanDataAvailability(result.availability), true);

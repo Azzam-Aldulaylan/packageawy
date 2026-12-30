@@ -6,7 +6,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { build } from 'esbuild';
 import { JSDOM } from 'jsdom';
-import { createElement as h, act } from 'react';
+import { createElement as h, act, useLayoutEffect } from 'react';
 import { createRoot } from 'react-dom/client';
 import { smartCleanupProjectCapability } from '../out/host/smartCleanupProjectCapability.js';
 
@@ -61,6 +61,25 @@ function workspace(state, context = {}, overrides = {}) {
       onOpenDependencyReview: noop, onRestoreFiles: noop, ...overrides }));
 }
 const texts = nodes => [...nodes].map(node => node.textContent);
+
+test('the dependency banner offers saved files only when the rollback still matches', t => {
+  let opened = 0;
+  const banner = (message, restoredRollback) => h(DependencyChangeContext.Provider, { value: {
+    task: 'idle', blocked: true, message, restoredRollback, openRecovery: () => opened++,
+  } }, h(DependencyChangeStatus));
+  const restored = 'Dependency files restored. Review the saved files and delete the backup to resume dependency changes.';
+  const dom = mount(t, banner(restored, true));
+  assert.ok(dom.document.querySelector('main').textContent.includes(restored));
+  const action = dom.document.querySelector('main button');
+  assert.equal(action.textContent, 'Review saved files');
+  act(() => action.click());
+  assert.equal(opened, 1);
+
+  const edited = 'File choices are complete. Review the result before deleting the backup.';
+  dom.update(banner(edited, false));
+  assert.ok(dom.document.querySelector('main').textContent.includes(edited));
+  assert.equal(dom.document.querySelector('main button').textContent, 'Start recovery');
+});
 
 test('a foreign backup banner shows manual instructions without offering recovery', t => {
   const dom = mount(t, h(DependencyChangeContext.Provider, { value: {
@@ -143,6 +162,48 @@ test('completed choices make finishing primary and focus the updated recovery he
   assert.equal(finish.disabled, false);
   act(() => finish.click());
   assert.deepEqual(sent[1], { type: 'dismiss-recovery', stopped: true, discardIncomplete: false });
+});
+
+test('a published mismatch requires fresh deletion consent in the first render', t => {
+  const sent = [];
+  const props = { send: message => sent.push(message), close: noop };
+  const matching = { ...recovery, state: 'completed', canApply: false, restoredRollback: true,
+    files: [{ ...file, current: file.backup, progress: 'restored' }] };
+  const mismatch = { ...recovery, state: 'completed' };
+  function InspectMismatch() {
+    useLayoutEffect(() => {
+      button('Confirm delete backup')?.click();
+      assert.equal(dom.document.querySelector('input[type="checkbox"]'), null);
+    }, []);
+    return null;
+  }
+  const dom = mount(t, [h(RecoveryScreen, { key: 'recovery', ...props, recovery: matching })]);
+  const button = label => [...dom.document.querySelectorAll('button')].find(node => node.textContent === label);
+  const checkbox = () => dom.document.querySelector('input[type="checkbox"]');
+  act(() => button('Delete backup').click());
+  act(() => checkbox().click());
+  assert.equal(button('Delete backup and resume changes').disabled, false);
+
+  dom.update([h(RecoveryScreen, { key: 'recovery', ...props, recovery: mismatch }), h(InspectMismatch, { key: 'inspect' })]);
+  assert.deepEqual(sent, []);
+  act(() => button('Delete backup without restoring').click());
+  assert.equal(checkbox().checked, false);
+  act(() => button('Confirm delete backup').click());
+  assert.deepEqual(sent, []);
+  act(() => checkbox().click());
+  act(() => button('Confirm delete backup').click());
+  assert.deepEqual(sent, [{ type: 'dismiss-recovery', stopped: true, discardIncomplete: true }]);
+});
+
+test('the rollback review shows where to inspect files moved aside before deletion', t => {
+  const displacedDirectory = path.resolve('project', '.packageawy-recovery', 'displaced');
+  const rollback = { ...recovery, state: 'completed', canApply: false, restoredRollback: true, displacedDirectory,
+    files: [{ ...file, current: file.backup, progress: 'restored' }] };
+  const dom = mount(t, h(RecoveryScreen, { recovery: rollback, send: noop, close: noop }));
+  const location = dom.document.querySelector('.recovery__result code');
+  assert.equal(location.textContent, displacedDirectory);
+  assert.match(location.parentElement.textContent, /You can inspect or copy them before deleting the backup\./);
+  assert.equal(dom.document.querySelector('input[type="checkbox"]'), null);
 });
 
 for (const retryDiscovery of [false, true]) test(`cleanup has one blocked status and action group, discovery retry ${retryDiscovery}`, t => {

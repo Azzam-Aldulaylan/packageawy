@@ -66,9 +66,10 @@ test('multi-package caution and primary labels stay explicit', () => {
   });
 });
 
-test('a coordinated conflict plan is primary while an unresolved conflict has no action', () => {
-  assert.deepEqual(upgradeConfirmationAction(analysis('conflict', { smartPlan: { groups: [] } })), {
-    label: 'Use coordinated upgrade',
+test('the primary coordinated action counts the full plan including the requested dependency', () => {
+  const changes = ['pkg', 'peer', 'plugin'].map(packageName => ({ packageName, currentVersion: '1.0.0', targetVersion: '2.0.0' }));
+  assert.deepEqual(upgradeConfirmationAction(analysis('conflict', { smartPlan: { changes, reasonFindingIds: [] } })), {
+    label: 'Upgrade 3 dependencies',
     onClick: 'use-smart-plan',
     variant: 'primary',
   });

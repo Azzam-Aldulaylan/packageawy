@@ -78,3 +78,5 @@ for (const report of reports) {
     `${report.rows} rows`
   );
 }
+
+await import('./run-outside-watching-tests.mjs');

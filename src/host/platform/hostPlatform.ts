@@ -1,3 +1,4 @@
+import type { ExactFileWatchRequest, ExactFileWatchListener } from './fileWatchRegistration.js';
 /**
  * Everything src/host needs from the editor it runs in. VsCodePlatform
  * implements it on the VS Code API. Nothing here may import `vscode`.
@@ -25,8 +26,8 @@
  *   Cancelling the token sends `$/cancelRequest`.
  * - The sidecar performs `statFile`, `readFile`, and `readFileChunks` locally
  *   because it shares the client's filesystem.
- * - `watchFiles` is a `files/watch` request with a watch id. The client sends
- *   `files/didChange` notifications with that id and a batch of paths. Optional filters run before RPC;
+ * - `watchFiles` and `watchExactFiles` use `files/watch` with a watch id and readiness.
+ *   `files/didChange` carries versioned events and legacy paths. Filters run before RPC;
  *   `files/watchPaths` updates evidence paths and their membership. Disposing
  *   sends a `files/unwatch` notification.
  * - `watchGitHead` is a `git/watchHead` request with a watch id. The client
@@ -179,16 +180,24 @@ export interface HostPlatform {
    * a separate store leave it out and `globalState` is used.
    */
   readonly cacheStore?: KeyValueStore;
+  readonly kevStore?: KeyValueStore;
 
   findFiles(search: FileSearch, token?: CancellationToken): Promise<string[]>;
   statFile(filePath: string): Promise<{ size: number }>;
   readFile(filePath: string): Promise<Uint8Array>;
   /** Incremental local reads; the iterator closes its file when the caller stops early. */
   readFileChunks(filePath: string): AsyncIterable<Uint8Array>;
+  /** Host catch-up shares the dashboard observation admission state. */
+  onDidChangeObservationPending?(listener: (pending: boolean, failure?: number) => void): Disposable;
+  retryObservation?(): void;
+  /** Release only a terminal hold validated by a current project read. Kotlin acknowledges its generation. */
+  releaseObservation?(generation: number): Promise<boolean>;
+  watchExactFiles(request: ExactFileWatchRequest, listener: ExactFileWatchListener): FileWatcher;
   /** Calls `listener` when a file matching `glob` under `baseDir` is created, changed or deleted. */
   watchFiles(baseDir: string, glob: string, listener: (filePath: string) => void, filter?: FileWatchFilter): FileWatcher;
   /** Undefined when HEAD cannot be observed for `projectPath`. */
-  watchGitHead(projectPath: string, onHeadChanged: () => void): Promise<Disposable | undefined>;
+  /** False identifies an observation change without a branch or commit change. */
+  watchGitHead(projectPath: string, onHeadChanged: (headMoved?: boolean) => void): Promise<Disposable | undefined>;
 
   /** Shows cancellable progress while `task` runs. */
   withProgress<T>(title: string, task: (progress: ProgressReporter, token: CancellationToken) => Promise<T>): Promise<T>;

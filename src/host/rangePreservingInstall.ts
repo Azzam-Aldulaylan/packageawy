@@ -32,7 +32,7 @@ export function createRangePreservingInstall(options: RangePreservingInstallOpti
     execute: async (context) => {
       const resolved = await options.resolve();
       if (!resolved.ok) return failed(resolved);
-      if (options.restyle === null || options.styledManifest === options.stagedManifest) {
+      if (options.restyle === null || options.styledManifest === options.stagedManifest || await context.inputsChanged()) {
         return { status: 'succeeded', ...(resolved.command === undefined ? {} : { commands: [resolved.command], exitCode: resolved.command.exitCode }) };
       }
       const staged = { exists: true as const, contents: Buffer.from(options.stagedManifest, 'utf8') };

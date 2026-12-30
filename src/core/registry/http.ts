@@ -22,11 +22,23 @@
 import { request } from 'node:https';
 import { createGunzip, createBrotliDecompress } from 'node:zlib';
 import type { Readable } from 'node:stream';
+import { registryHost } from '../diagnostics.js';
+import type { RegistryConnectionFailure } from '../types.js';
 
 /** Registry responses are small. Anything larger is refused rather than buffered. */
 export const MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
 export const DEFAULT_TIMEOUT_MS = 10_000;
 const MAX_REDIRECTS = 3;
+const CERTIFICATE_ERRORS: ReadonlySet<string> = new Set([
+  'CERT_HAS_EXPIRED',
+  'CERT_NOT_YET_VALID',
+  'DEPTH_ZERO_SELF_SIGNED_CERT',
+  'ERR_TLS_CERT_ALTNAME_INVALID',
+  'SELF_SIGNED_CERT_IN_CHAIN',
+  'UNABLE_TO_GET_ISSUER_CERT',
+  'UNABLE_TO_GET_ISSUER_CERT_LOCALLY',
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+]);
 
 export type FetchErrorCode =
   | 'NETWORK'
@@ -44,10 +56,16 @@ export type FetchErrorCode =
 export class FetchError extends Error {
   readonly code: FetchErrorCode;
   readonly status?: number;
-  /** Registry host (no credentials, no path) for REGISTRY_AUTH_REQUIRED. */
+  /** Registry host for sign-in responses and connection failures. */
   readonly registryHost?: string;
 
-  constructor(code: FetchErrorCode, message: string, status?: number, registryHost?: string) {
+  constructor(
+    code: FetchErrorCode,
+    message: string,
+    status?: number,
+    registryHost?: string,
+    readonly connectionFailure?: RegistryConnectionFailure
+  ) {
     super(message);
     this.name = 'FetchError';
     this.code = code;
@@ -74,11 +92,25 @@ export interface HttpRequestOptions {
   headers?: Record<string, string>;
   signal?: AbortSignal;
   timeoutMs?: number;
+  followRedirects?: boolean;
+  maxWireBytes?: number;
+  maxResponseBytes?: number;
 }
 
 export interface HttpClient {
   get(url: string, options?: HttpRequestOptions): Promise<HttpResponse>;
+  /** Queuing clients invoke the callback after dequeue, immediately before transport. */
+  getAtDispatch?(url: string, options: HttpRequestOptions | undefined, onDispatch: () => void): Promise<HttpResponse>;
   post(url: string, body: string, options?: HttpRequestOptions): Promise<HttpResponse>;
+}
+
+/** Plain transports dispatch immediately. Queueing wrappers preserve this hook. */
+export function getAtDispatch(
+  client: HttpClient, url: string, options: HttpRequestOptions | undefined, onDispatch: () => void
+): Promise<HttpResponse> {
+  if (client.getAtDispatch !== undefined) return client.getAtDispatch(url, options, onDispatch);
+  onDispatch();
+  return client.get(url, options);
 }
 
 function decompress(stream: Readable, encoding: string | undefined): Readable {
@@ -124,7 +156,7 @@ export class NodeHttpClient implements HttpClient {
         response.status === 307 ||
         response.status === 308;
 
-      if (!isRedirect) return response;
+      if (!isRedirect || options.followRedirects === false) return response;
 
       const location = response.headers['location'];
       if (location === undefined) {
@@ -200,7 +232,7 @@ export class NodeHttpClient implements HttpClient {
       const req = request(
         {
           protocol: parsed.protocol,
-          host: parsed.hostname,
+          host: parsed.hostname.replace(/^\[|\]$/g, ''),
           port: parsed.port === '' ? undefined : parsed.port,
           path: `${parsed.pathname}${parsed.search}`,
           method,
@@ -208,8 +240,15 @@ export class NodeHttpClient implements HttpClient {
         },
         (res) => {
           let wireBytes = 0;
+          const maxWireBytes = options.maxWireBytes ?? Infinity;
+          const maxResponseBytes = options.maxResponseBytes ?? MAX_RESPONSE_BYTES;
+          const tooLarge = (limit: number): void => {
+            fail(new FetchError('TOO_LARGE', `response exceeded ${limit} bytes`));
+            req.destroy();
+          };
           res.on('data', (chunk: Buffer) => {
             wireBytes += chunk.length;
+            if (!settled && wireBytes > maxWireBytes) tooLarge(maxWireBytes);
           });
 
           const status = res.statusCode ?? 0;
@@ -221,6 +260,7 @@ export class NodeHttpClient implements HttpClient {
           // 304 carries no body by definition. Don't wait on a decompressor
           // that will never receive bytes.
           if (status === 304) {
+            res.on('error', (err: Error) => fail(new FetchError('NETWORK', err.message)));
             res.resume();
             res.on('end', () => succeed({ status, headers, body: '', wireBytes }));
             return;
@@ -229,21 +269,18 @@ export class NodeHttpClient implements HttpClient {
           const body = decompress(res, res.headers['content-encoding']);
           const chunks: Buffer[] = [];
           let total = 0;
-          let aborted = false;
 
           body.on('data', (chunk: Buffer) => {
-            if (aborted) return;
+            if (settled) return;
             total += chunk.length;
-            if (total > MAX_RESPONSE_BYTES) {
-              aborted = true;
-              req.destroy();
-              fail(new FetchError('TOO_LARGE', `response exceeded ${MAX_RESPONSE_BYTES} bytes`));
+            if (total > maxResponseBytes) {
+              tooLarge(maxResponseBytes);
               return;
             }
             chunks.push(chunk);
           });
           body.on('end', () => {
-            if (aborted) return;
+            if (settled) return;
             succeed({
               status,
               headers,
@@ -251,23 +288,22 @@ export class NodeHttpClient implements HttpClient {
               wireBytes,
             });
           });
-          body.on('error', (err: Error) => {
-            if (aborted) return;
-            fail(new FetchError('NETWORK', err.message));
-          });
+          body.on('error', (err: Error) => fail(new FetchError('NETWORK', err.message)));
+          if (body !== res) res.on('error', (err: Error) => body.destroy(err));
         }
       );
 
       req.setTimeout(options.timeoutMs ?? DEFAULT_TIMEOUT_MS, () => {
         req.destroy();
-        fail(new FetchError('TIMEOUT', `timed out after ${options.timeoutMs ?? DEFAULT_TIMEOUT_MS}ms`));
+        fail(new FetchError('TIMEOUT', `timed out after ${options.timeoutMs ?? DEFAULT_TIMEOUT_MS}ms`, undefined, registryHost(url), 'network'));
       });
 
-      req.on('error', (err: Error) => {
+      req.on('error', (err: NodeJS.ErrnoException) => {
+        const reason = CERTIFICATE_ERRORS.has(err.code ?? '') ? 'certificate' : err.code === 'ECONNREFUSED' ? 'refused' : 'network';
         fail(
           signal?.aborted === true
             ? new FetchError('CANCELLED', 'aborted')
-            : new FetchError('NETWORK', err.message)
+            : new FetchError('NETWORK', err.message, undefined, registryHost(url), reason)
         );
       });
 
@@ -310,11 +346,6 @@ export function errorForStatus(status: number, url: string): FetchError {
  */
 export function registryErrorForStatus(status: number, url: string): FetchError {
   if (status !== 401 && status !== 403) return errorForStatus(status, url);
-  let host = 'registry';
-  try {
-    host = new URL(url).host || host;
-  } catch {
-    // Keep the neutral fallback. The raw URL is never echoed.
-  }
+  const host = registryHost(url) ?? 'registry';
   return new FetchError('REGISTRY_AUTH_REQUIRED', `registry sign-in required (${status}): ${host}`, status, host);
 }

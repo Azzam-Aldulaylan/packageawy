@@ -5,13 +5,14 @@ import path from 'node:path';
 import { makeCoordinator, makeProject, MANIFEST, lockfile } from './helpers/removal-project.mjs';
 import { resolvedTarget } from './helpers/mutation-target.mjs';
 import { withoutFsync } from './helpers/without-fsync.mjs';
-import { manualReinstallNote } from '../out/host/manualReinstallCopy.js';
 import { panel } from './helpers/dashboard-startup.mjs';
 import { choices } from './helpers/recovery.mjs';
 
 withoutFsync();
 
-const summary = 'package.json changed while the fix was installing. Your edit was kept and the fix was not rolled back.';
+const summary = (installStatus, manager) => installStatus === 'succeeded'
+  ? `package.json changed during the install. The lockfile may no longer match your dependency files. The backup was kept. Review the current files, then run ${manager} install from the workspace root.`
+  : 'The install failed. package.json changed during the install. Select Start recovery on the dashboard to review the saved dependency files. The backup was kept.';
 const pnpmLock = 'lockfileVersion: \'9.0\'\nimporters:\n  .:\n    dependencies:\n      react:\n        specifier: ^18.0.0\n        version: 18.2.0\n';
 
 for (const packageManager of ['npm', 'pnpm']) {
@@ -84,8 +85,11 @@ for (const packageManager of ['npm', 'pnpm']) {
       assert.ok(result, JSON.stringify(f.messages));
       assert.equal(result.outcome, 'recovery-required');
       assert.equal(result.rollback, 'conflict');
-      assert.equal(result.verification, installStatus === 'succeeded' ? 'failed' : 'not-run');
-      assert.equal(result.message, `${summary} ${manualReinstallNote(packageManager)}`);
+      assert.equal(result.verification, 'not-run');
+      const changedFiles = ['package.json', path.basename(project.lockfilePath)].sort().join(', ');
+      assert.equal(result.message, summary(installStatus, packageManager).replace('package.json changed', `${changedFiles} changed`));
+      assert.equal(result.reason, 'install-inputs-changed');
+      assert.equal(result.undoId, undefined);
       assert.deepEqual(f.prompts, []);
       assert.equal(loadsAfterInstall, 0, 'raw byte comparison and the early conflict must precede project parsing');
       const held = f.coordinator.reservation.held;
@@ -146,7 +150,7 @@ for (const installStatus of ['succeeded', 'failed']) {
     const result = s.posted.findLast(m => m.status === 'remediation-apply-result')?.result;
     assert.equal(result?.outcome, 'recovery-required', JSON.stringify(s.posted.slice(start)));
     assert.equal(result.rollback, 'conflict');
-    assert.equal(result.message, `${summary} ${manualReinstallNote('npm')}`);
+    assert.equal(result.message, summary(installStatus, 'npm'));
     assert.equal(coordinator.reservation.held.state, 'retained');
     assert.equal(s.current.controller, controller);
     assert.equal(controller.isEligible(), false);

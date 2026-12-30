@@ -10,4 +10,6 @@
 export interface KeyValueStore {
   get(key: string): unknown;
   update(key: string, value: unknown): PromiseLike<void>;
+  readLatest?(key: string): Promise<unknown>;
+  updateLatest?(key: string, change: (current: unknown) => unknown): Promise<unknown>;
 }

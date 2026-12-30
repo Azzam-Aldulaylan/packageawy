@@ -1,5 +1,5 @@
-import { FetchError } from './http.js';
-import type { HttpClient } from './http.js';
+import { FetchError, getAtDispatch } from './http.js';
+import type { HttpClient, HttpRequestOptions, HttpResponse } from './http.js';
 import { DEFAULT_CONCURRENCY } from './pool.js';
 import { runtimeFailureLine } from '../diagnostics.js';
 import { fireAndForget } from '../fireAndForget.js';
@@ -31,51 +31,55 @@ export function limitMetadataRequests(client: HttpClient, limit = DEFAULT_CONCUR
     };
   };
 
-  return {
-    get(url, options) {
-      return new Promise((resolve, reject) => {
-        const signal = options?.signal;
-        const cancelled = (): void => {
-          queue.delete(start);
-          unsubscribe();
-          reject(new FetchError('CANCELLED', 'aborted before metadata request started'));
-        };
-        let unsubscribe = (): void => {};
-        const start = (): void => {
-          queue.delete(start);
-          unsubscribe();
-          if (signal?.aborted === true) {
-            cancelled();
-            return;
-          }
-          active += 1;
-          // The request settles through resolve or reject. Only starting the
-          // next queued request in `finally` can still throw. This module has
-          // no host log, so that lands on the console with a safe line.
-          fireAndForget((async () => {
-            try {
-              resolve(await client.get(url, options));
-            } catch (cause) {
-              reject(cause);
-            } finally {
-              active -= 1;
-              const next = queue.values().next().value;
-              next?.();
-            }
-          })(), (error) => {
-            console.error(`Packageawy ${runtimeFailureLine('request-limiter', error)}`);
-          });
-        };
+  const get = (url: string, options?: HttpRequestOptions, onDispatch?: () => void): Promise<HttpResponse> => {
+    return new Promise((resolve, reject) => {
+      const signal = options?.signal;
+      const cancelled = (): void => {
+        queue.delete(start);
+        unsubscribe();
+        reject(new FetchError('CANCELLED', 'aborted before metadata request started'));
+      };
+      let unsubscribe = (): void => {};
+      const start = (): void => {
+        queue.delete(start);
+        unsubscribe();
         if (signal?.aborted === true) {
           cancelled();
-        } else if (active < capacity) {
-          start();
-        } else {
-          queue.add(start);
-          unsubscribe = onAbort(signal, cancelled);
+          return;
         }
-      });
-    },
+        active += 1;
+        // The request settles through resolve or reject. Only starting the
+        // next queued request in `finally` can still throw. This module has
+        // no host log, so that lands on the console with a safe line.
+        fireAndForget((async () => {
+          try {
+            resolve(await (onDispatch === undefined
+              ? client.get(url, options)
+              : getAtDispatch(client, url, options, onDispatch)));
+          } catch (cause) {
+            reject(cause);
+          } finally {
+            active -= 1;
+            const next = queue.values().next().value;
+            next?.();
+          }
+        })(), (error) => {
+          console.error(`Packageawy ${runtimeFailureLine('request-limiter', error)}`);
+        });
+      };
+      if (signal?.aborted === true) {
+        cancelled();
+      } else if (active < capacity) {
+        start();
+      } else {
+        queue.add(start);
+        unsubscribe = onAbort(signal, cancelled);
+      }
+    });
+  };
+  return {
+    get,
+    getAtDispatch: get,
     post: (url, body, options) => client.post(url, body, options),
   };
 }

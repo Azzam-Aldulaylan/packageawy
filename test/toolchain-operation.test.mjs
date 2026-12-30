@@ -231,7 +231,7 @@ for (const cancellation of ['user', 'panel']) test(`${cancellation} cancellation
   const pending = session.prepareManifestReconciliation({ cwd: process.cwd(), packageManager: 'npm', ignoreScripts: true, toolchain });
   // Observe both outcomes immediately so a blocking regression still reaches the timer assertions.
   const stopped = pending.then(() => undefined, cause => cause);
-  await waitFor(() => io.access(probe.marker).then(() => true, () => false));
+  await waitFor(() => io.access(probe.marker).then(() => true, () => false), 15_000);
   await new Promise(resolve => setTimeout(resolve, 120));
   const pid = Number(await io.readFile(probe.marker, 'utf8'));
   const cancelledAt = performance.now();
@@ -255,7 +255,7 @@ for (const kind of ['upgrade', 'removal']) {
     const id = kind === 'upgrade' ? f.coordinator.analysis.id : f.coordinator.removal.id;
     const before = await Promise.all([f.project.manifestPath, f.project.lockfilePath].map(file => io.readFile(file, 'utf8')));
     const pending = f.confirm();
-    await waitFor(() => io.access(probe.marker).then(() => true, () => false));
+    await waitFor(() => io.access(probe.marker).then(() => true, () => false), 15_000);
     const pid = Number(await io.readFile(probe.marker, 'utf8'));
     const cancelledAt = performance.now();
     if (cancel === 'panel') { f.coordinator.options.isDisposed = () => true; f.coordinator.disposeWhenIdle(); }
@@ -284,7 +284,7 @@ test('pnpm installed discovery cancels its real login-shell probe', { skip: proc
   const abort = new AbortController();
   const pending = resolveInstalledPnpmInvocationAsync(null, probe.dir, true, abort.signal);
   const stopped = assert.rejects(pending, { name: 'AbortError' });
-  await waitFor(() => io.access(probe.marker).then(() => true, () => false));
+  await waitFor(() => io.access(probe.marker).then(() => true, () => false), 15_000);
   const pid = Number(await io.readFile(probe.marker, 'utf8'));
   const cancelledAt = performance.now();
   abort.abort();

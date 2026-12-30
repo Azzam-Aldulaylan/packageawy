@@ -290,6 +290,48 @@ function start(view, bulk) {
   return view.sent.filter(message => message.type === (bulk ? 'bulk-upgrade' : 'upgrade')).at(-1).requestId;
 }
 const reviewProps = (view, bulk) => bulk ? view.find('UpgradeAnalysisModal')?.props : view.find('ManageDependencyModal')?.props.upgrade;
+
+for (const bulk of [false, true]) test(`${bulk ? 'Bulk' : 'Single'} confirmation keeps the review through refresh and resets after a source rejection`, t => {
+  const view = appHarness(t);
+  const requestId = start(view, bulk);
+  const value = analysis();
+  value.projectCompatibility.identity.requestId = requestId;
+  view.event({ status: 'upgrade-analysis', requestId, analysis: value });
+  reviewProps(view, bulk).onConfirm();
+  view.render();
+  assert.equal(reviewProps(view, bulk).busy, true);
+  const first = view.sent.findLast(message => message.type === 'confirm-upgrade');
+  const retry = { status: 'upgrade-confirm-retry', analysisId: value.analysisId, package: row.name, rejectionStage: 'eligibility',
+    error: { code: 'PROJECT_REFRESHING', message: 'Project data is refreshing. Try again when it finishes.' } };
+  assert.ok(isHostToWebviewMessage(retry));
+  assert.equal(isHostToWebviewMessage({ ...retry, analysisId: '' }), false);
+  assert.equal(isHostToWebviewMessage({ ...retry, error: { ...retry.error, code: 'STALE_SOURCE' } }), false);
+  view.event({ ...retry, analysisId: 'another-review' });
+  assert.equal(reviewProps(view, bulk).busy, true);
+  view.event(retry);
+  assert.equal(reviewProps(view, bulk).busy, false);
+  assert.equal(reviewProps(view, bulk).error, retry.error.message);
+  const ready = snapshot();
+  view.event({ ...ready, status: 'stale' });
+  view.event({ ...ready, data: { ...ready.data, generatedAt: 'after refresh' } });
+  assert.equal(reviewProps(view, bulk).analysis.analysisId, value.analysisId);
+  assert.equal(reviewProps(view, bulk).error, retry.error.message);
+  const html = render(bulk ? UpgradeAnalysisModal : UpgradeReviewPanel,
+    { ...(bulk ? common : panelProps), ...reviewProps(view, bulk), now });
+  const dom = new JSDOM(html);
+  t.after(() => dom.window.close());
+  assert.equal(dom.window.document.querySelector('.banner__action'), null);
+  assert.equal(dom.window.document.querySelector('button.button--upgrade').disabled, false);
+  reviewProps(view, bulk).onConfirm();
+  view.render();
+  const second = view.sent.findLast(message => message.type === 'confirm-upgrade');
+  assert.equal(second.analysisId, first.analysisId);
+  assert.notEqual(second.request.id, first.request.id);
+  view.event({ status: 'upgrade-error', analysisId: value.analysisId, package: row.name, rejectionStage: 'source',
+    error: { code: 'STALE_SOURCE', message: 'Project dependency files changed. Refresh and try again.' } });
+  assert.equal(reviewProps(view, bulk)?.analysis ?? null, null);
+});
+
 for (const bulk of [false, true]) test(`${bulk ? 'bulk' : 'single'} App waits for final, ignores stale messages, retries fatal error and cancels safely`, t => {
   const view = appHarness(t);
   const requestId = start(view, bulk);
@@ -581,7 +623,7 @@ for (const windows of [false, true]) for (const bulk of [false, true]) for (cons
       const rendered = new JSDOM(html);
       try {
         const buttons = [...rendered.window.document.querySelectorAll('button')];
-        for (const label of ['Retry', bulk ? 'Cancel' : 'Close review', coordinated ? 'Use coordinated upgrade' : `Upgrade to ${row.upgradeTo}`]) {
+        for (const label of ['Retry', bulk ? 'Cancel' : 'Close review', coordinated ? 'Upgrade 2 dependencies' : `Upgrade to ${row.upgradeTo}`]) {
           const button = buttons.find(candidate => candidate.textContent.trim() === label);
           assert.ok(button, `${label} is available`);
           assert.equal(button.disabled, false, `${label} is enabled`);
@@ -638,6 +680,40 @@ async function reviewDom(t) {
     }
   });
   return { container, document: dom.window.document, render: element => act(() => root.render(element)) };
+}
+
+for (const [name, Component, props] of [['single', UpgradeReviewPanel, panelProps], ['bulk', UpgradeAnalysisModal, common]]) {
+  test(`${name} refreshing message keeps the coordinated confirmation and security consent`, async t => {
+    const dom = await reviewDom(t);
+    const value = analysis({
+      compatibility: { status: 'conflict', completeness: 'complete', findings: [major] },
+      smartPlan: { changes: [
+        { packageName: row.name, currentVersion: row.current, targetVersion: row.upgradeTo },
+        { packageName: 'beta', currentVersion: '1.0.0', targetVersion: '2.0.0' },
+      ], reasonFindingIds: [] },
+    });
+    value.security = { ...value.security, status: 'unknown',
+      introduced: [{ advisory: { id: 'known', title: 'Known issue', severity: 'high' }, flaggedPackage: row.name, path: [row.name] }] };
+    const applied = [];
+    const show = (extra = {}) => dom.render(createElement(Component, { ...props, ...extra, analysis: value,
+      onUseSmartPlan: acknowledged => applied.push(acknowledged),
+      onConfirm: () => assert.fail('The review calls for a coordinated upgrade'),
+      onRefresh: () => assert.fail('The review should stay open'),
+    }));
+    await show();
+    const confirm = () => dom.container.querySelector('button.button--upgrade');
+    assert.equal(confirm().disabled, true);
+    await act(() => dom.container.querySelector('.upgrade-security-acknowledgement input').click());
+    assert.equal(confirm().disabled, false);
+    await show({ busy: true });
+    await show({ error: 'Project data is refreshing. Try again when it finishes.', confirmRefreshing: true });
+    assert.match(dom.container.textContent, /Project data is refreshing/);
+    assert.equal(dom.container.querySelector('.banner__action'), null);
+    assert.equal(dom.container.querySelector('.upgrade-security-acknowledgement input').checked, true);
+    assert.equal(confirm().disabled, false);
+    await act(() => confirm().click());
+    assert.deepEqual(applied, [true]);
+  });
 }
 
 for (const [name, Component, props, footer] of [
@@ -850,14 +926,17 @@ for (const [name, Component, props] of [['single', UpgradeReviewPanel, panelProp
       assert.match(paused, /aria-busy="false"/);
     }
   });
-  test(`${name} coordinated apply labels the complete plan without rendering steps`, () => {
-    const value = analysis({ smartPlan: { changes: [
-      { packageName: 'alpha', currentVersion: '6.2.0', targetVersion: '7.1.0', classification: 'prod' },
-      { packageName: 'peer', currentVersion: '1.0.0', targetVersion: '2.0.0', classification: 'prod' },
-    ], reasonFindingIds: [] } });
+  test(`${name} coordinated apply announces the complete plan`, () => {
+    const value = analysis({
+      compatibility: { status: 'conflict', completeness: 'complete', findings: [] },
+      smartPlan: { changes: [
+        { packageName: 'alpha', currentVersion: '6.2.0', targetVersion: '7.1.0' },
+        { packageName: 'peer', currentVersion: '1.0.0', targetVersion: '2.0.0' },
+      ], reasonFindingIds: [] },
+    });
     const html = render(Component, { ...props, analysis: value, busy: true });
-    assert.match(html, /Upgrading 2 dependencies\.\.\./);
-    assert.doesNotMatch(html, /verification-steps|coordinated-plan__reasons/);
+    assert.match(html, /id="change-running-heading"[^>]*>Upgrading 2 dependencies\.\.\.<\/h3>/);
+    assert.match(html, /role="status" aria-live="polite" aria-atomic="true">Upgrading 2 dependencies\.\.\.<\/span>/);
   });
 }
 
@@ -1005,6 +1084,31 @@ test('dependency findings keep reading order, aligned edges and group spacing at
   }
 });
 
+
+for (const entry of ['overview action', 'review tab']) test(`Manage ${entry} shows the workspace instruction without starting upgrade analysis`, async t => {
+  const view = appHarness(t);
+  const message = snapshot();
+  message.data.workspaceRootOutsideFolder = 'npm';
+  view.event(message);
+  view.find('Dashboard').props.onOpenManage(row.name); view.render();
+  const dom = await reviewDom(t);
+  const draw = async () => {
+    const props = view.find('ManageDependencyModal').props;
+    await dom.render(createElement(ManageDependencyModal, { ...props, upgrade: { ...props.upgrade, targetState: { phase: 'idle' } } }));
+  };
+  await draw();
+  const action = entry === 'overview action'
+    ? [...dom.container.querySelectorAll('button')].find(button => button.textContent.trim() === 'Review upgrade')
+    : dom.document.getElementById('manage-tab-upgrade');
+  assert.ok(action);
+  await act(() => action.click()); view.render();
+  await draw();
+  assert.equal(dom.container.querySelector('.review-panel__empty-status')?.textContent,
+    'Open the workspace root to check installed versions and which changes are available.');
+  assert.equal(dom.container.querySelector('.analysis-loading'), null);
+  assert.doesNotMatch(dom.container.textContent, /Analyze upgrade/);
+  assert.equal(view.sent.filter(message => message.type === 'upgrade').length, 0);
+});
 
 for (const entry of ['overview action', 'review tab']) test(`Manage ${entry} starts upgrade analysis and visibly waits for its final summary`, async t => {
   const view = appHarness(t);

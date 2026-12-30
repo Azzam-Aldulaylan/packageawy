@@ -40,7 +40,7 @@ test('the audited modules cannot acquire an unclassified catch', () => {
     assert.equal(handlers.get(row.id)?.func, row.func, `${row.id} moved. Re-audit its operation and classification.`);
   }
   // The coordinator also has read-only analysis handlers outside rollback reachability.
-  const excluded = new Set(['handleLoadUpgradeTargets', 'loadUpgradeTargetsFor', 'handleAnalyzeUpgradeRequests', 'checkOpenAnalysisFreshness', 'analyzeBulkRemove', 'analyzeRemediation', 'prepareRemediationWork', 'constructor', 'findFiles', 'watchFiles', 'watchGitHead', 'showQuickPick', 'openSettings', 'settleFailedLoad', 'changeProject', 'openManifest', 'startStartup', 'createController', 'reconcileAfterGitHeadChange', 'reloadAfterFileChange']);
+  const excluded = new Set(['handleLoadUpgradeTargets', 'loadUpgradeTargetsFor', 'handleAnalyzeUpgradeRequests', 'checkOpenAnalysisFreshness', 'analyzeBulkRemove', 'analyzeRemediation', 'prepareRemediationWork', 'constructor', 'findFiles', 'watchFiles', 'registerFiles', 'watchGitHead', 'showQuickPick', 'openSettings', 'settleFailedLoad', 'changeProject', 'openManifest', 'startStartup', 'createController', 'reconcileAfterGitHeadChange', 'reloadAfterFileChange']);
   for (const [id, handler] of handlers) {
     if (catchTable.some(row => row.id === id)) continue;
     // Check exclusion by ancestry text because TypeScript SyntaxKind numbers can change.

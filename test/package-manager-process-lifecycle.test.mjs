@@ -9,6 +9,10 @@ import path from 'node:path';
 import { NodePackageManagerProcessRunner } from '../out/host/packageManagerProcessRunner.js';
 
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+const readPid = async file => {
+  const text = await readFile(file, 'utf8');
+  return /^[1-9]\d*$/.test(text) ? Number(text) : undefined;
+};
 const bundle = await build({ entryPoints: ['src/host/packageManagerProcessRunner.ts'], bundle: true, write: false,
   platform: 'node', format: 'esm', define: { 'process.platform': '"win32"' }, plugins: [{ name: 'windows-lifecycle', setup(plugin) {
     plugin.onResolve({ filter: /^node:child_process$/ }, () => ({ path: 'spawn', namespace: 'fake' }));
@@ -123,8 +127,10 @@ test('POSIX timeout kills the process group after an exited leader leaves a desc
   const deadline = Date.now() + 1200;
   while (Date.now() < deadline) {
     try {
-      leaderPid = Number(await readFile(path.join(directory, 'leader'), 'utf8'));
-      descendantPid = Number(await readFile(path.join(directory, 'descendant'), 'utf8'));
+      // A pid file can be read after it is created and before its pid is written.
+      leaderPid = await readPid(path.join(directory, 'leader'));
+      descendantPid = await readPid(path.join(directory, 'descendant'));
+      if (!leaderPid || !descendantPid) { await pause(5); continue; }
       try { process.kill(leaderPid, 0); } catch (error) { if (error.code === 'ESRCH') break; throw error; }
     } catch (error) { if (error.code !== 'ENOENT') throw error; }
     await pause(5);

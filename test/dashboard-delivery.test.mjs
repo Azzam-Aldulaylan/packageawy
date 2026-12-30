@@ -155,6 +155,7 @@ test('a new ready presents current controller state after a failed delivery', as
   s.current.channel.postMessage = message => { post(message); return false; };
   await s.ready();
   await s.current.openManifest(path.join(s.root, 'b/package.json'));
+  await s.current.observation.whenSettled();
   const start = s.posted.length;
   s.current.channel.postMessage = message => { post(message); return true; };
   await s.ready(); await settle();

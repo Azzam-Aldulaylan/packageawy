@@ -1,4 +1,6 @@
 import { isExpectedFsError, isFsError } from './expectedFsError.js';
+import { observeProjectInput, observeLockfileSearch, recordProjectInputs } from './projectInputDependencies.js';
+import type { ProjectInputReason } from './projectInputDependencies.js';
 /**
  * Finds the project(s) the dashboard can render, using the platform's
  * workspace search rather than a recursive filesystem walk.
@@ -17,16 +19,17 @@ import { isExpectedFsError, isFsError } from './expectedFsError.js';
  * has no opinion on selection, only discovery and loading.
  */
 
-import { readFile } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import * as path from 'node:path';
+import { parse as parseIni } from 'ini';
 
-import { resolvePeerResolutionPolicy, resolveRegistry } from '../core/registry/npmrc.js';
-import type { PeerResolutionPolicy } from '../core/registry/npmrc.js';
+import { resolvePeerResolutionPolicy, resolveRegistry, type PeerResolutionPolicy, type ResolveOptions } from '../core/registry/npmrc.js';
 import { parseManifest } from '../core/manifest/parse.js';
 import type { PerformanceRecorder } from '../core/performance/measurement.js';
 import { NOOP_PERFORMANCE_RECORDER } from '../core/performance/measurement.js';
 import type { PackageManagerKind, ResolvedRegistry } from '../core/types.js';
+import { isRecord } from '../core/validation.js';
 import type { DiscoveredProjectCandidate, ProjectCandidateSource } from '../core/workspace/scan.js';
 import {
   DEFAULT_EXCLUDED_DIRS,
@@ -36,6 +39,7 @@ import {
   discoverProjectCandidates,
   dirOf,
   nearestLockfileDir,
+  lockfileWatchDirs,
   otherPackageManagerForLockfiles,
   packageManagerForLockfile,
   PNPM_LOCK,
@@ -80,6 +84,7 @@ export interface ResolvedProject {
   importerId: string;
   /** Set when the project is managed by Yarn, Bun, or an unrecognized package manager: shown read-only. */
   otherPackageManager?: OtherPackageManager | null;
+  omitLockfileInstallHint?: true;
   /**
    * The directory and exact lockfile a dependency change writes, or why
    * changes are refused. Every mutation path reads this, never `lockfilePath`.
@@ -97,15 +102,18 @@ export interface DiscoveredProject extends DiscoveredProjectCandidate {
 }
 
 const EXCLUDE_GLOB = `**/{${DEFAULT_EXCLUDED_DIRS.join(',')}}/**`;
-const LOCKFILE_GLOB = `**/{${PACKAGE_LOCK},${SHRINKWRAP},${PNPM_LOCK},${YARN_LOCK},${BUN_LOCK},${BUN_LOCKB}}`;
 
-async function readIfExists(absolutePath: string, strict = false): Promise<string | undefined> {
+async function readIfExists(absolutePath: string, strict = false, reason: ProjectInputReason = 'registry'): Promise<string | undefined> {
   try {
-    return await readFile(absolutePath, 'utf8');
+    return await observeProjectInput(absolutePath, reason, 'read', () => readFile(absolutePath, 'utf8'));
   } catch (cause) {
     if (!(strict ? isExpectedFsError(cause, 'read') : isFsError(cause))) throw cause;
     return undefined;
   }
+}
+
+async function hasNoPnpmWorkspaceFile(root: string): Promise<boolean> {
+  return await readIfExists(path.join(root, 'pnpm-workspace.yaml'), false, 'membership') === undefined;
 }
 
 /**
@@ -129,12 +137,19 @@ function relativeToFolder(folder: WorkspaceFolder, absolutePath: string): string
  * up via nearestLockfileDir rather than a lookup at `dir`.
  */
 async function findLockfile(
-  platform: HostPlatform,
   folder: WorkspaceFolder,
   projectDir: string,
   preferredPackageManager: PackageManagerKind
 ): Promise<{ lockfile: { dir: string; name: string } | null; other: 'yarn' | 'bun' | null }> {
-  const files = await platform.findFiles({ folder, dir: '', include: LOCKFILE_GLOB, exclude: EXCLUDE_GLOB });
+  const candidates = lockfileWatchDirs(projectDir).flatMap(dir =>
+    [PACKAGE_LOCK, SHRINKWRAP, PNPM_LOCK, YARN_LOCK, BUN_LOCK, BUN_LOCKB].map(name => path.join(folder.path, dir, name)));
+  const files = await observeLockfileSearch(candidates, async () => {
+    const present = await Promise.all(candidates.map(async file => {
+      try { return (await stat(file)).isFile(); }
+      catch (cause) { if (!isExpectedFsError(cause, 'missingPath')) throw cause; return false; }
+    }));
+    return candidates.filter((_file, index) => present[index]);
+  });
 
   const namesByDir = new Map<string, string[]>();
   const allNamesByDir = new Map<string, string[]>();
@@ -171,6 +186,12 @@ async function resolveRegistryConfiguration(
   const configured = platform.getSetting<boolean>('registry.useProjectNpmrc', true);
   const allowProjectNpmrc = configured && platform.isWorkspaceTrusted();
 
+  const resolveOptions = await readNpmrcLayers(projectRoot, lockfileRoot, allowProjectNpmrc, strict);
+  const { registry } = resolveRegistry(resolveOptions);
+  return { registry, peerPolicy: resolvePeerResolutionPolicy(resolveOptions) };
+}
+
+async function readNpmrcLayers(projectRoot: string, lockfileRoot: string, allowProjectNpmrc: boolean, strict: boolean): Promise<ResolveOptions> {
   const projectNpmrc = allowProjectNpmrc
     ? await readIfExists(path.join(projectRoot, '.npmrc'), strict)
     : undefined;
@@ -182,14 +203,33 @@ async function resolveRegistryConfiguration(
       : undefined;
   const userNpmrc = await readIfExists(path.join(homedir(), '.npmrc'), strict);
 
-  const resolveOptions = {
+  return {
     allowProjectNpmrc,
     ...(projectNpmrc === undefined ? {} : { projectNpmrc }),
     ...(workspaceRootNpmrc === undefined ? {} : { workspaceRootNpmrc }),
     ...(userNpmrc === undefined ? {} : { userNpmrc }),
   };
-  const { registry } = resolveRegistry(resolveOptions);
-  return { registry, peerPolicy: resolvePeerResolutionPolicy(resolveOptions) };
+}
+
+export async function readInstallPeerPolicy(projectRoot: string, lockfileRoot: string, manager: 'npm' | 'pnpm'): Promise<{
+  legacy: boolean;
+  strict: boolean;
+  autoInstallPeers?: boolean;
+}> {
+  // npm uses the workspace root's .npmrc. pnpm also loads the member's .npmrc.
+  const configRoot = manager === 'npm' ? lockfileRoot : projectRoot;
+  const { projectNpmrc, workspaceRootNpmrc, userNpmrc } = await readNpmrcLayers(configRoot, lockfileRoot, true, true);
+  const layers = [projectNpmrc, workspaceRootNpmrc, userNpmrc]
+    .flatMap(text => text === undefined ? [] : [parseIni(text) as Record<string, unknown>]);
+  const enabled = (key: string, defaultValue = false): boolean => {
+    const value = layers.find(layer => Object.hasOwn(layer, key))?.[key];
+    return value === undefined ? defaultValue : value === true || value === '';
+  };
+  if (manager === 'pnpm') {
+    return { legacy: false, strict: enabled('strict-peer-dependencies'), autoInstallPeers: enabled('auto-install-peers', true) };
+  }
+  const legacy = enabled('legacy-peer-deps');
+  return { legacy, strict: !legacy && enabled('strict-peer-deps') };
 }
 
 /**
@@ -242,12 +282,27 @@ export async function loadProject(
   performance: PerformanceRecorder = NOOP_PERFORMANCE_RECORDER,
   /** Test seam. Production reads the real environment, home directory and Node installations. */
   environment?: MutationTargetEnvironment,
-  strict = false
+  strict = false,
+  /** Rollback rechecks the existing target even if the install removed the local lockfile. */
+  skipOutsidePnpmInference = false
+): Promise<ResolvedProject> {
+  return recordProjectInputs(() => readProject(platform, candidate, performance, environment, strict, skipOutsidePnpmInference));
+}
+
+async function readProject(
+  platform: HostPlatform,
+  candidate: DiscoveredProject,
+  performance: PerformanceRecorder = NOOP_PERFORMANCE_RECORDER,
+  /** Test seam. Production reads the real environment, home directory and Node installations. */
+  environment?: MutationTargetEnvironment,
+  strict = false,
+  skipOutsidePnpmInference = false
 ): Promise<ResolvedProject> {
   const base = candidate.folder.path;
   const root = candidate.dir === '' ? base : path.join(base, candidate.dir);
   const endManifestRead = performance.start('manifest read');
-  const manifestText = await readFile(path.join(base, candidate.manifestPath), 'utf8');
+  const manifestPath = path.join(base, candidate.manifestPath);
+  const manifestText = await observeProjectInput(manifestPath, 'manifest', 'read', () => readFile(manifestPath, 'utf8'));
   endManifestRead({ bytes: Buffer.byteLength(manifestText) });
   const endManifestParse = performance.start('manifest parse');
   const manifest = parseManifest(manifestText);
@@ -256,7 +311,6 @@ export async function loadProject(
 
   const endLockfileDiscovery = performance.start('lockfile discovery');
   const { lockfile, other: otherLockfileManager } = await findLockfile(
-    platform,
     candidate.folder,
     candidate.dir,
     preferredPackageManager
@@ -265,12 +319,17 @@ export async function loadProject(
   endLockfileDiscovery({ found: lockfile !== null });
   const packageManager =
     (lockfile === null ? null : packageManagerForLockfile(lockfile.name)) ?? preferredPackageManager;
+  const noManagerSignal = !skipOutsidePnpmInference && lockfile === null &&
+    manifest.packageManager === null && otherPackageManager === null;
+  const localManifest: unknown = noManagerSignal ? JSON.parse(manifestText) : null;
 
   const endTargetResolution = performance.start('mutation target resolution');
   const mutationTarget = await resolveMutationTarget({
     projectDir: root,
     folderPath: base,
     packageManager,
+    inferOutsidePnpmWorkspace: isRecord(localManifest) &&
+      !Object.hasOwn(localManifest, 'workspaces') && !Object.hasOwn(localManifest, 'packageManager'),
     throwOnUnexpectedError: strict,
     ...(environment === undefined ? {} : { environment }),
   });
@@ -291,10 +350,24 @@ export async function loadProject(
     lockfileRoot = target.root;
   }
   const endLockfileRead = performance.start('lockfile read');
-  const lockfileText = lockfilePath === null ? null : ((await readIfExists(lockfilePath)) ?? null);
+  const lockfileText = lockfilePath === null ? null : ((await readIfExists(lockfilePath, false, 'lockfile')) ?? null);
   endLockfileRead({ bytes: lockfileText === null ? 0 : Buffer.byteLength(lockfileText) });
   const importerRelative = path.relative(lockfileRoot, root).split(path.sep).join('/');
   const importerId = importerRelative === '' ? '.' : importerRelative;
+
+  const standalone = mutationTarget.ok ? !mutationTarget.target.workspaceMember : mutationTarget.standalone === true;
+  let omitLockfileInstallHint: true | undefined;
+  if (lockfilePath === null && standalone &&
+      manifest.dependencies.length === 0 && manifest.workspaces.length === 0 &&
+      otherPackageManager !== 'yarn' && otherPackageManager !== 'bun') {
+    const declarations: unknown = noManagerSignal ? localManifest : JSON.parse(manifestText);
+    if (isRecord(declarations) && ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'].every(field => {
+      const block = declarations[field];
+      return block === undefined || (isRecord(block) && Object.keys(block).length === 0);
+    }) && await hasNoPnpmWorkspaceFile(root)) {
+      omitLockfileInstallHint = true;
+    }
+  }
 
   const configuration = await resolveRegistryConfiguration(platform, root, lockfileRoot, strict);
   return {
@@ -310,6 +383,7 @@ export async function loadProject(
     lockfileRoot,
     importerId,
     otherPackageManager,
+    ...(omitLockfileInstallHint === true ? { omitLockfileInstallHint } : {}),
     mutationTarget,
   };
 }

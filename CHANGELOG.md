@@ -4,6 +4,73 @@ All notable changes to Packageawy are listed here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-28
+
+### Added
+
+- A **Known exploited** badge marks vulnerabilities on CISA's Known Exploited Vulnerabilities list, including those in nested dependencies. The details show when CISA added the entry, with a link to its catalog.
+- Offered versions, upgrade reviews and transitive fix reviews show when a version has a known exploited vulnerability.
+
+### Changed
+
+- The default order puts packages with a known exploited vulnerability first, then the rest by severity. Needs Attention includes them at every severity.
+- When a review finds that an upgrade adds a known exploited vulnerability, you confirm that you understand before continuing, at every severity.
+
+### Fixed
+
+- The fixed version shows for vulnerabilities in packages with very long version histories, such as Next.js, Prisma, Wrangler and Gatsby.
+- The upgrade list always includes the newest release of the major version you are on.
+- The fixed version follows GitHub's advisory, such as 4.18.1 for lodash 4.17.23.
+- When the dashboard refreshes during the final check of a Smart Cleanup, the check stops and you can analyze again.
+- In JetBrains IDEs, the final counts show after a Smart Cleanup and the dashboard stays in place.
+- Undo now explains that opening a backup pauses dependency changes, and how to continue if you leave without choosing.
+
+## [1.2.1] - 2026-12-25
+
+### Changed
+
+- The coordinated upgrade button says how many dependencies it changes.
+
+### Fixed
+
+- In JetBrains IDEs, Packageawy shows again when a dependency change finishes in the Run window, so you can see the result.
+- Manage stays visible in a narrow panel, and long package names wrap beside it.
+- In JetBrains IDEs, the toolbar Refresh works after you close the project list without choosing a project.
+- When a registry setting in `.npmrc` cannot be used, the dashboard names the setting and no longer looks up those package versions on public npm.
+- A comment after a registry address in `.npmrc` is no longer read as part of the address.
+
+## [1.2.0] - 2026-12-22
+
+### Added
+
+- The dashboard updates by itself when selected outside files change, including `~/.npmrc`, the `.npmrc` next to the lockfile, workspace `package.json` and `pnpm-workspace.yaml` files above the project, lockfiles between the project and the opened folder, and pnpmfiles. VS Code and JetBrains IDEs also pick up changes to linked `.npmrc` files, including on Windows.
+
+### Fixed
+
+- Refresh allows more time to choose a project without showing "Not available right now".
+- Refresh shows the project you picked, also when an earlier result arrives first.
+- In JetBrains IDEs, the dashboard catches edits made while it opens. If a file watching reply is lost, the dashboard can recover and let you change dependencies again.
+- An older registry response no longer replaces newer package version information.
+- The upgrade result stays visible while the dashboard refreshes. Change results clear when you restore from or delete their backup, or when it becomes unavailable.
+- After a completed rollback, the backup screen says your dependency files are restored and lets you review the saved files. Packageawy asks for confirmation before deleting the backup.
+- A workspace member opened on its own points you to the workspace root. In a pnpm workspace, Packageawy does not run npm in that member.
+- The dashboard names registries that use HTTP and explains that update checks require HTTPS.
+- In JetBrains IDEs, the install console shows package manager colors and prompts without raw escape codes.
+- Yarn and Bun projects no longer get advice to run npm install.
+- Registry errors appear when the dashboard first loads and explain certificate failures, refused connections, or other connection problems. When a project has TLS settings, certificate notices explain how update checks handle npm's `cafile` setting.
+- Registry names in dashboard notices include the port when it is not the default.
+- Change results say when no project checks are set up, instead of reading like a failed check.
+- The dashboard names files with invalid JSON or YAML. It points to Retry when project files are invalid, missing, or unreadable.
+- If project files, peer dependency settings, or the Git checkout change during an upgrade or fix install, Packageawy no longer reports it as done. The result explains what changed, including edits to a workspace member's `package.json`. Packageawy keeps the backup, does not offer Undo, and shows how to reinstall if the install finishes.
+- If that install stops or fails, the result points to recovery. It says `package.json` still contains the upgrade only when the file matches what the upgrade wrote.
+- If you confirm an upgrade during a refresh, the review stays open for another try only when the details it checks still match. If they change, start a fresh review.
+- Recovery names the operation when explaining what happens if you delete the backup.
+- A standalone project with no dependencies no longer shows a missing lockfile notice.
+- Incomplete recovery explains how to keep repaired files and gives reinstall advice when files were restored.
+- Transitive fix review shows `npm ci` or `pnpm install --frozen-lockfile` for the reviewed lockfile. It describes version changes in plain words and makes notices about unavailable fixes easier to read.
+- Removing a single dependency shows Apply dependency removal in the terminal title.
+- Excluded build output no longer restarts usage checks in large projects.
+
 ## [1.0.5] - 2026-12-10
 
 ### Changed
@@ -278,6 +345,9 @@ First public pre-release.
 - Rejects unresolved `${...}` values in project `.npmrc` registry settings and never stores auth tokens.
 - Re-reads the project right before every change and stops rollback if it sees dependency files changed.
 
+[1.3.0]: https://github.com/Azzam-Aldulaylan/packageawy/releases/tag/v1.3.0
+[1.2.1]: https://github.com/Azzam-Aldulaylan/packageawy/releases/tag/v1.2.1
+[1.2.0]: https://github.com/Azzam-Aldulaylan/packageawy/releases/tag/v1.2.0
 [1.0.5]: https://github.com/Azzam-Aldulaylan/packageawy/releases/tag/v1.0.5
 [1.0.4]: https://github.com/Azzam-Aldulaylan/packageawy/releases/tag/v1.0.4
 [1.0.3]: https://github.com/Azzam-Aldulaylan/packageawy/releases/tag/v1.0.3

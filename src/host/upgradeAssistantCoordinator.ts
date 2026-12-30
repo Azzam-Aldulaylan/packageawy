@@ -1,4 +1,4 @@
-import type { WebviewToHostMessage } from './webviewProtocol.js';
+import { UPGRADE_CONFIRM_REFRESHING, type WebviewToHostMessage } from './webviewProtocol.js';
 import { projectChecks, snapshotProjectScripts } from './projectChecks.js';
 import { describeRejection } from '../core/upgrade/validate.js';
 import { isExpectedFsError } from './expectedFsError.js';
@@ -48,6 +48,7 @@ import { analyzeCompatibility, CompatibilityCancelledError } from '../core/compa
 import type { CompatibilityStatus, UpgradeProposal } from '../core/compatibility/types.js';
 import { RegistryPackageMetadataProvider, registryForPackage } from '../core/compatibility/registryMetadataProvider.js';
 import { FetchError } from '../core/registry/http.js';
+import { BlockedRegistryError } from '../core/registry/npmrc.js';
 import {
   CHANGES_PAUSED_CODE,
   CHANGES_PAUSED_TEXT,
@@ -89,6 +90,7 @@ import { advisoriesByNameFromRows } from '../core/advisories/attribution.js';
 import { resolveRemediationRequest } from '../core/advisories/remediationRequest.js';
 import type { RemediationRequestRejection } from '../core/advisories/remediationRequest.js';
 import { auditUpgradeReview } from './upgradeReviewSecurity.js';
+import type { KevMatcher } from './dashboardKev.js';
 import { requiresSecurityAcknowledgement } from './upgradeSecuritySummary.js';
 import { resolveTrustedAttributedAdvisoryUrl } from '../core/advisories/resolve.js';
 import type { AdvisoryLookupRequest } from '../core/advisories/resolve.js';
@@ -98,11 +100,12 @@ import { ToolchainOperation } from './toolchainOperation.js';
 import { createNodeUpgradeTransactionFileAdapter } from './nodeUpgradeTransactionFiles.js';
 import { PNPM_NOT_FOUND_MESSAGE } from './pnpmResolver.js';
 import { materializeUpgradeSecurityGraph } from './upgradeSecurityGraph.js';
-import { readPnpmWorkspaceLayout } from './pnpmWorkspaceLayout.js';
+import { readInstallWorkspaceFingerprint, readPnpmWorkspaceLayout } from './pnpmWorkspaceLayout.js';
 import type { PnpmWorkspaceLayout } from './pnpmWorkspaceLayout.js';
+import { readGitHeadIdentity } from './gitHeadState.js';
 import type { HostPlatform, WorkspaceFolder } from './platform/hostPlatform.js';
 import type { DiscoveredProject, ResolvedProject } from './projectResolution.js';
-import { loadProject } from './projectResolution.js';
+import { loadProject, readInstallPeerPolicy } from './projectResolution.js';
 import { IsolatedResolverVerifier, NodeResolverProcessRunner } from './resolverVerifier.js';
 import { collectProjectCompatibilityEvidence, parseProjectManifestCompatibilityEvidence } from './projectCompatibility/projectEvidenceCollector.js';
 import { runProjectCompatibilityWorkflow } from './projectCompatibility/projectCompatibilityWorkflow.js';
@@ -127,6 +130,7 @@ import {
   describeRemovedPackages,
   describeRemoveTransactionOutcome,
   describeUpgradeTransactionOutcome,
+  installInputsChangedMessage,
 } from './upgradeAssistantOutcome.js';
 import { createRangePreservingInstall } from './rangePreservingInstall.js';
 import { UpgradeExecutionSession } from './upgradeRunner.js';
@@ -138,7 +142,7 @@ import type { RecoveryJournal } from './recovery/journal.js';
 import { OperationReservation, SourceGenerationGuard } from './operationReservation.js';
 import type { OwnerHandle, ReservationRefusal } from './operationReservation.js';
 import { runUpgradeTransaction } from './upgradeTransaction.js';
-import type { TransactionCompletion } from './upgradeTransaction.js';
+import type { InstallInputChange, TransactionCompletion } from './upgradeTransaction.js';
 import { hasProjectScripts, selectVerificationScripts, suggestVerificationScriptNames } from './verificationPolicy.js';
 import { applyVerificationOptIn } from './verificationOptIn.js';
 import type { VerificationOptInRequest } from './verificationOptIn.js';
@@ -147,6 +151,7 @@ import { smartCleanupProjectCapability } from './smartCleanupProjectCapability.j
 import { dependencyChangeRefusal, requireMutationTarget } from './packageManagerSupport.js';
 import { mutationTargetIdentity, resolveMutationTarget, targetFingerprintField } from './mutationTarget.js';
 import type { MutationTargetResolution } from './mutationTarget.js';
+import type { MutationTarget } from './mutationTarget.js';
 import { canonicalProjectRoot, projectMutationLocks, type ProjectMutationLocks } from './projectMutationLock.js';
 import { buildSmartCleanupCompletionReport } from './smartCleanupCompletionReport.js';
 import type {
@@ -239,8 +244,10 @@ export interface UpgradeAssistantCoordinatorOptions {
   sink: MessageSink;
   httpClient: HttpClient;
   etagStore: EtagStore;
+  captureKev?(enabled: boolean): KevMatcher | undefined;
   ensureController(strict?: boolean): Promise<DashboardController | undefined>;
   getSelectedProject(): DiscoveredProject | undefined;
+  gitHeadGeneration?(): number;
   getSmartCleanupDeprecationEvidence?(): {
     deprecatedPackages: readonly string[];
     installedVersions: Readonly<Record<string, string>>;
@@ -295,7 +302,7 @@ export interface UpgradeAssistantCoordinatorOptions {
   /** Test seam. Production shares one process-wide lock registry. */
   mutationLocks?: ProjectMutationLocks;
   /** Test seam. Production always uses the host-owned project loader. */
-  loadProject?: (candidate: DiscoveredProject, strict?: boolean) => Promise<ResolvedProject>;
+  loadProject?: (candidate: DiscoveredProject, strict?: boolean, skipOutsidePnpmInference?: boolean) => Promise<ResolvedProject>;
   /** Test seam. Production always uses the platform's cancellable progress. See defaultWithCompatibilityProgress. */
   withCompatibilityProgress?: <T>(title: string, run: (signal: AbortSignal) => Promise<T>) => Promise<T>;
   /** Test seam. Production always reads the real `packageawy` upgrade configuration (see defaultGetUpgradeConfiguration). */
@@ -376,7 +383,8 @@ export function versionListFetchFailure(
 ): { failure: VersionListFailure; fetchCode: string; error: ProtocolError } {
   const fetchCode = cause instanceof FetchError ? cause.code : 'UNKNOWN';
   const failure = versionListFailureFromFetch(fetchCode, registryUrl);
-  return { failure, fetchCode, error: { code: failure, message: versionListFailureText(failure, registryUrl) } };
+  const message = cause instanceof BlockedRegistryError ? cause.message : versionListFailureText(failure, registryUrl);
+  return { failure, fetchCode, error: { code: failure, message } };
 }
 
 /**
@@ -592,6 +600,7 @@ interface StoredRemediationPlan {
   packageName: string;
   snapshot: ResolvedProject;
   before: RemediationGraphSnapshot;
+  matchKev: KevMatcher | undefined;
   targetAdvisories: AttributedAdvisory[];
   proposedLockfileText: string;
   packageManagerVersion: string | null;
@@ -678,7 +687,7 @@ export class UpgradeAssistantCoordinator {
   private readonly reservation: OperationReservation;
   /** Advanced synchronously by host watcher/HEAD notifications. */
   private readonly sourceGeneration = new SourceGenerationGuard();
-  private readonly projectLoader: (candidate: DiscoveredProject, strict?: boolean) => Promise<ResolvedProject>;
+  private readonly projectLoader: NonNullable<UpgradeAssistantCoordinatorOptions['loadProject']>;
   private readonly withCompatibilityProgress: <T>(title: string, run: (signal: AbortSignal) => Promise<T>) => Promise<T>;
   private readonly getUpgradeConfiguration: () => { ignoreScripts: boolean; verificationScripts: unknown[] };
   private analysis: StoredAnalysis | undefined;
@@ -774,7 +783,8 @@ export class UpgradeAssistantCoordinator {
       log: (line) => options.platform.log?.(line),
       onUnknown: (handle) => this.showUnknown(handle),
     });
-    this.projectLoader = options.loadProject ?? ((candidate, strict = false) => loadProject(options.platform, candidate, undefined, undefined, strict));
+    this.projectLoader = options.loadProject ?? ((candidate, strict = false, skipOutsidePnpmInference = false) =>
+      loadProject(options.platform, candidate, undefined, undefined, strict, skipOutsidePnpmInference));
     this.withCompatibilityProgress = options.withCompatibilityProgress ??
       ((title, run) => defaultWithCompatibilityProgress(options.platform, title, run));
     this.getUpgradeConfiguration = options.getUpgradeConfiguration ??
@@ -1033,8 +1043,8 @@ export class UpgradeAssistantCoordinator {
 
   /**
    * For a transaction's `beforeRestore`, and before a reinstall that
-   * follows a restore: resolves the mutation target again and refuses when
-   * it is no longer the one the change captured. If the project cannot be
+   * follows a restore: checks the captured target without inferring pnpm from
+   * files the install may have removed. If the project cannot be
    * reloaded (an install can leave package.json unreadable), the target is
    * resolved from the filesystem alone so a restore is not blocked for that.
    */
@@ -1044,7 +1054,7 @@ export class UpgradeAssistantCoordinator {
     identity: string
   ): () => Promise<string | null> {
     return async () => {
-      const reloaded = await this.projectLoader(selected, true).catch((cause: unknown) => {
+      const reloaded = await this.projectLoader(selected, true, true).catch((cause: unknown) => {
         if (!isExpectedFsError(cause, 'read')) throw cause;
         return undefined;
       });
@@ -1119,12 +1129,54 @@ export class UpgradeAssistantCoordinator {
     try {
       const reconciled = await this.offerReinstall(handle.journal, analysisId);
       if (reconciled === 'unknown') { await handle.fail('The reinstall result was not observed.'); return { completion: 'unknown' }; }
+      handle.journal.data.recoveryReinstall = reconciled;
       // A known optional task failure does not change the completed file restore.
       return { completion, reinstall: reconciled };
     } catch {
       await handle.fail('The reinstall could not be settled.');
       return { completion: 'unknown' };
     }
+  }
+
+  private async captureInstallInputs(
+    project: ResolvedProject, target: MutationTarget, signal?: AbortSignal
+  ): Promise<() => Promise<InstallInputChange | undefined>> {
+    const generation = this.options.gitHeadGeneration?.();
+    const readInputs = (signal?: AbortSignal) => readInstallWorkspaceFingerprint(target, project.manifestText, signal);
+    const readPeerPolicy = () => readInstallPeerPolicy(project.root, target.root, target.packageManager);
+    const roots = [...new Set([project.root, target.root])];
+    const readHeads = () => Promise.all(roots.map(readGitHeadIdentity));
+    const [workspace, heads, peerPolicy] = await Promise.all([readInputs(signal), readHeads(), readPeerPolicy()]);
+    if (workspace !== undefined && [...workspace.files.values()].includes(null)) {
+      throw Object.assign(new Error('A workspace input changed while it was being read.'), { code: 'EIO' });
+    }
+    return async () => {
+      const [currentWorkspace, currentHeads, currentPeerPolicy] = await Promise.all([readInputs(), readHeads(), readPeerPolicy()]);
+      const workspaceChanged = workspace?.digest !== currentWorkspace?.digest;
+      const peerPolicyChanged = peerPolicy.legacy !== currentPeerPolicy.legacy || peerPolicy.strict !== currentPeerPolicy.strict ||
+        peerPolicy.autoInstallPeers !== currentPeerPolicy.autoInstallPeers;
+      let git: InstallInputChange['git'];
+      const changedHeads = heads.map((head, index) => {
+        const current = currentHeads[index] ?? null;
+        if (head === null || current === null) return head !== current;
+        if (head[0] === current[0] && head[1] === current[1] && head[2] === current[2]) return false;
+        if (head[0] === current[0] && head[1] !== current[1] &&
+            head[1].startsWith('refs/heads/') && current[1].startsWith('refs/heads/')) git = 'branch';
+        else if (git !== 'branch') {
+          const commit = head[2] === undefined ? head[1] : head[2];
+          const currentCommit = current[2] === undefined ? current[1] : current[2];
+          if (head[0] === current[0] && head[1] !== current[1] && commit !== null && commit === currentCommit) git ??= 'checkout';
+          else git = 'head';
+        }
+        return true;
+      });
+      if (!workspaceChanged && !peerPolicyChanged && !changedHeads.includes(true) && generation === this.options.gitHeadGeneration?.()) return undefined;
+      const paths = new Set([...(workspace?.files.keys() ?? []), ...(currentWorkspace?.files.keys() ?? [])]);
+      const changedPaths = workspaceChanged
+        ? [...paths].filter(file => workspace?.files.get(file) !== currentWorkspace?.files.get(file))
+        : [];
+      return { ...(git === undefined ? {} : { git }), ...(peerPolicyChanged ? { peerPolicy: true } : {}), paths: changedPaths.map(file => path.join(target.root, file)) };
+    };
   }
 
   /** A known result settles explicitly; unexpected exits use fail instead. */
@@ -1356,14 +1408,16 @@ export class UpgradeAssistantCoordinator {
       package: message.package,
       requestId: message.requestId,
     });
-    const registryUrl = registryForPackage(controller.upgradeSource.resolvedRegistry, row.name);
+    let registryUrl = '';
     let targets: Awaited<ReturnType<typeof loadUpgradeTargets>>;
     try {
+      const name = row.registryName ?? row.name;
+      registryUrl = registryForPackage(controller.upgradeSource.resolvedRegistry, name);
       targets = await loadUpgradeTargets(
         this.options.httpClient,
         this.options.etagStore,
         registryUrl,
-        row.name,
+        name,
         row.current,
         row.upgradeTo,
         signal,
@@ -1415,8 +1469,8 @@ export class UpgradeAssistantCoordinator {
         const published = await publishedUpgradeTargetsForRequest(
           this.options.httpClient,
           this.options.etagStore,
-          registryForPackage(source.resolvedRegistry, row.name),
-          row.name,
+          registryForPackage(source.resolvedRegistry, row.registryName ?? row.name),
+          row.registryName ?? row.name,
           row.current,
           row.upgradeTo,
           request.target
@@ -1444,8 +1498,8 @@ export class UpgradeAssistantCoordinator {
       (row, workerSignal) => fetchDistTags(
         this.options.httpClient,
         this.options.etagStore,
-        registryForPackage(source.resolvedRegistry, row.name),
-        row.name,
+        registryForPackage(source.resolvedRegistry, row.registryName ?? row.name),
+        row.registryName ?? row.name,
         workerSignal
       ),
       {
@@ -1502,6 +1556,7 @@ export class UpgradeAssistantCoordinator {
       return;
     }
     const mutationTarget = required.target;
+    const matchKev = this.options.captureKev?.(this.publicAdvisoryCheckEnabled(controller.root));
 
     let publishedTargetsByPackage: ReadonlyMap<string, ReadonlySet<string>> = new Map();
     let batch = controller.validateBulkUpgradeRequest(messages);
@@ -1801,6 +1856,7 @@ export class UpgradeAssistantCoordinator {
         const security = await auditUpgradeReview({
           before: graph, after: proposedSecurityGraph, proposal, client: this.options.httpClient,
           enabled: () => this.publicAdvisoryCheckEnabled(controller.root), signal: advisoryAbort.signal,
+          matchKev,
         });
         if (!analysisAbort.signal.aborted && !this.droppedByCancellation(eligibility.packageName)) {
           this.options.sink.postMessage({
@@ -1912,6 +1968,7 @@ export class UpgradeAssistantCoordinator {
           security = await auditUpgradeReview({
             before: graph, after: coordinatedGraph, proposal: smartPlanProposal, client: this.options.httpClient,
             enabled: () => this.publicAdvisoryCheckEnabled(controller.root), signal: advisoryAbort.signal,
+            matchKev,
           });
           if (!analysisAbort.signal.aborted && !this.droppedByCancellation(eligibility.packageName)) {
             this.options.sink.postMessage({
@@ -2005,6 +2062,7 @@ export class UpgradeAssistantCoordinator {
         security = await auditUpgradeReview({
           before: graph, after: currentGraph, proposal: currentProposal, client: this.options.httpClient,
           enabled: () => this.publicAdvisoryCheckEnabled(controller.root), signal: advisoryAbort.signal,
+          matchKev,
         });
         if (analysisAbort.signal.aborted || this.droppedByCancellation(eligibility.packageName)) return;
         if (securitySettings.generation === this.advisorySettingsGeneration &&
@@ -2697,6 +2755,7 @@ export class UpgradeAssistantCoordinator {
     // type checker without weakening the check itself.
     if (row.current === null) return;
     const currentVersion = row.current;
+    const matchKev = this.options.captureKev?.(true);
     this.activeRemediationPackage = row.name;
 
     this.options.sink.postMessage({ status: 'remediation-analyzing', package: row.name });
@@ -2739,7 +2798,9 @@ export class UpgradeAssistantCoordinator {
         manifestPath: 'package.json',
         lockfilePath: path.relative(prepared.project.root, prepared.project.lockfilePath!).split(path.sep).join('/'),
         plan,
-        afterGraph: prepared.after.graph,
+        before: prepared.before,
+        after: prepared.after,
+        matchKev: this.publicAdvisoryCheckEnabled(controller.root) ? matchKev : undefined,
         targetedPackages: new Set(eligibility.transitiveAdvisories.map((entry) => entry.flaggedPackage)),
         verification: buildUpgradeAnalysisVerification(
           verificationScripts.map((entry) => entry.scriptName),
@@ -2753,6 +2814,7 @@ export class UpgradeAssistantCoordinator {
         packageName: row.name,
         snapshot: prepared.project,
         before: prepared.before,
+        matchKev,
         targetAdvisories: [...eligibility.transitiveAdvisories],
         proposedLockfileText: prepared.materialized.lockfileText,
         packageManagerVersion: prepared.packageManagerVersion,
@@ -3042,6 +3104,7 @@ export class UpgradeAssistantCoordinator {
             outcome: 'cancelled',
             message: 'The transitive fix was cancelled before any dependency changes were applied.',
             verification: 'not-run',
+            ...(stored.verificationScripts.length === 0 ? { noProjectChecks: true } : {}),
             rollback: 'not-needed',
             resolvedAdvisories: [],
             remainingAdvisories: [...stored.presentation.resolvedAdvisories, ...stored.presentation.remainingAdvisories]
@@ -3088,11 +3151,13 @@ export class UpgradeAssistantCoordinator {
         allowlistedPaths: [manifestPath, lockfilePath],
         unchangedPaths: [manifestPath],
         files: transactionFiles,
+        captureInstallInputs: signal => this.captureInstallInputs(disk, diskTarget.target, signal),
         beforeRestore,
         fileStages: [{
           path: lockfilePath,
           expectedContents: Buffer.from(disk.lockfileText, 'utf8'),
           contents: Buffer.from(stored.proposedLockfileText, 'utf8'),
+          preserveDuringInstall: true,
         }],
         install: {
           execute: async () => {
@@ -3160,11 +3225,12 @@ export class UpgradeAssistantCoordinator {
                 npmAdvisories,
                 abort.signal
               );
+              const after = { graph, advisoriesByName, advisories: 'complete' } as const;
               finalPlan = createTransitiveRemediationPlan({
                 rootPackageName: stored.packageName,
                 targetAdvisories: stored.targetAdvisories,
                 before: stored.before,
-                after: { graph, advisoriesByName, advisories: 'complete' },
+                after,
                 manifestUnchanged: true,
               });
               finalPresentation = buildTransitiveRemediationPresentation({
@@ -3179,7 +3245,9 @@ export class UpgradeAssistantCoordinator {
                 manifestPath: 'package.json',
                 lockfilePath: path.relative(applied.root, lockfilePath).split(path.sep).join('/'),
                 plan: finalPlan,
-                afterGraph: graph,
+                before: stored.before,
+                after,
+                matchKev: this.publicAdvisoryCheckEnabled(applied.root) ? stored.matchKev : undefined,
                 targetedPackages: new Set(stored.targetAdvisories.map((entry) => entry.flaggedPackage)),
                 verification: stored.presentation.verification,
               });
@@ -3270,7 +3338,7 @@ export class UpgradeAssistantCoordinator {
           this.options.sink.postMessage({
             status: 'remediation-error',
             package: stored.packageName,
-            error: {
+            error: transaction.refusal ?? {
               code: transaction.reason.toUpperCase().replaceAll('-', '_'),
               message: 'The transitive fix could not start, so no dependency changes were applied.',
             },
@@ -3306,12 +3374,16 @@ export class UpgradeAssistantCoordinator {
       const manifestConflict = transaction.rollback.status === 'conflict' && transaction.rollback.files.some(
         file => file.path === manifestPath && file.status === 'conflict'
       );
+      const inputsChanged = transaction.reason === 'install-inputs-changed';
       const result: TransitiveRemediationApplyResult = {
         ...(transaction.completion === 'kept' && handle.journal !== undefined ? { undoId: handle.journal.owner.transactionId } : {}),
+        ...(stored.verificationScripts.length === 0 ? { noProjectChecks: true } : {}),
         checks: projectChecks(transaction, checkSnapshot, disk.packageManager),
         outcome,
-        message:
-          manifestConflict
+        ...(inputsChanged ? { reason: 'install-inputs-changed' } : {}),
+        message: inputsChanged
+          ? installInputsChangedMessage(transaction, disk.packageManager, diskTarget.target.root)
+          : manifestConflict
             ? `package.json changed while the fix was installing. Your edit was kept and the fix was not rolled back. ${manualReinstallNote(disk.packageManager)}`
             : outcome === 'verified'
               ? 'The transitive vulnerabilities were resolved without changing the direct dependency.'
@@ -3351,7 +3423,7 @@ export class UpgradeAssistantCoordinator {
         result,
       });
 
-      if (manifestConflict) {
+      if (inputsChanged || manifestConflict) {
         this.options.deferManifestConflictRefresh?.();
         return;
       }
@@ -3402,6 +3474,10 @@ export class UpgradeAssistantCoordinator {
   ): Promise<void> {
     const stored = this.analysis;
     const now = Date.now();
+    const packageName = stored?.eligibility.packageName ?? 'unknown';
+    const rejectConfirm = (rejectionStage: string, error: ProtocolError): void => {
+      this.options.sink.postMessage({ status: 'upgrade-error', analysisId, package: packageName, rejectionStage, error });
+    };
     const lookup = resolveAnalysisForExecution({
       stored:
         stored === undefined
@@ -3417,33 +3493,24 @@ export class UpgradeAssistantCoordinator {
       wantsSmartPlan,
     });
     if (!lookup.ok || stored === undefined) {
-      this.options.sink.postMessage({
-        status: 'upgrade-error', analysisId,
-        package: stored?.eligibility.packageName ?? 'unknown',
-        error: ANALYSIS_LOOKUP_ERRORS[lookup.ok ? 'STALE_ANALYSIS' : lookup.reason],
-      });
+      rejectConfirm('analysis', ANALYSIS_LOOKUP_ERRORS[lookup.ok ? 'STALE_ANALYSIS' : lookup.reason]);
       // The stored review holds no reservation, so an expired one is only dropped.
       if (stored !== undefined && now >= stored.expiresAt) this.analysis = undefined;
       return;
     }
     if (requiresSecurityAcknowledgement(stored.security) && optIn.securityAcknowledged !== true) {
-      this.options.sink.postMessage({
-        status: 'upgrade-error', analysisId, package: stored.eligibility.packageName,
-        error: { code: 'SECURITY_ACKNOWLEDGEMENT_REQUIRED',
-          message: 'Acknowledge the known vulnerabilities added by this upgrade before continuing.' },
+      rejectConfirm('security', {
+        code: 'SECURITY_ACKNOWLEDGEMENT_REQUIRED',
+        message: 'Acknowledge the known vulnerabilities added by this upgrade before continuing.',
       });
       return;
     }
     const handle = this.reserveMutation(stored.eligibility.packageName, 'upgrade-error', analysisId);
     if (handle === undefined) return;
     if (!handle.ok) {
-      this.options.sink.postMessage({
-        status: 'upgrade-error', analysisId,
-        package: stored.eligibility.packageName,
-        error: {
-          code: 'UPGRADE_IN_PROGRESS',
-          message: 'Another dependency change is already in progress for this project.',
-        },
+      rejectConfirm('reservation', {
+        code: 'UPGRADE_IN_PROGRESS',
+        message: 'Another dependency change is already in progress for this project.',
       });
       return;
     }
@@ -3454,11 +3521,8 @@ export class UpgradeAssistantCoordinator {
     const proposal = wantsSmartPlan ? (stored.smartPlanProposal ?? stored.proposal) : stored.proposal;
     const executionSourceGeneration = this.sourceGeneration.capture();
 
-    // Single-use: cleared now, regardless of outcome, so a retry always goes
-    // through a fresh handleAnalyzeUpgrade.
-    this.analysis = undefined;
-
     let completion: TransactionCompletion = 'not-started';
+    let canRetry = false;
     const discovery = { id: analysisId, abort: new AbortController() };
     this.activeApplyDiscovery = discovery;
     try {
@@ -3476,16 +3540,12 @@ export class UpgradeAssistantCoordinator {
       // appeared since the review is reported as itself.
       const diskTarget = requireMutationTarget(disk);
       if (!diskTarget.ok) {
-        this.options.sink.postMessage({ status: 'upgrade-error', analysisId, package: stored.eligibility.packageName, error: diskTarget.error });
+        rejectConfirm('mutation-target', diskTarget.error);
         return;
       }
       const sourceStillMatches = disk.root === controller.root && resolvedProjectSourceMatches(disk, stored.snapshot) &&
         await reviewWorkspaceStillMatches(disk, stored.workspaceLayoutFingerprint, discovery.abort.signal, true);
       discovery.abort.signal.throwIfAborted();
-      const rechecked = controller.validateBulkUpgradeRequest(
-        stored.requests,
-        stored.publishedTargetsByPackage
-      );
       const currentProjectEvidence = sourceStillMatches && stored.projectCompatibilityEvidenceFingerprint !== null
         ? await collectProjectCompatibilityEvidence({
             platform: this.options.platform,
@@ -3502,19 +3562,26 @@ export class UpgradeAssistantCoordinator {
         stored.projectCompatibilityEvidenceFingerprint,
         currentProjectEvidence?.evidenceFingerprint ?? null
       );
-      if (!sourceStillMatches || !projectEvidenceStillMatches || !rechecked.ok) {
+      discovery.abort.signal.throwIfAborted();
+      const rechecked = controller.validateBulkUpgradeRequest(stored.requests, stored.publishedTargetsByPackage);
+      const sourceChanged = !sourceStillMatches || !projectEvidenceStillMatches || this.analysis !== stored ||
+        !this.sourceGeneration.isCurrent(executionSourceGeneration);
+      if (!sourceChanged && !rechecked.ok && rechecked.reason === 'change-rejected' && rechecked.changeReason === 'revalidating') {
+        canRetry = true;
         this.options.sink.postMessage({
-          status: 'upgrade-error', analysisId,
-          package: stored.eligibility.packageName,
-          error: {
-            code: 'STALE_SOURCE',
-            message: 'Project dependency or analyzed source files changed while the analysis was open. Refresh and try again.',
-          },
+          status: 'upgrade-confirm-retry', analysisId, package: packageName,
+          error: UPGRADE_CONFIRM_REFRESHING, rejectionStage: 'eligibility',
         });
         return;
       }
-      // `stored` was detached from this.analysis above, so the accepted
-      // opt-in only affects this one run.
+      if (sourceChanged || !rechecked.ok) {
+        rejectConfirm(sourceChanged ? 'source' : 'eligibility', {
+          code: 'STALE_SOURCE',
+          message: 'Project dependency or analyzed source files changed while the analysis was open. Refresh and try again.',
+        });
+        return;
+      }
+      this.analysis = undefined;
       await applyVerificationOptIn(this.options.platform, stored, {
         currentSetting: this.getUpgradeConfiguration().verificationScripts,
         manifestText: disk.manifestText,
@@ -3573,11 +3640,7 @@ export class UpgradeAssistantCoordinator {
           });
       for (const candidate of [prepared, preparedRestyle]) {
         if (candidate === null || candidate.ok) continue;
-        this.options.sink.postMessage({
-          status: 'upgrade-error', analysisId,
-          package: stored.eligibility.packageName,
-          error: { code: candidate.code, message: candidate.message },
-        });
+        rejectConfirm('install-preparation', { code: candidate.code, message: candidate.message });
         return;
       }
       if (!prepared.ok || (preparedRestyle !== null && !preparedRestyle.ok)) return;
@@ -3591,22 +3654,14 @@ export class UpgradeAssistantCoordinator {
 
       if (this.activeApplyDiscovery === discovery) this.activeApplyDiscovery = undefined;
       if (!this.sourceGeneration.isCurrent(executionSourceGeneration)) {
-        this.options.sink.postMessage({
-          status: 'upgrade-error', analysisId,
-          package: stored.eligibility.packageName,
-          error: {
-            code: 'STALE_SOURCE',
-            message: 'Project files changed before the upgrade could begin. Refresh and try again.',
-          },
+        rejectConfirm('source-generation', {
+          code: 'STALE_SOURCE',
+          message: 'Project files changed before the upgrade could begin. Refresh and try again.',
         });
         return;
       }
       if (this.changesPaused()) {
-        this.options.sink.postMessage({
-          status: 'upgrade-error', analysisId,
-          package: stored.eligibility.packageName,
-          error: { code: CHANGES_PAUSED_CODE, message: CHANGES_PAUSED_TEXT },
-        });
+        rejectConfirm('admission', { code: CHANGES_PAUSED_CODE, message: CHANGES_PAUSED_TEXT });
         return;
       }
       if (!await handle.beginMutation({
@@ -3614,19 +3669,16 @@ export class UpgradeAssistantCoordinator {
         identity: disk.mutationTarget.identity, allowlistedPaths: allowlistedPaths,
         operation: 'upgrade', hostKind: this.options.platform.hostKind ?? 'vscode',
       })) {
-        this.options.sink.postMessage({
-          status: 'upgrade-error', analysisId,
-          package: stored.eligibility.packageName,
-          error: handle.refusal === undefined ? CHANGE_STOPPED_ERROR : { code: 'RECOVERY_BLOCKED', message: handle.refusal },
-        });
+        rejectConfirm('mutation', handle.refusal === undefined ? CHANGE_STOPPED_ERROR : { code: 'RECOVERY_BLOCKED', message: handle.refusal });
         return;
       }
       completion = 'unknown';
       this.session.journal = handle.journal;
-      const transaction = await runUpgradeTransaction({
+      let transaction = await runUpgradeTransaction({
         ...(handle.journal === undefined ? {} : { journal: handle.journal }),
         allowlistedPaths,
         files: handle.journal?.adapter() ?? files,
+        captureInstallInputs: signal => this.captureInstallInputs(disk, diskTarget.target, signal),
         beforeRestore: this.restoreGuard(selected, source.packageManager, disk.mutationTarget.identity),
         manifestStage: {
           path: manifestPath,
@@ -3678,16 +3730,23 @@ export class UpgradeAssistantCoordinator {
           classification: null,
         })),
       };
-      if (this.options.readAndApplyMutationLocalState === undefined) {
-        finalProject = await this.refreshAfterCompletion(() => this.projectLoader(selected, true));
-      } else {
-        const localRead = await this.refreshAfterCompletion(() => this.options.readAndApplyMutationLocalState!());
-        finalProject = localRead?.project;
-        structurallyCurrent = localRead?.structurallyCurrent === true;
+      if (transaction.reason !== 'install-inputs-changed') {
+        if (this.options.readAndApplyMutationLocalState === undefined) {
+          finalProject = await this.refreshAfterCompletion(() => this.projectLoader(selected, true));
+        } else {
+          const localRead = await this.refreshAfterCompletion(() => this.options.readAndApplyMutationLocalState!());
+          finalProject = localRead?.project;
+          structurallyCurrent = localRead?.structurallyCurrent === true;
+        }
+        transaction = await transaction.recheckInstallInputs?.() ?? transaction;
+        completion = transaction.completion;
       }
-      if (finalProject !== undefined) appliedState = inspectAppliedUpgradeState(finalProject, proposal.changes);
+      const inputsChanged = transaction.reason === 'install-inputs-changed';
+      if (inputsChanged) this.options.deferManifestConflictRefresh?.();
+      else if (finalProject !== undefined) appliedState = inspectAppliedUpgradeState(finalProject, proposal.changes);
 
       const usedTargetedRefresh =
+        !inputsChanged &&
         finalProject !== undefined &&
         this.options.readAndApplyMutationLocalState !== undefined &&
         this.options.refreshMutationEnrichmentInBackground !== undefined;
@@ -3711,10 +3770,11 @@ export class UpgradeAssistantCoordinator {
         stored.eligibility.packageName,
         source.packageManager,
         transaction,
-        structurallyCurrent && appliedState.confirmed
+        structurallyCurrent && appliedState.confirmed,
+        diskTarget.target.root
       );
 
-      if (transaction.install.status === 'succeeded' || application === 'rolled-back') {
+      if (inputsChanged || transaction.install.status === 'succeeded' || application === 'rolled-back') {
         this.options.sink.postMessage({
           status: 'upgrade-result',
           result: {
@@ -3734,6 +3794,8 @@ export class UpgradeAssistantCoordinator {
           },
         });
       }
+
+      if (inputsChanged) return;
 
       await this.refreshAfterCompletion(async () => {
         if (usedTargetedRefresh) {
@@ -3787,6 +3849,7 @@ export class UpgradeAssistantCoordinator {
       }
     } finally {
       if (this.activeApplyDiscovery === discovery) this.activeApplyDiscovery = undefined;
+      if (!canRetry && this.analysis === stored) this.analysis = undefined;
       await this.endReservation(handle, completion);
     }
   }
@@ -3934,6 +3997,7 @@ export class UpgradeAssistantCoordinator {
       });
 
       const toolchain = this.session.createToolchainOperation(controller.root, discovery.abort.signal);
+      const singleRemoval = stored.smartCleanupRequestId === undefined && stored.eligibilities.length === 1;
       const prepared = await this.session.prepareManifestReconciliation({
         toolchain,
         cwd: controller.root,
@@ -3941,6 +4005,7 @@ export class UpgradeAssistantCoordinator {
         ignoreScripts: stored.ignoreScripts,
         packageManager: source.packageManager,
         workspaceMember: diskTarget.target.workspaceMember,
+        ...(singleRemoval ? { taskTitle: 'Packageawy: Apply dependency removal' } : {}),
       });
       if (!prepared.ok) {
         this.options.sink.postMessage({

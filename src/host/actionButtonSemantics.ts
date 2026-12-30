@@ -22,12 +22,11 @@ export function upgradeConfirmationAction(
 ): UpgradeConfirmationAction | null {
   const decision = deriveUpgradeReviewDecision(analysis);
   if (analysis.compatibility.status === 'conflict') {
+    if (analysis.smartPlan === null) return null;
     const coordinatedCaution = decision.projectState !== 'checked' || analysis.compatibility.completeness !== 'complete' ||
       analysis.security?.status === 'remains' || analysis.security?.status === 'unknown' ||
       analysis.security?.checkState === 'unavailable';
-    return analysis.smartPlan !== null
-      ? { label: 'Use coordinated upgrade', onClick: 'use-smart-plan', variant: coordinatedCaution ? 'caution' : 'primary' }
-      : null;
+    return { label: `Upgrade ${analysis.smartPlan.changes.length} dependencies`, onClick: 'use-smart-plan', variant: coordinatedCaution ? 'caution' : 'primary' };
   }
 
   // The caution variant carries the warning, so the label stays a plain verb.

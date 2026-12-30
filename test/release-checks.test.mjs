@@ -16,7 +16,6 @@ import {
   evaluateRelease,
   extractReleaseNotes,
   findChangelogSection,
-  isPreReleaseMinor,
   isValidDate,
   parseMarketplaceVersions,
   parseOpenVsxVersions,
@@ -45,7 +44,6 @@ Intro text.
 const CLEAN = {
   version: '0.9.5',
   changelog: CHANGELOG,
-  preRelease: true,
   remoteTags: ['v0.9.3', 'v0.9.4'],
   marketplaceVersions: ['0.9.4', '0.9.3'],
   openVsxVersions: ['0.9.4'],
@@ -117,39 +115,25 @@ test('lookups that could not run are skipped with a warning', () => {
   assert.equal(result.warnings.length, 3);
 });
 
-test('the odd and even minor rule rejects mismatched channels', () => {
-  assert.equal(isPreReleaseMinor('0.9.5'), true);
-  assert.equal(isPreReleaseMinor('1.10.0'), false);
-  const stableOnOdd = evaluateRelease({ ...CLEAN, preRelease: false });
-  assert.equal(stableOnOdd.ok, false);
-  assert.deepEqual(stableOnOdd.warnings, []);
-  assert.match(stableOnOdd.errors[0], /odd minor.*--pre-release true/);
-  const preOnEven = evaluateRelease({ ...CLEAN, version: '1.0.0', changelog: '## [1.0.0] - 2026-11-10\n\n- x\n' });
-  assert.equal(preOnEven.ok, false);
-  assert.deepEqual(preOnEven.warnings, []);
-  assert.match(preOnEven.errors[0], /even minor.*--pre-release false/);
-  const stable = evaluateRelease({ ...CLEAN, version: '1.0.0', preRelease: false, changelog: '## [1.0.0] - 2026-11-10\n\n- x\n' });
-  assert.equal(stable.ok, true);
-  assert.deepEqual(stable.errors, []);
-  assert.deepEqual(stable.warnings, []);
-});
-
-test('verify exits with an error for each mismatched channel', (t) => {
+test('verify accepts even and odd minor versions and rejects an undated one', (t) => {
   const root = realpathSync(mkdtempSync(path.join(tmpdir(), 'release-checks-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const script = path.join(root, 'scripts/release/release-checks.mjs');
   mkdirSync(path.dirname(script), { recursive: true });
   copyFileSync('scripts/release/release-checks.mjs', script);
-  for (const [version, flag, expected] of [['1.0.0', 'true', 'false'], ['1.1.0', 'false', 'true']]) {
+  const verify = (version, date) => {
     writeFileSync(path.join(root, 'package.json'), JSON.stringify({ version }));
-    writeFileSync(path.join(root, 'CHANGELOG.md'), `## [${version}] - 2026-11-10\n\n- Release.\n`);
-    const result = spawnSync(process.execPath, [script, 'verify', '--offline', '--pre-release', flag], { encoding: 'utf8' });
-    assert.equal(result.status, 1);
-    assert.match(result.stdout, new RegExp(`requires --pre-release ${expected}`));
-    const matched = spawnSync(process.execPath, [script, 'verify', '--offline', '--pre-release', expected], { encoding: 'utf8' });
-    assert.equal(matched.status, 0);
-    assert.match(matched.stdout, /Release checks passed/);
+    writeFileSync(path.join(root, 'CHANGELOG.md'), `## [${version}]${date}\n\n- Release.\n`);
+    return spawnSync(process.execPath, [script, 'verify', '--offline'], { encoding: 'utf8' });
+  };
+  for (const version of ['1.2.1', '1.3.0', '1.4.0']) {
+    const result = verify(version, ' - 2026-11-10');
+    assert.equal(result.status, 0);
+    assert.match(result.stdout, new RegExp(`Release checks passed for ${version}`));
   }
+  const undated = verify('1.3.0', '');
+  assert.equal(undated.status, 1);
+  assert.match(undated.stdout, /has no date/);
 });
 
 test('dates must be real calendar dates', () => {

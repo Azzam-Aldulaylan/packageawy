@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { isExpectedFsError } from '../expectedFsError.js';
 import { createNodeUpgradeTransactionFileAdapter, UpgradeTransactionPathError } from '../nodeUpgradeTransactionFiles.js';
 import { manualReinstallNote, recoveryPackageManager } from '../manualReinstallCopy.js';
@@ -65,6 +66,7 @@ export async function inspectRecovery(target: RecoveryTarget, hooks: StorageHook
   let data: Journal;
   if (isJournal(raw) && raw.transactionId === owner.transactionId && raw.ownerToken === owner.ownerToken) {
     data = raw;
+    view.operation = raw.operation;
   } else {
     view.state = 'invalid'; view.message = RECOVERY_MESSAGES.invalid;
     data = { version: 1, transactionId: owner.transactionId, ownerToken: owner.ownerToken, claimToken: null, sequence: 0, operation: target.operation, phase: 'recovery', step: 'incomplete', outcome: 'recovery-incomplete', files: [] };
@@ -83,6 +85,7 @@ export async function inspectRecovery(target: RecoveryTarget, hooks: StorageHook
   result.journal = journal;
   const ids = new Set<string>();
   const paths = new Set<string>();
+  let restoredFile = false;
   for (const file of data.files) {
     try {
       if (ids.has(file.backup.id) || paths.has(file.backup.path)) throw new RecoveryError(RECOVERY_MESSAGES.unsafe);
@@ -102,6 +105,7 @@ export async function inspectRecovery(target: RecoveryTarget, hooks: StorageHook
           : !displaced && matches(file.move.before, current) ? 'not started' : 'unknown';
       }
       const backup = data.outcome === 'removing' ? undefined : await journal.backupState(file.backup);
+      if (progress === 'restored' && (file.restoreChangedFile !== false || file.progress !== progress)) restoredFile = true;
       view.files.push({ id: file.backup.id, path: file.backup.path, existed: file.backup.existed,
         backup: file.backup.sha256 ?? 'absent', current: current.exists ? hash(current.contents) : 'absent',
         backupPreview: backup?.exists ? preview(backup.contents) : '', currentPreview: current.exists ? preview(current.contents) : '', progress });
@@ -116,10 +120,21 @@ export async function inspectRecovery(target: RecoveryTarget, hooks: StorageHook
   else if (data.outcome === 'kept' && data.phase === 'finished' && data.step === 'completion' && data.claimToken === null && claim === undefined) { view.state = 'undo-available'; view.message = RECOVERY_MESSAGES.undoAvailable; }
   else if (data.outcome === 'completed' || data.outcome === 'rolled-back') { view.state = 'completed'; view.message = RECOVERY_MESSAGES.completed; view.canDismiss = false; }
   }
+  if (view.state === 'completed' && data.outcome === 'rolled-back' &&
+      view.files.length > 0 && view.files.every(file => file.current === file.backup)) {
+    view.restoredRollback = true;
+    view.message = RECOVERY_MESSAGES.restoredRollback;
+    if (data.files.some(file => file.displacedIds.length > 0)) view.displacedDirectory = path.join(storage.folder, 'displaced');
+  }
   if (view.state === 'completed' && (data.step === 'recovery-completion' || data.recoveryReinstall !== undefined)) view.reinstall = data.recoveryReinstall ?? 'not-run';
-  if (data.outcome === 'recovery-incomplete' || data.outcome === 'rollback-incomplete') {
+  if (data.outcome === 'rolled-back' && !view.restoredRollback) delete view.reinstall;
+  if ((data.outcome === 'recovery-incomplete' || data.outcome === 'rollback-incomplete') && restoredFile) {
     view.message += ` ${manualReinstallNote(recoveryPackageManager(target.allowlistedPaths))}`;
   }
-  if (isClaim(await storage.json('claim.json')) && view.state === 'blocked') view.message = RECOVERY_MESSAGES.blocked;
+  const parsedClaim = await storage.json('claim.json');
+  if (view.state === 'blocked' && data.outcome === 'unknown' && data.phase === 'finished' && data.step === 'completion' &&
+      isClaim(parsedClaim) && parsedClaim.token === data.claimToken && data.files.every(file => file.progress === 'pending')) {
+    view.message = RECOVERY_MESSAGES.reviewOpened;
+  }
   return result;
 }

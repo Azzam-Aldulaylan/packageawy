@@ -96,17 +96,30 @@ export interface ScanDataAvailability {
   updates: 'complete' | 'partial';
   advisories: 'complete' | 'partial' | 'unavailable' | 'off';
   unavailableUpdatePackages: string[];
+  blockedRegistryUpdates?: Record<string, string>;
   /**
    * The subset of unavailable packages whose registry asked for sign-in
    * (401/403), grouped by registry host. Absent when there are none.
    */
   signInRequired?: RegistrySignInGroup[];
+  /** Unavailable packages whose registry uses HTTP, grouped by host. */
+  insecureRegistries?: RegistryUpdateFailureGroup[];
+  /** Unavailable packages grouped by registry host and connection failure. */
+  registryConnectionFailures?: RegistryConnectionFailureGroup[];
 }
 
-export interface RegistrySignInGroup {
-  /** Registry host only: no credentials, no path. */
+export interface RegistryUpdateFailureGroup {
+  /** Registry host only. */
   registryHost: string;
   packages: string[];
+}
+
+export type RegistrySignInGroup = RegistryUpdateFailureGroup;
+
+export type RegistryConnectionFailure = 'certificate' | 'refused' | 'network';
+
+export interface RegistryConnectionFailureGroup extends RegistryUpdateFailureGroup {
+  reason: RegistryConnectionFailure;
 }
 
 export interface Advisory {
@@ -124,6 +137,12 @@ export type AdvisoryIdentifierType = 'CVE' | 'GHSA';
 export interface AdvisoryIdentifier {
   type: AdvisoryIdentifierType;
   value: string;
+}
+
+export interface KevMatch {
+  cve: string;
+  dateAdded: string;
+  relation: 'own' | 'upstream';
 }
 
 /**
@@ -270,4 +289,7 @@ export interface ResolvedRegistry {
   source: 'project-npmrc' | 'user-npmrc' | 'default';
   /** Scoped overrides, e.g. "@myco" -> "https://registry.myco.com". */
   scoped: Record<string, string>;
+  blocked?: string[];
+  /** The project or its workspace root sets an npm TLS option. */
+  projectTlsSettings?: true;
 }

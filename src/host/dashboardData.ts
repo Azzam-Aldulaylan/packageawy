@@ -15,8 +15,10 @@
 
 import { safeDiagnosticCode } from '../core/diagnostics.js';
 import type { ScanSnapshot } from '../core/cache/schema.js';
+import type { ResolvedRegistry } from '../core/types.js';
 import type { DashboardData, HostToWebviewMessage, SelectedProjectInfo } from './webviewProtocol.js';
 import { immutableJsonCopy } from '../core/immutableJson.js';
+import { readOnlyReasonFor, type ChangeSource } from './packageManagerSupport.js';
 import { updatesSettled } from './registrySignIn.js';
 
 /** Caller-built/legacy cache rows still cross the descriptor-audited copy boundary. */
@@ -35,6 +37,11 @@ export interface BuildInfo {
   builtAt: string;
 }
 
+type DashboardSource = ChangeSource & {
+  resolvedRegistry?: ResolvedRegistry;
+  omitLockfileInstallHint?: true | undefined;
+};
+
 /**
  * `generatedAt` is a parameter rather than always `Date.now()` because a
  * cached result gets re-sent later as `stale`, and that message must carry the
@@ -50,7 +57,7 @@ export function toDashboardData(
   canChangeProject: boolean,
   buildInfo: BuildInfo,
   generatedAt: string = new Date().toISOString(),
-  readOnlyReason?: string
+  changeSource?: DashboardSource
 ): DashboardData {
   const data: DashboardData = {
     rows: immutableRows(result.rows),
@@ -73,7 +80,18 @@ export function toDashboardData(
   }
   if (result.packageManager !== undefined) data.packageManager = result.packageManager;
   if (result.lockfileMissing === true) data.lockfileMissing = true;
-  if (readOnlyReason !== undefined) data.readOnlyReason = readOnlyReason;
+  if (changeSource !== undefined) {
+    const manager = changeSource.otherPackageManager;
+    if (manager === 'yarn' || manager === 'bun') data.otherPackageManager = manager;
+    if (changeSource.resolvedRegistry?.projectTlsSettings === true) data.projectTlsSettings = true;
+    if (changeSource.omitLockfileInstallHint === true && data.rows.length === 0) data.omitLockfileInstallHint = true;
+    const readOnlyReason = readOnlyReasonFor(changeSource);
+    if (readOnlyReason !== undefined) data.readOnlyReason = readOnlyReason;
+    const target = changeSource.mutationTarget;
+    if (changeSource.otherPackageManager == null && target?.ok === false && target.refusal.code === 'OUTSIDE_FOLDER') {
+      data.workspaceRootOutsideFolder = target.refusal.workspacePackageManager;
+    }
+  }
   return data;
 }
 
@@ -94,9 +112,9 @@ export function toHostToWebviewMessage(
   canChangeProject: boolean,
   buildInfo: BuildInfo,
   generatedAt?: string,
-  readOnlyReason?: string
+  changeSource?: DashboardSource
 ): HostToWebviewMessage {
-  const data = toDashboardData(result, project, canChangeProject, buildInfo, generatedAt, readOnlyReason);
+  const data = toDashboardData(result, project, canChangeProject, buildInfo, generatedAt, changeSource);
   if (options.isEmpty) return { status: 'empty', data };
   if (options.isStale) return { status: 'stale', data };
   if (

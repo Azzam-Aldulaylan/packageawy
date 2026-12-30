@@ -49,7 +49,8 @@ export function deriveProjectCacheKey(
   projectId: string,
   registry: string,
   packageManager: 'npm' | 'pnpm' = 'npm',
-  scopedRegistries: Readonly<Record<string, string>> = {}
+  scopedRegistries: Readonly<Record<string, string>> = {},
+  blocked: readonly string[] = []
 ): string {
   // Scoped registries route `@scope/*` rows to their own registry, so they
   // are part of the registry identity. Sorted for a stable key, and left out
@@ -57,6 +58,9 @@ export function deriveProjectCacheKey(
   const scoped = Object.entries(scopedRegistries)
     .map(([scope, url]): [string, string] => [scope, stripUrlCredentials(url)])
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  if (blocked.length > 0) {
+    return JSON.stringify([projectId, stripUrlCredentials(registry), packageManager, scoped, [...blocked].sort()]);
+  }
   return JSON.stringify(
     scoped.length === 0
       ? [projectId, stripUrlCredentials(registry), packageManager]

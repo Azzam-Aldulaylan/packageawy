@@ -76,7 +76,9 @@ export class RecoveryCoordinator {
         // the selected project, so it cannot pause an unrelated project.
         if (inspection.view.state === 'foreign') { foreignTargets.push(target); continue; }
         // Successful backups are undo points, never automatic recovery targets.
-        if (inspection.view.state !== 'undo-available') this.targets.set(hash(Buffer.from(target.root)), { target, classification: 'recoverable' });
+        if (inspection.view.state !== 'undo-available') this.targets.set(hash(Buffer.from(target.root)), {
+          target, classification: inspection.view.restoredRollback ? 'restored-rollback' : 'recoverable',
+        });
       }
       if (foreignTargets.length > 0) {
         const selected = await this.options.target();
@@ -96,7 +98,8 @@ export class RecoveryCoordinator {
           if ((inspection.view.state !== 'foreign' || await belongsToSelectedProject(target)) &&
               ((inspection.view.state !== 'none' && inspection.view.state !== 'undo-available') ||
               holder?.state === 'mutating' || this.options.locks.taskState(key) !== 'idle')) this.targets.set(hash(Buffer.from(target.root)), {
-            target, classification: inspection.view.state === 'foreign' ? 'foreign' : 'recoverable',
+            target, classification: inspection.view.state === 'foreign' ? 'foreign'
+              : inspection.view.restoredRollback ? 'restored-rollback' : 'recoverable',
           });
         }
       }

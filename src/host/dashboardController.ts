@@ -31,9 +31,9 @@ import { computeSourceFingerprint, isSourceFingerprint, sourceFingerprintsMatch 
 import type { DeclaredDependency, OtherPackageManager } from '../core/manifest/parse.js';
 import { parseManifest } from '../core/manifest/parse.js';
 import type { PerformanceRecorder } from '../core/performance/measurement.js';
-import { createPerformanceSession } from '../core/performance/measurement.js';
+import { createPerformanceSession, NOOP_PERFORMANCE_RECORDER } from '../core/performance/measurement.js';
 import type { BuildPackageRowsOptions } from '../core/pipeline.js';
-import { buildPackageRows } from '../core/pipeline.js';
+import { buildDashboardRows } from './dashboardScan.js';
 import type { HttpClient } from '../core/registry/http.js';
 import { FetchError } from '../core/registry/http.js';
 import type { EtagStore } from '../core/registry/versions.js';
@@ -51,7 +51,6 @@ import type { PackageManagerKind, PackageRow, ResolvedRegistry } from '../core/t
 import { validateBulkRemoveRequest, validateBulkUpgradeRequest, validateUpgradeRequest } from '../core/upgrade/validate.js';
 import type { BuildInfo } from './dashboardData.js';
 import { toHostToWebviewMessage } from './dashboardData.js';
-import { readOnlyReasonFor } from './packageManagerSupport.js';
 import { targetFingerprintField } from './mutationTarget.js';
 import type { MutationTargetResolution } from './mutationTarget.js';
 import type { HostToWebviewMessage, ProtocolError, SelectedProjectInfo } from './webviewProtocol.js';
@@ -61,8 +60,11 @@ import { UpdateAdvisories, offeredVersionPairs } from './updateAdvisories.js';
 import type { UpdateVersionPair } from './updateAdvisories.js';
 import type { UpdateAdvisoryContext } from './webviewProtocol.js';
 import { updatesSettled } from './registrySignIn.js';
+import type { DashboardKev } from './dashboardKev.js';
 
 export interface MessageSink {
+  /** Shared by forwarding sinks for the same webview. */
+  presentationKey?: object;
   postMessage(message: HostToWebviewMessage): void;
 }
 
@@ -93,6 +95,7 @@ export interface DashboardControllerOptions {
   lockfileName?: 'package-lock.json' | 'npm-shrinkwrap.json' | 'pnpm-lock.yaml' | null;
   /** Yarn, Bun, or an unrecognized package manager owns this project: every dependency change is refused. */
   otherPackageManager?: OtherPackageManager | null;
+  omitLockfileInstallHint?: true | undefined;
   /** Where a dependency change writes, or why changes are refused. Null or absent refuses every change. */
   mutationTarget?: MutationTargetResolution | null;
   /** Already resolved by the caller via resolveRegistry. */
@@ -117,6 +120,8 @@ export interface DashboardControllerOptions {
   cacheKey: string;
   /** reads `packageawy.cacheTtlMinutes` at the host boundary. Called fresh on every freshness check, so a config change takes effect on the next check, not just the next controller. */
   ttlMinutesProvider: () => number;
+  onScanSettled?: () => void;
+  kev?: DashboardKev;
   /** injected clock for deterministic freshness tests. Defaults to the real clock. */
   now?: () => number;
   /** Local diagnostic switch. Read for each operation so settings changes apply without reopening VS Code. */
@@ -188,6 +193,7 @@ export type ProjectSnapshot = Pick<
   | 'importerId'
   | 'lockfileName'
   | 'otherPackageManager'
+  | 'omitLockfileInstallHint'
   | 'mutationTarget'
   | 'registry'
   | 'resolvedRegistry'
@@ -213,6 +219,7 @@ interface ScanSource {
 }
 
 export class DashboardController {
+  private readonly presentations = new WeakMap<object, string>();
   private options: DashboardControllerOptions;
   private lastResult: ScanSnapshot | undefined;
   /** Fingerprint captured from the exact controller inputs that produced `lastResult`. */
@@ -271,6 +278,10 @@ export class DashboardController {
   private optionsDiskGeneration: number | undefined;
   /** The `revalidationGeneration` `lastResult` was last validated against, or `undefined` if it never was: `undefined` is the explicit "revalidation in progress / not yet validated" state `validateUpgradeRequest` checks. */
   private eligibleGeneration: number | undefined;
+  private observationComplete = true;
+  private observationPending = false;
+  private validatedAt = new Date().toISOString();
+  private displayedValidatedAt: string | undefined;
   /** Keep the settled banner and mutation rejection until a successful disk read. */
   private projectLoadFailure: {
     reason: 'missing-manifest' | 'project-unavailable';
@@ -279,9 +290,12 @@ export class DashboardController {
 
   constructor(options: DashboardControllerOptions) {
     this.options = options;
+    // The first snapshot owns generation zero before any event or reload.
+    // Its changed watch-setup reread must pass the same ownership check as later reads.
+    this.diskReadGenerations.set(options.root, 0);
     this.optionsDiskGeneration = options.scanGeneration?.();
     this.updateAdvisories = new UpdateAdvisories(options.httpClient, () => this.publicAdvisoryCheckEnabled(),
-      () => this.options.log?.(diagnosticLine({ area: 'version-advisories', code: 'UNKNOWN' })));
+      () => this.options.log?.(diagnosticLine({ area: 'version-advisories', code: 'UNKNOWN' })), options.kev);
     this.declaredDependencies = DashboardController.parseDeclaredDependencies(options.manifestText);
   }
 
@@ -294,22 +308,17 @@ export class DashboardController {
     }
   }
 
-  private now(): number {
-    return this.options.now?.() ?? Date.now();
-  }
+  private now(): number { return this.options.now?.() ?? Date.now(); }
 
-  private performanceEnabled(): boolean {
-    return this.options.performanceEnabled?.() ?? false;
+  private performanceEnabled(): boolean { return this.options.performanceEnabled?.() ?? false; }
+
+  private refreshKev(rows: readonly PackageRow[]): void {
+    this.options.kev?.refresh(rows, () => !this.disposed && this.publicAdvisoryCheckEnabled());
   }
 
   /** Absolute path to the directory holding package.json: the Upgrade task's cwd. */
   get root(): string {
     return this.options.root;
-  }
-
-  /** Why dependency changes are off for this project, or undefined when npm or pnpm owns it. */
-  private readOnlyReason(): string | undefined {
-    return readOnlyReasonFor(this.options);
   }
 
   /** Host-only source state used to build preflight and transaction inputs. */
@@ -350,26 +359,17 @@ export class DashboardController {
   }
 
   /**
-   * Replaces the controller's project snapshot in place: root, manifestText,
-   * lockfileText, registry, cacheKey, and re-derives `declaredDependencies`
-   * from the new manifestText. Called by DashboardPanel after re-resolving the
-   * project (a fresh `resolveProject()` read from disk), so that a subsequent
-   * `handleRefresh` scans against what package.json/the lockfile actually
-   * contain now, including a package.json/lockfile an upgrade task itself
-   * just rewrote, rather than whatever was read when the panel first opened.
-   * The fetch machinery (httpClient/etagStore/auditRunner/projectCacheStore) is
-   * untouched, so ETag caching and persisted cache lookups keep working across
-   * reloads.
-   *
-   * @param generationAtReadStart: the caller's `beginRevalidation(snapshot.root)` token,
-   * captured before reading disk. Scans only invalidate derived rows, so they
-   * cannot supersede this read. A newer read or watcher event can supersede it,
-   * in which case it must not replace newer inputs or restore their authority.
+   * Applies a fresh disk snapshot and re-derives declared dependencies, keeping
+   * the fetch and cache machinery. Early display and final observation use the
+   * same ownership check: capture the target root's read generation before disk
+   * reads. Only a newer read or watcher event can supersede it. Scans invalidate
+   * derived rows without superseding disk inputs.
    */
   updateProjectSnapshot(snapshot: ProjectSnapshot, generationAtReadStart: number): ProjectSnapshotUpdateResult {
     if (generationAtReadStart !== this.diskReadGenerations.get(snapshot.root)) return { structurallyCurrent: false };
     this.projectLoadFailure = undefined;
-    this.options = { ...this.options, ...snapshot };
+    this.validatedAt = new Date().toISOString();
+    this.options = { ...this.options, ...snapshot, omitLockfileInstallHint: snapshot.omitLockfileInstallHint };
     this.declaredDependencies = DashboardController.parseDeclaredDependencies(snapshot.manifestText);
     this.invalidateScan();
     this.optionsGeneration = this.revalidationGeneration;
@@ -408,9 +408,10 @@ export class DashboardController {
     return generation;
   }
 
-  /** A failed read ends waiting without granting authority to the retained rows. */
+  /** Failed reads cancel obsolete read-only work without granting authority to retained rows. */
   settleProjectLoadFailure(cause: unknown, root: string, generationAtReadStart: number): boolean {
     if (root !== this.options.root || generationAtReadStart !== this.diskReadGenerations.get(root)) return false;
+    this.invalidateScan(); this.inFlight?.abort();
     this.projectLoadFailure = {
       reason: isMissingManifest(cause) ? 'missing-manifest' : 'project-unavailable',
       error: dashboardError(cause),
@@ -418,7 +419,6 @@ export class DashboardController {
     return true;
   }
 
-  /** Cached rows and network scans cannot recover a failed disk read. */
   private replayProjectLoadFailure(sink: MessageSink): Extract<BackgroundRefreshOutcome, { status: 'failed' }> | undefined {
     if (this.projectLoadFailure === undefined) return;
     const { error } = this.projectLoadFailure;
@@ -478,9 +478,53 @@ export class DashboardController {
         this.options.canChangeProject,
         this.options.buildInfo,
         this.lastGeneratedAt,
-        this.readOnlyReason()
+        this.options
       )
     );
+  }
+
+  setObservationComplete(complete: boolean): void { this.observationComplete = complete; }
+
+  setObservationPending(pending: boolean, sink?: MessageSink): void {
+    const released = this.observationPending && !pending;
+    this.observationPending = pending;
+    if (released && sink !== undefined && this.hasCurrentDisplayResult() && this.lastResult !== undefined) {
+      this.postSnapshot(sink, toHostToWebviewMessage(this.lastResult,
+        { isEmpty: this.lastResult.rows.length === 0, isStale: false }, this.options.projectInfo,
+        this.options.canChangeProject, this.options.buildInfo, this.lastGeneratedAt, this.options));
+    }
+  }
+  displayValidationTime(): string | undefined { return this.displayedValidatedAt; }
+  readGeneration(root = this.options.root): number { return this.diskReadGenerations.get(root) ?? 0; }
+
+  /** A current identical reread can retain the first scan while setup finishes. */
+  acceptInitialRead(snapshot: ProjectSnapshot, generation: number): boolean {
+    const keys: readonly (keyof ProjectSnapshot)[] = ['root', 'manifestText', 'lockfileText', 'lockfilePath',
+      'packageManager', 'importerId', 'lockfileName', 'otherPackageManager', 'mutationTarget', 'registry',
+      'resolvedRegistry', 'peerPolicy', 'projectInfo', 'canChangeProject', 'cacheKey'];
+    if (generation !== this.diskReadGeneration || this.scanInputsGeneration !== generation ||
+        keys.some(key => JSON.stringify(snapshot[key] ?? null) !== JSON.stringify(this.options[key] ?? null))) return false;
+    this.validatedAt = new Date().toISOString();
+    if (this.lastResultDiskReadGeneration === generation) this.displayedValidatedAt = this.validatedAt;
+    return true;
+  }
+
+  finishObservationDisplay(sink: MessageSink, strict = false): BackgroundRefreshOutcome | undefined {
+    if (this.scanRunning() || this.replayProjectLoadFailure(sink) !== undefined) return;
+    if (this.lastResult === undefined || this.lastGeneratedAt === undefined) return;
+    try {
+      if (this.observationComplete && this.hasCurrentResult() && this.lastResultDiskReadGeneration === this.diskReadGeneration && this.lastResultSourceFingerprint !== undefined) {
+        this.persistSnapshot(this.lastResult, this.lastGeneratedAt, { cacheKey: this.options.cacheKey,
+          sourceFingerprint: this.lastResultSourceFingerprint, projectFacts: this.lastResult });
+      }
+    } catch (cause) {
+      if (!(strict ? isExpectedFsError(cause, 'read') : isFsError(cause))) throw cause;
+      this.invalidateScan();
+      return { status: 'failed', error: dashboardError(cause, this.options.log) };
+    }
+    this.postSnapshot(sink, toHostToWebviewMessage(this.lastResult,
+      { isEmpty: this.lastResult.rows.length === 0, isStale: !this.hasCurrentDisplayResult() }, this.options.projectInfo,
+      this.options.canChangeProject, this.options.buildInfo, this.lastGeneratedAt, this.options));
   }
 
   /**
@@ -511,7 +555,19 @@ export class DashboardController {
    * ticking expiry on structurally-valid data.
    */
   private isEligible(): boolean {
+    return !this.observationPending && this.hasCurrentResult();
+  }
+
+  private hasCurrentResult(): boolean {
     return this.projectLoadFailure === undefined && this.eligibleGeneration !== undefined && this.eligibleGeneration === this.revalidationGeneration;
+  }
+
+  /** A current scan can report registry or advisory failures even when its rows cannot authorize changes. */
+  private hasCurrentDisplayResult(): boolean {
+    return this.hasCurrentResult() || (this.projectLoadFailure === undefined &&
+      this.updateContext?.sourceGeneration === this.revalidationGeneration &&
+      this.lastResultDiskReadGeneration === this.diskReadGeneration &&
+      this.optionsDiskGeneration === this.options.scanGeneration?.());
   }
 
   /**
@@ -622,14 +678,24 @@ export class DashboardController {
     return this.lastResult === undefined ? null : toScanSnapshot(this.lastResult);
   }
 
-  /** Host-only snapshot bound to the exact source inputs which produced it. */
-  lastResultEvidence(): { snapshot: ScanSnapshot; sourceFingerprint: ProjectSourceFingerprint } | null {
+  /** Reusable watch evidence requires coverage, or a current scan with settled file watching. */
+  lastResultEvidence(requireCurrent = false): { snapshot: ScanSnapshot; sourceFingerprint: ProjectSourceFingerprint } | null {
+    return (requireCurrent ? this.isEligible() : this.observationComplete) ? this.resultEvidence() : null;
+  }
+
+  /**
+   * Smart Cleanup's final counts need a current scan and confirm it with their
+   * own reread. File watching can stay pending here: JetBrains settles it only
+   * while the dashboard shows, and the Run window covers it until the result.
+   */
+  smartCleanupFinalEvidence(): { snapshot: ScanSnapshot; sourceFingerprint: ProjectSourceFingerprint } | null {
+    return this.hasCurrentResult() ? this.resultEvidence() : null;
+  }
+
+  private resultEvidence(): { snapshot: ScanSnapshot; sourceFingerprint: ProjectSourceFingerprint } | null {
     return this.lastResult === undefined || this.lastResultSourceFingerprint === undefined
       ? null
-      : {
-          snapshot: toScanSnapshot(this.lastResult),
-          sourceFingerprint: this.lastResultSourceFingerprint,
-        };
+      : { snapshot: toScanSnapshot(this.lastResult), sourceFingerprint: this.lastResultSourceFingerprint };
   }
 
   /** Fingerprint of the exact manifest/lockfile inputs currently owned by this controller. */
@@ -682,16 +748,9 @@ export class DashboardController {
   }
 
   /**
-   * Hydrates `lastResult` from the persisted entry for this cacheKey, but
-   * only if it still matches what's actually on disk right now. A cacheKey
-   * alone doesn't prove that: the project's manifest/lockfile could have
-   * been edited while the panel was closed (no watcher running to invalidate
-   * it then), and `updateProjectSnapshot` always runs before this is called
-   * on an existing controller, so `this.options` already reflects a fresh
-   * disk read. A mismatch means the entry describes a state that no longer
-   * exists: it is deleted outright (not merely skipped) so it doesn't keep
-   * failing this same comparison forever, and a real scan follows exactly as
-   * if nothing had ever been cached.
+   * Hydrates only a persisted entry matching the current disk snapshot.
+   * A cacheKey alone cannot prove freshness after closed-panel edits. Delete
+   * mismatches so a real scan follows without repeatedly replaying old inputs.
    */
   private hydrateFromPersistedCache(performance: PerformanceRecorder): void {
     const endRead = performance.start('cache read');
@@ -732,9 +791,10 @@ export class DashboardController {
     this.lastResultSourceFingerprint = cached.sourceFingerprint;
     this.lastResultDiskReadGeneration = this.scanInputsGeneration;
     this.lastGeneratedAt = cached.generatedAt;
+    this.displayedValidatedAt = this.validatedAt;
   }
 
-  private persistSnapshot(snapshot: ScanSnapshot, generatedAt: string, source: ScanSource, performance: PerformanceRecorder): void {
+  private persistSnapshot(snapshot: ScanSnapshot, generatedAt: string, source: ScanSource, performance: PerformanceRecorder = NOOP_PERFORMANCE_RECORDER): void {
     const currentFacts = this.projectFacts();
     // Skip changed sources so an older scan cannot replace a valid cache entry
     // or make its rows authoritative for files it never scanned.
@@ -759,6 +819,7 @@ export class DashboardController {
     const task: StartupTask = { promise: Promise.resolve(undefined), running: true, scanId: this.scanId };
     this.startupTask = task;
     const startupSink: MessageSink = {
+      presentationKey: sink.presentationKey ?? sink,
       postMessage: message => {
         if (this.disposed) return;
         // Record fatal state at the point it is produced. Ready can arrive
@@ -772,18 +833,22 @@ export class DashboardController {
       task.running = false;
       return outcome;
     });
-    // presentReady starts its run synchronously, before the first await.
+    void task.promise.then(undefined, () => {}); // Ready still joins the original rejection.
     task.scanId = this.scanId;
   }
 
-  async handleStartupReady(sink: MessageSink): Promise<void> {
+  async handleStartupReady(sink: MessageSink): Promise<BackgroundRefreshOutcome | undefined> {
+    this.resetPresentation(sink);
     const task = this.startupTask;
     this.startupTask = undefined;
     // Startup began before ready. Its remaining replies belong to this waiting request.
-    if (task?.running && task.scanId === this.scanId) task.reply = { postMessage: bindRequest(message => sink.postMessage(message)) };
+    if (task?.running && task.scanId === this.scanId) task.reply = {
+      presentationKey: sink.presentationKey ?? sink,
+      postMessage: bindRequest(message => sink.postMessage(message)),
+    };
     // A watcher or another refresh may have replaced startup's run. Only
     // the specifically identified startup task gets the join exception.
-    await this.presentReady(sink, task?.scanId === this.scanId ? task : undefined);
+    return this.presentReady(sink, task?.scanId === this.scanId ? task : undefined);
   }
 
   /**
@@ -798,6 +863,8 @@ export class DashboardController {
    * remains structurally gated until a complete run succeeds.
    */
   async handleReady(sink: MessageSink): Promise<BackgroundRefreshOutcome | undefined> {
+    // A mounted webview needs its own reply even when the cached rows match.
+    this.resetPresentation(sink);
     return this.presentReady(sink);
   }
 
@@ -819,6 +886,7 @@ export class DashboardController {
       sink.postMessage({ status: 'loading' });
       return startup?.running ? startup.promise : this.run(sink);
     }
+    this.refreshKev(cached.rows);
 
     const endFreshness = cachePerformance.start('cache freshness');
     const freshness = classifyFreshness(this.lastGeneratedAt, this.options.ttlMinutesProvider(), this.now());
@@ -854,7 +922,7 @@ export class DashboardController {
           this.options.canChangeProject,
           this.options.buildInfo,
           this.lastGeneratedAt,
-          this.readOnlyReason()
+          this.options
         )
       );
       this.enrichOfferedVersions(sink);
@@ -933,6 +1001,7 @@ export class DashboardController {
   }
 
   handleAdvisorySettingChanged(sink?: MessageSink): void {
+    if (sink !== undefined) this.postKevUpdate(sink);
     if (sink !== undefined && this.updateContext !== undefined) {
       sink.postMessage({ status: 'update-advisories', context: this.updateContext, results: [] });
     }
@@ -956,12 +1025,38 @@ export class DashboardController {
       sourceGeneration: this.revalidationGeneration, settingsGeneration: this.settingsGeneration };
   }
 
+  /** A status without rows can change how the same snapshot is displayed. */
+  resetPresentation(sink: MessageSink): void {
+    this.presentations.delete(sink.presentationKey ?? sink);
+  }
+
+  postKevUpdate(sink: MessageSink): void {
+    if (this.disposed || this.lastResult === undefined || this.lastGeneratedAt === undefined ||
+        this.options.kev === undefined) return;
+    sink.postMessage({ status: 'kev-update', projectId: this.options.projectInfo.id, generatedAt: this.lastGeneratedAt,
+      kev: this.options.kev.presentation(this.lastResult.rows, this.publicAdvisoryCheckEnabled()) });
+    if (this.updateContext === undefined) return;
+    const results = this.updateAdvisories.results();
+    if (results.length > 0) {
+      sink.postMessage({ status: 'update-advisories', context: this.updateContext, results });
+    }
+  }
+
   private postSnapshot(sink: MessageSink, message: HostToWebviewMessage): void {
+    if (this.observationPending && 'data' in message) message = { ...message, status: 'stale' };
+    if ('data' in message && this.options.kev !== undefined) {
+      message = { ...message, data: { ...message.data,
+        kev: this.options.kev.presentation(message.data.rows, this.publicAdvisoryCheckEnabled()) } };
+    }
     if ('data' in message && this.updateContext !== undefined) {
       message = { ...message, data: { ...message.data, updateAdvisoryContext: this.updateContext,
-        updateAdvisories: this.publicAdvisoryCheckEnabled() ? this.updateAdvisories.results() : [] } };
+        updateAdvisories: this.updateAdvisories.results() } };
     }
+    const key = sink.presentationKey ?? sink;
+    const presentation = JSON.stringify(message);
+    if (this.presentations.get(key) === presentation) return;
     sink.postMessage(message);
+    this.presentations.set(key, presentation);
   }
 
   private enrichOfferedVersions(sink: MessageSink): void {
@@ -1000,7 +1095,7 @@ export class DashboardController {
     // scan has made the new rows eligible yet. Both fall back to the hard
     // path if their respective structural precondition does not hold.
     const effectiveReason: BackgroundRefreshReason =
-      reason === 'time' && !this.isEligible()
+      reason === 'time' && !this.hasCurrentResult()
         ? 'structural'
         : reason === 'local-mutation' && this.optionsGeneration !== this.revalidationGeneration
           ? 'structural'
@@ -1023,7 +1118,8 @@ export class DashboardController {
       !sourceWasCurrent || generationAtStart !== this.revalidationGeneration ||
       scanGeneration !== this.options.scanGeneration?.();
     const destination = sink;
-    sink = { postMessage: message => { if (!superseded()) destination.postMessage(message); } };
+    sink = { presentationKey: destination.presentationKey ?? destination,
+      postMessage: message => { if (!superseded()) destination.postMessage(message); } };
 
     // Announce that a revalidation is now actively running: a no-op if
     // there's nothing to carry (a cold start already posted its own
@@ -1071,7 +1167,7 @@ export class DashboardController {
     };
 
     try {
-      const result = await buildPackageRows(buildOptions);
+      const result = await buildDashboardRows(buildOptions);
       // The pipeline checks the signal at each stage boundary, but a run that
       // was already past the last boundary when the abort fired still resolves
       // normally. Superseded or disposed, its result, and any cache write,
@@ -1082,11 +1178,13 @@ export class DashboardController {
       const generatedAt = new Date().toISOString();
       const snapshot = toScanSnapshot({ ...result, ...scanSource.projectFacts });
       this.lastResult = snapshot;
+      this.refreshKev(snapshot.rows);
       this.lastResultSourceFingerprint = scanSource.sourceFingerprint;
       this.lastResultDiskReadGeneration = diskReadGeneration;
       this.lastGeneratedAt = generatedAt;
+      this.displayedValidatedAt = this.validatedAt;
       if (superseded()) return { status: 'superseded' };
-      this.persistSnapshot(snapshot, generatedAt, scanSource, performance);
+      if (this.observationComplete) this.persistSnapshot(snapshot, generatedAt, scanSource, performance);
       // Only rows from the latest confirmed disk read can grant authority.
       if (
         hasCompleteCoreData(snapshot) &&
@@ -1112,7 +1210,7 @@ export class DashboardController {
           this.options.canChangeProject,
           this.options.buildInfo,
           generatedAt,
-          this.readOnlyReason()
+          this.options
         )
       );
       this.enrichOfferedVersions(sink);
@@ -1125,7 +1223,7 @@ export class DashboardController {
         return { status: this.disposed ? 'cancelled' : 'superseded' };
       }
       if (isCancellation(cause)) return { status: 'cancelled' };
-      const error = dashboardError(cause, this.options.log);
+      const error = dashboardError(cause, this.options.log, this.options.lockfileName);
       // Nothing renderable at all: an unreadable manifest, an unsupported
       // lockfile version. Degraded-data failures never reach here: the
       // pipeline folds those into advisoriesError/auditUnavailable. If a good
@@ -1136,7 +1234,10 @@ export class DashboardController {
       }
       return { status: 'failed', error };
     } finally {
-      if (this.inFlight === controller) this.inFlight = undefined;
+      if (this.inFlight === controller) {
+        this.inFlight = undefined;
+        this.options.onScanSettled?.();
+      }
       performance.finish({ cancelled: controller.signal.aborted });
     }
   }

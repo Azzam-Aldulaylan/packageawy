@@ -1,10 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { writeFile } from 'node:fs/promises';
 import { build } from 'esbuild';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { isHostToWebviewMessage, isWebviewToHostMessage } from '../out/host/webviewProtocol.js';
+import { recoveryFixture } from './helpers/recovery.mjs';
 const require = createRequire(import.meta.url);
 const hooks = { slots: [], cursor: 0, deps: [], effects: [] };
 globalThis.__recoveryHooks = hooks;
@@ -89,6 +91,68 @@ test('Keep current is the per-file default, and deletion approval is separate fr
   assert.deepEqual(f.sent[0].choices, [{ id: file.id, current: file.current, action: 'restore', approveDeletion: true }]);
 });
 
+test('a restored rollback reviews the saved files before confirming deletion', () => {
+  const f = fixture('completed');
+  const message = 'Dependency files restored. Review the saved files and delete the backup to resume dependency changes.';
+  f.props.recovery = { ...f.props.recovery, restoredRollback: true, message,
+    files: [{ ...file, current: file.backup, progress: 'restored' }] };
+  assert.equal(isHostToWebviewMessage({ status: 'recovery', recovery: f.props.recovery }), true);
+  let tree = f.render();
+  assert.match(renderToStaticMarkup(tree), /Dependency files restored\. Review the saved files and delete the backup to resume dependency changes\./);
+  assert.doesNotMatch(renderToStaticMarkup(tree), /Reinstall did not run|Start recovery|File choices are complete/);
+  f.props.recovery = { ...f.props.recovery, reinstall: 'not-run' };
+  assert.match(renderToStaticMarkup(f.render()), /<p>Reinstall did not run\./);
+  assert.equal(button(tree, 'Review saved files').props.disabled, true);
+  assert.equal(button(tree, 'Delete backup'), undefined);
+  input(tree, 'checkbox')[0].props.onChange({ target: { checked: true } });
+  button(f.render(), 'Review saved files').props.onClick();
+  assert.deepEqual(f.sent, [{ type: 'start-recovery', stopped: true, claim: null }]);
+
+  f.props.recovery = { ...f.props.recovery, canDismiss: true, reinstall: 'succeeded' };
+  tree = f.render();
+  assert.match(renderToStaticMarkup(tree), /Reinstall completed\. You can check the project now\./);
+  assert.equal(button(tree, 'Apply file choices'), undefined);
+  assert.equal(button(tree, 'Delete backup and resume changes'), undefined);
+  button(tree, 'Delete backup').props.onClick();
+  tree = f.render();
+  assert.equal(button(tree, 'Delete backup and resume changes').props.disabled, true);
+  input(tree, 'checkbox')[0].props.onChange({ target: { checked: true } });
+  button(f.render(), 'Delete backup and resume changes').props.onClick();
+  assert.deepEqual(f.sent.at(-1), { type: 'dismiss-recovery', stopped: true, discardIncomplete: false });
+});
+
+test('keeping an edited lockfile clears the rollback reinstall result from the review', async t => {
+  const project = await recoveryFixture(t);
+  const journal = await project.prepare();
+  await writeFile(project.lockfile, 'installed');
+  await journal.record('rollback', 'intent');
+  assert.equal(await journal.adapter().compareAndSwap(project.lockfile, { exists: true, contents: Buffer.from('installed') },
+    { exists: true, contents: Buffer.from('original lockfile') }), 'restored');
+  journal.data.recoveryReinstall = 'succeeded';
+  assert.equal(await journal.finish('rolled-back'), false);
+
+  const f = fixture('completed');
+  f.props.recovery = (await project.inspect()).view;
+  assert.match(renderToStaticMarkup(f.render()), /Reinstall completed/);
+  await writeFile(project.lockfile, 'edited after rollback');
+  f.props.recovery = (await project.inspect()).view;
+  assert.doesNotMatch(renderToStaticMarkup(f.render()), /<p>(?:Reinstall|The reinstall)/);
+
+  const session = await project.open();
+  f.props.recovery = await session.presentation();
+  const tree = f.render();
+  assert.doesNotMatch(renderToStaticMarkup(tree), /<p>(?:Reinstall|The reinstall)/);
+  assert.deepEqual(input(tree, 'radio').map(node => node.props.checked), [true, false, true, false]);
+  button(tree, 'Apply file choices').props.onClick();
+  await session.apply(f.sent.at(-1).choices);
+  f.props.recovery = await session.presentation();
+  const result = renderToStaticMarkup(f.render());
+  assert.match(result, /No files restored.*File choices are complete/s);
+  assert.doesNotMatch(result, /Reinstall|Run your package manager install command/);
+  assert.equal((await project.inspect()).journal.data.recoveryReinstall, undefined);
+  assert.equal(await project.read('package-lock.json'), 'edited after rollback');
+});
+
 test('reopening only shows progress, closing is separate, and incomplete dismissal requires approval', () => {
   const f = fixture('incomplete'); f.props.recovery.canDismiss = true; f.props.recovery.canApply = true;
   let tree = f.render();
@@ -134,11 +198,42 @@ test('undo review explains its limits and keeps further changes available until 
 
 test('the undo review keeps its title after claiming the backup', () => {
   const f = fixture('undo-available');
+  f.props.recovery.undoOperation = 'removal';
+  f.props.recovery.operation = 'upgrade';
   f.render();
   f.props.recovery = { ...f.props.recovery, state: 'open', canApply: true };
   const html = renderToStaticMarkup(f.render());
-  assert.match(html, />Undo cleanup<\/h1>/);
+  assert.match(html, />Undo removal<\/h1>/);
   assert.doesNotMatch(html, /Dependency recovery/);
+});
+
+for (const [operation, name] of [
+  ['upgrade', 'upgrade'],
+  ['remediation', 'transitive fix'],
+  ['removal', 'removal'],
+  ['cleanup', 'cleanup'],
+]) test(`reopened recovery describes the saved ${name}`, async t => {
+  const storage = await recoveryFixture(t, { operation });
+  const journal = await storage.prepare();
+  await journal.finish('incomplete');
+  const session = await storage.open();
+  const f = fixture();
+  f.props.recovery = await session.presentation();
+  assert.equal(f.props.recovery.operation, operation);
+  assert.equal(f.props.recovery.undoOperation, undefined);
+  assert.ok(isHostToWebviewMessage({ status: 'recovery', recovery: f.props.recovery }));
+  const html = renderToStaticMarkup(f.render());
+  assert.ok(html.includes(`The ${name} will stay for files you did not restore. Deleting the backup cannot be undone.`));
+  assert.ok(html.includes(`saved a backup of your dependency files before the ${name}.`));
+  assert.match(html, />Dependency recovery<\/h1>/);
+});
+
+test('recovery with no known operation describes keeping the current files', () => {
+  const f = fixture('open');
+  assert.ok(isHostToWebviewMessage({ status: 'recovery', recovery: f.props.recovery }));
+  assert.equal(isHostToWebviewMessage({ status: 'recovery', recovery: { ...f.props.recovery, operation: 'unknown' } }), false);
+  const html = renderToStaticMarkup(f.render());
+  assert.match(html, /Files you did not restore will stay as they are\. Deleting the backup cannot be undone\./);
 });
 
 test('Undo defaults to restore but still requires approval to remove a file created by the change', () => {

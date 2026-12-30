@@ -30,6 +30,7 @@ test('transitive cancellation after a successful install leaves selected scripts
   const result = f.messages.findLast(message => message.status === 'remediation-apply-result')?.result;
   assert.ok(result, JSON.stringify(f.messages));
   assert.equal(result.outcome, 'cancelled'); assert.equal(result.verification, 'not-run');
+  assert.equal(result.noProjectChecks, undefined);
   assert.equal(result.rollback, 'succeeded'); assert.equal(result.checks[0].status, 'passed');
   for (const name of ['test', 'build']) {
     const check = result.checks.find(check => check.scriptName === name);
@@ -52,6 +53,13 @@ for (const rollback of ['conflict', 'failed']) test(`bulk upgrade result carries
   stored.requests.push({ package: 'left-pad', target: '1.3.1' });
   f.coordinator.options.platform.getSetting = (key, fallback) => key === 'upgrade.verificationScripts' ? ['test', 'build'] : fallback;
   f.coordinator.options.platform.showModalWarning = async () => 'Rollback';
+  const originalRecord = RecoveryJournal.prototype.record;
+  t.mock.method(RecoveryJournal.prototype, 'record', async function (name, phase) {
+    await originalRecord.call(this, name, phase);
+    if (name === 'rollback' && phase === 'intent' && rollback === 'conflict') {
+      await writeFile(f.project.manifestPath, JSON.stringify({ ...manifest, description: 'newer edit' }));
+    }
+  });
   const originalAdapter = RecoveryJournal.prototype.adapter;
   let restoreAttempted = false;
   RecoveryJournal.prototype.adapter = function () {
@@ -68,7 +76,6 @@ for (const rollback of ['conflict', 'failed']) test(`bulk upgrade result carries
   f.coordinator.options.platform.runProcess = async request => {
     const script = request.args.includes('run-script');
     if (!script) await writeFile(f.project.lockfilePath, lockfile(true).replaceAll('18.2.0', '18.3.0'));
-    if (script && rollback === 'conflict') await writeFile(f.project.manifestPath, JSON.stringify({ ...manifest, description: 'newer edit' }));
     return { onDidExit(listener) { setImmediate(() => listener(script ? 7 : 0)); return { dispose() {} }; } };
   };
   await f.confirm();

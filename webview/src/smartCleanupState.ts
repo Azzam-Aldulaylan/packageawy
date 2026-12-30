@@ -148,6 +148,7 @@ export interface SmartCleanupState {
   execution: SmartCleanupExecutionProgress | null;
   result: SmartCleanupResult | null;
   message: string | null;
+  dashboardRefreshed?: boolean;
   restore: SmartCleanupRestoreState | null;
 }
 
@@ -160,7 +161,7 @@ export type SmartCleanupAction =
   | { type: 'analysis-unsupported'; requestId: string; message: string }
   | { type: 'analysis-cancelled'; requestId: string; message: string }
   | { type: 'analysis-failed'; requestId: string; message: string }
-  | { type: 'source-invalidated'; message: string }
+  | { type: 'source-invalidated'; message: string; dashboardRefreshed?: boolean }
   | { type: 'source-stale'; message: string }
   | { type: 'operation-rejected'; message: string }
   | { type: 'toggle-category'; category: SmartCleanupCategory }
@@ -297,12 +298,14 @@ export function smartCleanupReducer(state: SmartCleanupState, action: SmartClean
       if (
         action.type === 'source-invalidated' && (
           state.restore !== null ||
+          (action.dashboardRefreshed === true && state.phase === 'stale' && !state.dashboardRefreshed) ||
           state.phase === 'executing' || state.phase === 'rolling-back' ||
           state.phase === 'complete' || state.phase === 'incomplete' ||
           state.phase === 'cancelled-rolled-back' || state.phase === 'unknown'
         )
       ) return state;
-      return { ...state, phase: 'stale', execution: null, selectedActionIds: new Set(), message: action.message };
+      return { ...state, phase: 'stale', execution: null, selectedActionIds: new Set(), message: action.message,
+        dashboardRefreshed: action.type === 'source-invalidated' && action.dashboardRefreshed === true };
     case 'operation-rejected':
       return state.plan === null
         ? state

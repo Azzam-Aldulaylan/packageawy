@@ -38,14 +38,19 @@ test('late removal results do not open a result for another confirmation', t => 
 const row = { dev: false, optional: false, upgradeTo: '5.0.0', upgradeReason: 'update', name: 'chalk', current: '4.1.2', range: '^4.1.2', wanted: '5.0.0', latest: '5.0.0', advisories: [], worstSeverity: null };
 const upgradeResult = { package: 'chalk', refreshId: 'refresh-upgrade', application: 'applied', install: 'succeeded', verification: 'passed', refreshingDerivedData: true, checks,
   changes: [{ packageName: 'chalk', previousVersion: '4.1.2', currentVersion: '5.0.0', requestedVersion: '5.0.0', declaredRange: '^5.0.0', classification: 'prod' }] };
+const source = { ...snapshot, data: { ...snapshot.data, rows: [row] } };
+const refreshed = { ...source, data: { ...source.data, generatedAt: 'refreshed', rows: [{ ...row, current: '5.0.1', range: '^5.0.1', wanted: '5.0.1', latest: '5.0.1', upgradeTo: null, upgradeReason: null }] } };
+const enrichment = { status: 'upgrade-enrichment-result', package: 'chalk', refreshId: 'refresh-upgrade' };
 function openManage(view) {
   view.find('Dashboard').props.onOpenManage('chalk'); view.render();
   return view.find('ManageDependencyModal');
 }
-function startUpgrade(view, source) {
-  view.event(source);
-  openManage(view).props.upgrade.onAnalyze('5.0.0'); view.render();
-  view.event({ status: 'upgrade-result', result: upgradeResult });
+function startUpgrade(view, initial, result = upgradeResult) {
+  view.event(initial);
+  const manage = openManage(view);
+  manage.props.onChangeTab('upgrade'); view.render();
+  manage.props.upgrade.onAnalyze('5.0.0'); view.render();
+  view.event({ status: 'upgrade-result', result });
 }
 for (const rollback of ['conflict', 'failed']) test(`standalone bulk result retains ${rollback} rollback details after upgrade-error`, t => {
   const view = appHarness(t);
@@ -61,9 +66,8 @@ for (const rollback of ['conflict', 'failed']) test(`standalone bulk result reta
 });
 test('Manage upgrade result keeps its origin through snapshot and enrichment terminal until dismissal', t => {
   const view = appHarness(t);
-  const source = { ...snapshot, data: { ...snapshot.data, rows: [row] } };
   startUpgrade(view, source);
-  for (const message of [source, { status: 'upgrade-enrichment-result', package: 'chalk', refreshId: 'refresh-upgrade', outcome: 'succeeded', structurallyCurrent: true }, source]) {
+  for (const message of [source, { ...enrichment, outcome: 'succeeded' }, source]) {
     assert.ok(view.find('ManageDependencyModal').props.upgradeResult);
     assert.equal(view.find('ChangeResultModal'), undefined);
     view.event(message);
@@ -74,11 +78,57 @@ test('Manage upgrade result keeps its origin through snapshot and enrichment ter
   assert.equal(openManage(view).props.upgradeResult, null);
 });
 
+for (const outcome of ['succeeded', 'failed', 'cancelled', 'superseded', 'no enrichment']) test(`Manage retains an upgrade result through a same project reload after ${outcome}`, t => {
+  const view = appHarness(t);
+  startUpgrade(view, source, { ...upgradeResult, refreshingDerivedData: outcome !== 'no enrichment' });
+  if (outcome === 'succeeded') view.event(source);
+  if (outcome !== 'no enrichment') view.event({ ...enrichment, outcome,
+    ...(outcome === 'failed' ? { error: { code: 'NETWORK', message: 'Try again.' } } : {}) });
+  const result = view.find('ManageDependencyModal').props.upgradeResult;
+  assert.equal(result.refreshingDerivedData, false);
+  for (const message of [{ ...source, status: 'stale' }, refreshed]) {
+    view.event(message);
+    const manage = view.find('ManageDependencyModal');
+    assert.equal(manage.props.activeTab, 'upgrade');
+    assert.equal(manage.props.upgradeResult, result);
+    assert.equal(view.find('ChangeResultModal'), undefined);
+  }
+  assert.equal(view.find('ManageDependencyModal').props.upgradeEnrichment, null);
+  assert.equal(view.find('ManageDependencyModal').props.row.current, '5.0.1');
+  assert.equal(view.find('Dashboard').props.data.rows[0].current, '5.0.1');
+  assert.equal(view.find('Dashboard').props.status, 'ready');
+});
+
+test('Manage retains an upgrade result while a reload has no row for the package', t => {
+  const view = appHarness(t);
+  const result = { ...upgradeResult, refreshingDerivedData: false };
+  startUpgrade(view, source, result);
+  for (const message of [{ status: 'loading' }, { ...snapshot, status: 'empty' }, { ...snapshot, status: 'empty' }]) {
+    view.event(message);
+    assert.equal(view.find('ManageDependencyModal').props.row.name, 'chalk');
+    assert.equal(view.find('ManageDependencyModal').props.upgradeResult, result);
+  }
+  assert.equal(view.find('Dashboard').props.data.rows.length, 0);
+});
+
+for (const outcome of ['changed', 'restored', 'resolved', 'unavailable']) test(`Manage clears an upgrade result when its backup is ${outcome}`, t => {
+  const view = appHarness(t);
+  const result = { ...upgradeResult, refreshingDerivedData: false, undoId: '11111111-1111-4111-8111-111111111111' };
+  startUpgrade(view, source, result);
+  view.event(refreshed);
+  view.event({ status: 'smart-cleanup-backup', analysisId: 'other-backup', outcome });
+  assert.equal(view.find('ManageDependencyModal').props.upgradeResult, result);
+  view.event({ status: 'smart-cleanup-backup', analysisId: result.undoId, outcome });
+  assert.equal(view.find('ManageDependencyModal').props.upgradeResult, null);
+  view.event(refreshed);
+  assert.equal(view.find('ManageDependencyModal').props.upgradeResult, null);
+});
+
 for (const paths of [path.posix, path.win32]) for (const phase of ['refreshing', 'succeeded', 'failed']) test(`project switch clears upgrade results and enrichment with ${paths.sep} paths after ${phase}`, t => {
   const view = appHarness(t);
   const source = { ...snapshot, data: { ...snapshot.data, rows: [row], project: { ...snapshot.data.project, id: paths.join('workspace', 'one'), manifestPath: paths.join('workspace', 'one', 'package.json') } } };
   startUpgrade(view, source);
-  const terminal = { status: 'upgrade-enrichment-result', package: 'chalk', refreshId: 'refresh-upgrade', outcome: phase === 'failed' ? 'failed' : 'succeeded', structurallyCurrent: true };
+  const terminal = { ...enrichment, ...(phase === 'failed' ? { outcome: 'failed', error: { code: 'NETWORK', message: 'Try again.' } } : { outcome: 'succeeded' }) };
   if (phase !== 'refreshing') view.event(terminal);
   const other = { ...source, data: { ...source.data, project: { ...source.data.project, id: paths.join('workspace', 'two'), manifestPath: paths.join('workspace', 'two', 'package.json') } } };
   view.event(other);
@@ -97,7 +147,7 @@ test('a standalone completed upgrade is dismissed when the selected project chan
   const view = appHarness(t);
   view.event(snapshot);
   view.event({ status: 'upgrade-result', result: upgradeResult });
-  view.event({ status: 'upgrade-enrichment-result', package: 'chalk', refreshId: 'refresh-upgrade', outcome: 'succeeded', structurallyCurrent: true });
+  view.event({ ...enrichment, outcome: 'succeeded' });
   assert.ok(view.find('ChangeResultModal'));
   view.event({ ...snapshot, data: { ...snapshot.data, project: { ...snapshot.data.project, id: 'other', manifestPath: path.join('other', 'package.json') } } });
   assert.equal(view.find('ChangeResultModal'), undefined);

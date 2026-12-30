@@ -5,7 +5,7 @@ import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import test from 'node:test';
 import { appHarness } from './helpers/app-harness.mjs';
-import { panel, until } from './helpers/dashboard-startup.mjs';
+import { panel, until, manifest as initialManifest } from './helpers/dashboard-startup.mjs';
 import { isHostToWebviewMessage, isWebviewToHostMessage } from '../out/host/webviewProtocol.js';
 
 const manage = view => view.find('ManageDependencyModal')?.props;
@@ -107,10 +107,10 @@ for (const reloadFails of [false, true]) {
     assert.equal(first.generation, 1);
     assert.equal(first.supersededAttemptId, s.initial.attemptId);
     assert.equal(first.delivery.kind, 'broadcast');
-    // A manifest save must hold the next generation until its raw-ID reload finishes.
+    // A changed manifest must hold the next generation until its raw-ID reload finishes.
     const manifest = path.join(s.root, 'a/package.json');
-    if (reloadFails) await writeFile(manifest, '{');
-    s.watchers.findLast(w => w.glob === 'package.json').listener();
+    await writeFile(manifest, reloadFails ? '{' : JSON.stringify({ ...JSON.parse(initialManifest), scripts: { test: 'clean-pkg' } }));
+    s.watchers.findLast(w => w.request?.files.includes(manifest)).listener(manifest);
     const latest = s.posted.findLast(m => m.status === 'usage-superseded');
     assert.equal(latest.generation, 2);
     assert.equal(latest.supersededAttemptId, first.attemptId);
@@ -128,7 +128,10 @@ for (const reloadFails of [false, true]) {
     assert.equal(terminal[0].sessionId, s.initial.sessionId);
     assert.equal(terminal[0].generation, 2);
     assert.equal(terminal[0].delivery.kind, 'broadcast');
-    if (!reloadFails) assert.equal(manage(s.view).usage.phase, 'done');
+    if (!reloadFails) {
+      assert.equal(manage(s.view).usage.phase, 'done');
+      assert.ok(terminal[0].analysis.result.references.some(reference => reference.kind === 'script'));
+    }
     else assert.equal(manage(s.view), undefined, 'a fatal manifest load closes Manage');
     assert.equal(s.view.sent.filter(m => m.type === 'where-used').length, 1, 'App leaves replacement ownership with the host');
     if (!reloadFails) {

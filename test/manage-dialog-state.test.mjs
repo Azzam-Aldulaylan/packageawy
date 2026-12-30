@@ -153,7 +153,7 @@ test('the app holds Manage removals and clears them on close and new reviews', (
   assert.match(app, /manageRemovalHeldPackage\(removalHold\)/);
   assert.match(app, /setManageRow\(null\);\s+setManageRemoval\(null\);/);
   assert.match(app, /resultInDialog: true as const/);
-  assert.match(app, /manageDialogRow\(manageRow, data\.rows, manageRemoval\)/);
+  assert.match(app, /manageDialogRow\(manageRow, manageData\.rows, manageRemoval\)/);
   assert.match(app, /removalRunning \|\|\s+removalImpact\.phase === 'analyzing'/);
 });
 

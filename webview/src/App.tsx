@@ -1,6 +1,6 @@
 import { ChangeResultContext } from './components/ChangeResult.js';
 import { ChangeResultModal, RemovalChangeResultModal, DisplayUnavailableReview } from './components/ChangeResultModal.js';
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import type { ReactElement } from 'react';
 import { createSnapshotRenderTracker } from './snapshotRender.js';
 
@@ -14,8 +14,10 @@ import { filterEmptyStateTitle } from '../../src/host/emptyStateCopy.js';
 import type { HygieneFilterId } from '../../src/host/hygieneFilter.js';
 import { hygieneFilterCounts, hygieneFilterPredicate } from '../../src/host/hygieneFilter.js';
 import { manageRemovalReadyPackage } from '../../src/host/manageRemovalFlow.js';
-import { partialResultsText } from '../../src/host/partialResultsCopy.js';
+import { dashboardReadOnlyReason, partialResultsText } from '../../src/host/partialResultsCopy.js';
 import { ADVISORY_CHECK_OFF_TEXT } from '../../src/host/severityDisplay.js';
+import { rowHasKev, type KevMatches, type KevPresentation } from '../../src/host/kevPresentation.js';
+import { KevContext } from './components/KnownExploited.js';
 import { signInHostsByPackage, updatesSettled } from '../../src/host/registrySignIn.js';
 import type { PageSize } from '../../src/host/pagination.js';
 import { DEFAULT_PAGE_SIZE, paginate } from '../../src/host/pagination.js';
@@ -64,7 +66,7 @@ import type { UpgradeAnalysisSections } from '../../src/host/upgradeAnalysisSect
 import { applyPartialSection, markPhaseLoading, WAITING_UPGRADE_ANALYSIS_SECTIONS } from '../../src/host/upgradeAnalysisSections.js';
 import { DependencyChangeContext, DependencyChangeStatus } from './components/DependencyChangeStatus.js';
 import { dependencyChangesBlocked, isUnknownChangeMessage } from '../../src/host/dependencyChangePresentation.js';
-import { keptChangeLabel, undoLabel, RECOVERY_MESSAGES } from '../../src/host/recoveryCopy.js';
+import { keptChangeLabel, recoveryActionLabel, undoLabel, RECOVERY_MESSAGES } from '../../src/host/recoveryCopy.js';
 import { UndoBackupContext, UndoChangeFeedback } from './components/UndoChangeButton.js';
 import { RecoveryScreen } from './components/RecoveryScreen.js';
 import { DashboardToolbar } from './components/DashboardToolbar.js';
@@ -121,7 +123,7 @@ import type { PendingRead } from './pendingRequests.js';
 import { ReadRequestNotice } from './components/ReadRequestNotice.js';
 import { vscode, requestIdentity, pendingRequests, watchReadRequests } from './vscodeApi.js';
 import { unavailableChange, applyStatusAnswer, type ChangeDisplayState } from './changeDisplayState.js';
-import { isOperationRequest } from '../../src/host/webviewProtocol.js';
+import { isOperationRequest, UPGRADE_CONFIRM_REFRESHING } from '../../src/host/webviewProtocol.js';
 import { failedRequestSettlement } from '../../src/host/failedRequestSettlement.js';
 
 function formatTime(iso: string): string {
@@ -151,6 +153,7 @@ interface SmartCleanupExecutionSnapshot {
   actionIds: readonly string[];
   packages: readonly string[];
   analysisId: string | null;
+  confirmed: boolean;
   /** Smart Cleanup analysis request, used to cancel the combined review. */
   requestId: string;
   removalRequestId: string;
@@ -179,6 +182,22 @@ interface UpgradeErrorState {
 
 export function App(): ReactElement {
   const [message, setMessage] = useState<HostToWebviewMessage | undefined>(undefined);
+  const [kev, setKev] = useState<KevPresentation | null | undefined>();
+  // Once the dashboard has been used, keep the displayed order until the next snapshot or sort.
+  const [kevOrdering, setKevOrdering] = useState<{ order: KevMatches | undefined; lateAttention: readonly string[] }>({
+    order: undefined, lateAttention: [],
+  });
+  const dashboardUsed = useRef(false);
+  useEffect(() => {
+    const events = ['pointerdown', 'click', 'keydown', 'scroll'] as const;
+    const markUsed = () => { dashboardUsed.current = true; };
+    for (const event of events) window.addEventListener(event, markUsed, { capture: true, passive: true });
+    return () => {
+      for (const event of events) window.removeEventListener(event, markUsed, { capture: true });
+    };
+  }, []);
+  const [observationCheckedAt, setObservationCheckedAt] = useState<string | undefined>();
+  const [observationPending, setObservationPending] = useState(false);
   const [unavailableReads, setUnavailableReads] = useState<PendingRead[]>([]);
   const [recovery, setRecovery] = useState<RecoveryPresentation | null>(null);
   const recoveryDiscoveryRequest = useRef<string | null>(null);
@@ -460,9 +479,19 @@ export function App(): ReactElement {
   const [upgradeResult, setUpgradeResult] = useState<UpgradeResultPresentation | null>(null);
   const upgradeResultRef = useRef<UpgradeResultPresentation | null>(null);
   const upgradeResultProjectKeyRef = useRef<string | null>(null);
+  const upgradeResultRowRef = useRef<PackageRow | undefined>(undefined);
   const [upgradeEnrichment, setUpgradeEnrichment] = useState<UpgradeEnrichmentUiState | null>(null);
   const upgradeEnrichmentRef = useRef<UpgradeEnrichmentUiState | null>(null);
   const pendingEnrichmentDashboardMessageRef = useRef<HostToWebviewMessage | null>(null);
+  const clearUpgradeResult = useCallback(() => {
+    upgradeResultRef.current = null;
+    upgradeResultProjectKeyRef.current = null;
+    upgradeResultRowRef.current = undefined;
+    setUpgradeResult(null);
+    upgradeEnrichmentRef.current = null;
+    setUpgradeEnrichment(null);
+    pendingEnrichmentDashboardMessageRef.current = null;
+  }, []);
   const [usageByPackage, setUsageByPackage] = useState<ReadonlyMap<string, UsageRequestState>>(() => new Map());
   const usageSessionPrefix = useRef(`${Date.now()}-${Math.random()}`);
   const usageSessionSequence = useRef(0);
@@ -500,6 +529,23 @@ export function App(): ReactElement {
   const smartCleanupRequestIdRef = useRef(0);
   const activeSmartCleanupRequestIdRef = useRef<string | null>(null);
   const smartCleanupExecutionRef = useRef<SmartCleanupExecutionSnapshot | null>(null);
+  const cancelSmartCleanupFinalCheck = useCallback(() => {
+    const snapshot = smartCleanupExecutionRef.current;
+    setRemovalRequest(null);
+    smartCleanupExecutionRef.current = null;
+    activeRemoveRef.current = null;
+    removeOriginRef.current = null;
+    setActiveRemove(null);
+    setActiveRemoveChanges([]);
+    setRemoveMatchTags(new Map());
+    setRemoveAnalysis(null);
+    setRemoveBusy(false);
+    setRemoveError(null);
+    setRemoveOrigin(null);
+    if (snapshot !== null) {
+      vscode.postMessage({ type: 'cancel-remove', analysisId: snapshot.analysisId, requestId: snapshot.requestId });
+    }
+  }, [setRemovalRequest]);
   const smartCleanupDrilldownRef = useRef(false);
   const dashboardDataRef = useRef<DashboardData | null>(null);
   const postUsageRequest = useCallback((type: 'where-used' | 'reanalyze-usage', packageName: string) => {
@@ -682,22 +728,22 @@ export function App(): ReactElement {
             openingUndoRef.current = null;
             setOpeningUndo(null);
           }
-          if (incoming.outcome === 'changed') {
-            // A restore can partially write before it stops. Drop the original
-            // result immediately rather than presenting its old success again.
-            if (upgradeResultRef.current?.undoId === incoming.analysisId) {
-              upgradeResultRef.current = null;
-              upgradeResultProjectKeyRef.current = null;
-              setUpgradeResult(null);
-              upgradeEnrichmentRef.current = null;
-              setUpgradeEnrichment(null);
+          // A restore can write partially. The outcome also identifies a
+          // backup the host has removed or can no longer open.
+          const upgrade = upgradeResultRef.current;
+          if (upgrade?.undoId === incoming.analysisId) {
+            clearUpgradeResult();
+            if (manageRowRef.current === upgrade.package && manageRemovalRef.current === null &&
+                !dashboardDataRef.current?.rows.some(row => row.name === upgrade.package)) {
+              manageRowRef.current = null;
+              setManageRow(null);
             }
-            setStandaloneRemoval(previous => previous !== null && 'result' in previous && previous.result.undoId === incoming.analysisId ? null : previous);
-            const removal = manageRemovalRef.current;
-            if (removal?.phase === 'result' && removal.result?.undoId === incoming.analysisId) setManageRemoval(null);
-            setRemediationByPackage(previous => new Map([...previous].filter(([, state]) =>
-              state.phase !== 'result' || state.result.undoId !== incoming.analysisId)));
           }
+          setStandaloneRemoval(previous => previous !== null && 'result' in previous && previous.result.undoId === incoming.analysisId ? null : previous);
+          const removal = manageRemovalRef.current;
+          if (removal?.phase === 'result' && removal.result?.undoId === incoming.analysisId) setManageRemoval(null);
+          setRemediationByPackage(previous => new Map([...previous].filter(([, state]) =>
+            state.phase !== 'result' || state.result.undoId !== incoming.analysisId)));
           dispatchSmartCleanup({ type: 'backup-updated', analysisId: incoming.analysisId, outcome: incoming.outcome });
           return;
         }
@@ -729,6 +775,11 @@ export function App(): ReactElement {
         }
 
         // Sent for each failed load or refresh over stale rows. Ends only the indicator.
+        case 'watch-observation': {
+          setObservationCheckedAt(incoming.showNote ? incoming.lastCheckedAt : undefined);
+          setObservationPending(incoming.pending ?? false);
+          return;
+        }
         case 'refresh-failed': {
           setRefreshStopped(true);
           return;
@@ -741,6 +792,28 @@ export function App(): ReactElement {
                 !sameUpdateAdvisoryContext(previous.data.updateAdvisoryContext, incoming.context)) return previous;
             return { ...previous, data: { ...previous.data, updateAdvisories: incoming.results } };
           });
+          return;
+        }
+        case 'kev-update': {
+          const current = dashboardDataRef.current;
+          if (current?.project.id === incoming.projectId && current.generatedAt === incoming.generatedAt &&
+              current.availability.advisories !== 'off') {
+            setKev(incoming.kev);
+            if (incoming.kev !== null) {
+              const matches = incoming.kev.matches;
+              if (!dashboardUsed.current) {
+                setKevOrdering({ order: matches, lateAttention: [] });
+                return;
+              }
+              const tagged = current.rows.filter(row => rowHasKev(row, matches)).map(row => row.name);
+              if (tagged.length > 0) {
+                setKevOrdering(previous => {
+                  const names = new Set([...previous.lateAttention, ...tagged]);
+                  return names.size === previous.lateAttention.length ? previous : { ...previous, lateAttention: [...names] };
+                });
+              }
+            }
+          }
           return;
         }
 
@@ -790,6 +863,7 @@ export function App(): ReactElement {
 
         case 'upgrade-result': {
           upgradeResultProjectKeyRef.current = dashboardDataRef.current === null ? null : smartCleanupProjectKey(dashboardDataRef.current);
+          upgradeResultRowRef.current = dashboardDataRef.current?.rows.find(row => row.name === incoming.result.package);
           const enrichment = beginUpgradeEnrichment(incoming.result);
           upgradeEnrichmentRef.current = enrichment;
           setUpgradeEnrichment(enrichment);
@@ -837,6 +911,15 @@ export function App(): ReactElement {
             pendingEnrichmentDashboardMessageRef.current = null;
             if (enrichedDashboard !== null && 'data' in enrichedDashboard) setMessage(enrichedDashboard);
           }
+          return;
+        }
+
+        case 'upgrade-confirm-retry': {
+          if (incoming.analysisId !== analysisIdRef.current) return;
+          const owner = upgradeAnalysisOwnersRef.current.get(incoming.analysisId);
+          if (owner?.dismissed) return;
+          setConfirmBusy(false);
+          setUpgradeError({ origin: owner?.origin ?? null, package: incoming.package, ...incoming.error });
           return;
         }
 
@@ -1546,19 +1629,31 @@ export function App(): ReactElement {
         case 'ready':
         case 'stale':
         case 'partial-error': {
+          if (incoming.status === 'fatal-error') setObservationPending(false);
           // A new snapshot, including a later stale announcement, shows its own state again.
           setRefreshStopped(false);
           // A dashboard snapshot is not necessarily a change
           // to the review the user is reading. Background enrichment must not
           // discard its results, target choice, or request correlation.
           const reviewEffect = upgradeReviewDashboardEffect(activeUpgradeRef.current, dashboardDataRef.current, incoming);
+          const cleanup = smartCleanupExecutionRef.current;
+          const finalCheckDiscarded = cleanup !== null && !cleanup.confirmed;
+          const invalidateCleanup = finalCheckDiscarded || ('data' in incoming &&
+            smartCleanupOpenRef.current && activeSmartCleanupRequestIdRef.current !== null && cleanup === null);
+          let projectChanged = false;
           let nextMessage = incoming;
           if ('data' in incoming) {
-            // Forget the Manage dialog when its package left this snapshot or
-            // the project changed. Otherwise a later snapshot that lists the
-            // package again (files reset outside VS Code) would reopen it.
+            // Keep Manage open for a result even if its package leaves the table.
             const previousData = dashboardDataRef.current;
-            const projectChanged = previousData !== null && smartCleanupProjectKey(previousData) !== smartCleanupProjectKey(incoming.data);
+            const previousProjectKey = previousData === null ? null : smartCleanupProjectKey(previousData);
+            const projectKey = smartCleanupProjectKey(incoming.data);
+            projectChanged = previousProjectKey !== null && previousProjectKey !== projectKey;
+            const nextKev = incoming.data.availability.advisories === 'off' ? null : incoming.data.kev;
+            setKev(nextKev);
+            if (previousData === null || projectChanged) dashboardUsed.current = false;
+            if (projectChanged || previousData?.generatedAt !== incoming.data.generatedAt) {
+              setKevOrdering({ order: nextKev?.matches, lateAttention: [] });
+            }
             if (projectChanged) {
               usageAttempts.current.clear();
               usageDialogSession.current = null;
@@ -1567,26 +1662,22 @@ export function App(): ReactElement {
               setRemediationByPackage(new Map());
               setCheckTerminals(new Map());
             }
-            if (projectChanged || (upgradeResultProjectKeyRef.current !== null && upgradeResultProjectKeyRef.current !== smartCleanupProjectKey(incoming.data))) {
-              upgradeResultRef.current = null;
-              upgradeResultProjectKeyRef.current = null;
-              setUpgradeResult(null);
-              upgradeEnrichmentRef.current = null;
-              setUpgradeEnrichment(null);
-              pendingEnrichmentDashboardMessageRef.current = null;
+            if (projectChanged || (upgradeResultProjectKeyRef.current !== null && upgradeResultProjectKeyRef.current !== projectKey)) {
+              clearUpgradeResult();
               setUpgradeOrigin(null);
             }
             const rememberedManageRow = manageRowRef.current;
-            const removalHold = manageRemovalAfterSnapshot(manageRemovalRef.current, smartCleanupProjectKey(incoming.data));
+            const removalHold = manageRemovalAfterSnapshot(manageRemovalRef.current, projectKey);
             if (removalHold !== manageRemovalRef.current) setManageRemoval(removalHold);
+            const heldUpgradePackage = upgradeResultRowRef.current?.name === rememberedManageRow ? rememberedManageRow : null;
             if (
               rememberedManageRow !== null &&
               manageRowAfterSnapshot(
                 rememberedManageRow,
-                previousData === null ? null : smartCleanupProjectKey(previousData),
-                smartCleanupProjectKey(incoming.data),
+                previousProjectKey,
+                projectKey,
                 incoming.data.rows.map((row) => row.name),
-                manageRemovalHeldPackage(removalHold)
+                heldUpgradePackage ?? manageRemovalHeldPackage(removalHold)
               ) === null
             ) {
               setManageRemoval(null);
@@ -1599,28 +1690,29 @@ export function App(): ReactElement {
             }
             dashboardDataRef.current = incoming.data;
             dashboardSnapshotStatusRef.current = incoming.status;
-            if (
-              smartCleanupOpenRef.current &&
-              activeSmartCleanupRequestIdRef.current !== null &&
-              smartCleanupExecutionRef.current === null
-            ) {
-              dispatchSmartCleanup({
-                type: 'source-invalidated',
-                message: 'The project dependency snapshot changed. Analyze Smart Cleanup again before removing anything.',
-              });
-            }
+          }
+          if (finalCheckDiscarded) {
+            activeSmartCleanupRequestIdRef.current = null;
+            cancelSmartCleanupFinalCheck();
+          }
+          if (invalidateCleanup) {
+            dispatchSmartCleanup({
+              type: 'source-invalidated',
+              dashboardRefreshed: !projectChanged,
+              message: projectChanged
+                ? 'The project dependency snapshot changed. Analyze Smart Cleanup again before removing anything.'
+                : finalCheckDiscarded
+                  ? 'The dashboard refreshed during the final check. Analyze again before removing anything.'
+                  : 'The dashboard refreshed. Analyze Smart Cleanup again before removing anything.',
+            });
           }
           const pendingUpgradeResult = upgradeResultRef.current;
           if (pendingUpgradeResult !== null && 'data' in incoming) {
             const enrichment = upgradeEnrichmentRef.current;
             if (completedDashboardSnapshotAbandonsUpgradeEnrichment(enrichment, incoming.status)) {
-              // A full authoritative reload completed after the targeted refresh
-              // had already failed/cancelled/been superseded. Abandon the old
-              // targeted result instead of calling it successful. This snapshot
-              // now owns the UI and its availability flags remain honest.
-              upgradeResultRef.current = null;
-              upgradeResultProjectKeyRef.current = null;
-              setUpgradeResult(null);
+              // The completed reload replaces the targeted refresh's data
+              // and availability flags. The operation result still describes
+              // the completed change.
               upgradeEnrichmentRef.current = null;
               setUpgradeEnrichment(null);
               pendingEnrichmentDashboardMessageRef.current = null;
@@ -1635,16 +1727,6 @@ export function App(): ReactElement {
                 status: 'stale',
                 data: applyUpgradeResultLocalFacts(incoming.data, pendingUpgradeResult),
               };
-            } else if (incoming.status === 'stale') {
-              // A later structural/manual revalidation supersedes the retained
-              // completion card. Time-only refreshes do not emit stale, so the
-              // result survives its enrichment replacement.
-              upgradeResultRef.current = null;
-              upgradeResultProjectKeyRef.current = null;
-              setUpgradeResult(null);
-              upgradeEnrichmentRef.current = null;
-              setUpgradeEnrichment(null);
-              pendingEnrichmentDashboardMessageRef.current = null;
             }
           }
           if (reviewEffect === 'reset') {
@@ -1674,16 +1756,18 @@ export function App(): ReactElement {
             // this warning or re-authorize a host-revoked analysis.
             setHardStaleAnalysisId(analysisIdRef.current);
           }
-          activeRemoveRef.current = null;
-          setActiveRemove(null);
-          setActiveRemoveChanges([]);
-          setRemoveMatchTags(new Map());
-          setRemoveAnalysis(null);
-          setRemoveBusy(false);
-          setRemoveError(null);
-          if (!(removeOriginRef.current === 'smart-cleanup' && smartCleanupExecutionRef.current !== null)) {
-            removeOriginRef.current = null;
-            setRemoveOrigin(null);
+          if (!finalCheckDiscarded) {
+            activeRemoveRef.current = null;
+            setActiveRemove(null);
+            setActiveRemoveChanges([]);
+            setRemoveMatchTags(new Map());
+            setRemoveAnalysis(null);
+            setRemoveBusy(false);
+            setRemoveError(null);
+            if (!(removeOriginRef.current === 'smart-cleanup' && smartCleanupExecutionRef.current !== null)) {
+              removeOriginRef.current = null;
+              setRemoveOrigin(null);
+            }
           }
           // A post-remediation dependency refresh is expected while the task is
           // applying or immediately after it reaches a verified/restored result.
@@ -1701,16 +1785,14 @@ export function App(): ReactElement {
           // Cache-age-only timer refreshes deliberately stay `ready`. Closing
           // the Manage dependency modal or
           // snapping it back to Overview on every one of those would fight the
-          // user out of a tab they're actively reading. The modal already
-          // self-heals if its row genuinely disappears from the new data. See
-          // the `row === undefined` check around ManageDependencyModal below.
+          // user out of a tab they're actively reading.
           // Usage-analysis results and unused findings are relative to the rows
           // a scan just replaced, never carried forward as if they still
           // describe the current dependency set. `cleanupState` itself is left
           // alone: a running "Analyze cleanup" scan is independent host-side
           // work this message doesn't affect. Host-owned usage replacements
           // also keep waiting across a same-project dependency reload.
-          if (pendingUpgradeResult === null) setUsageByPackage(previous => new Map(
+          if (!shouldQuarantineUpgradeDerivedData(upgradeEnrichmentRef.current)) setUsageByPackage(previous => new Map(
             [...previous].filter(([packageName, state]) => state.phase === 'analyzing' && usageAttempts.current.get(packageName)?.replacement === true)
           ));
           setCleanupFindings([]);
@@ -1807,11 +1889,9 @@ export function App(): ReactElement {
     dismissUndoOpening();
     pendingRequests.retireWhere(read => read.context.family === 'enrichment');
     setUnavailableReads([]);
-    upgradeResultRef.current = null;
-    upgradeResultProjectKeyRef.current = null;
-    setUpgradeResult(null);
+    clearUpgradeResult();
     setUpgradeOrigin(null);
-  }, [dismissUndoOpening]);
+  }, [clearUpgradeResult, dismissUndoOpening]);
 
   const changeProject = useCallback(() => {
     pendingRequests.clear();
@@ -1835,12 +1915,7 @@ export function App(): ReactElement {
     upgradeRequestOwnersRef.current.set(requestId, { origin: 'manage-dependency', packageName, dismissed: false });
     activeUpgradeRef.current = packageName;
     analysisIdRef.current = null;
-    upgradeResultRef.current = null;
-    upgradeResultProjectKeyRef.current = null;
-    setUpgradeResult(null);
-    upgradeEnrichmentRef.current = null;
-    setUpgradeEnrichment(null);
-    pendingEnrichmentDashboardMessageRef.current = null;
+    clearUpgradeResult();
     activeRequestIdRef.current = requestId;
     setActiveUpgrade(packageName);
     setActiveTarget(target);
@@ -1853,7 +1928,7 @@ export function App(): ReactElement {
     setUpgradeError(null);
     setUpgradeOrigin('manage-dependency');
     vscode.postMessage({ type: 'upgrade', package: packageName, target, requestId });
-  }, []);
+  }, [clearUpgradeResult]);
 
   const requestBulkUpgrade = useCallback((changes: readonly BulkUpgradeCandidate[]) => {
     const first = changes[0];
@@ -1862,12 +1937,7 @@ export function App(): ReactElement {
     upgradeRequestOwnersRef.current.set(requestId, { origin: 'dashboard', packageName: first.packageName, dismissed: false });
     activeUpgradeRef.current = first.packageName;
     analysisIdRef.current = null;
-    upgradeResultRef.current = null;
-    upgradeResultProjectKeyRef.current = null;
-    setUpgradeResult(null);
-    upgradeEnrichmentRef.current = null;
-    setUpgradeEnrichment(null);
-    pendingEnrichmentDashboardMessageRef.current = null;
+    clearUpgradeResult();
     activeRequestIdRef.current = requestId;
     setActiveUpgrade(first.packageName);
     setActiveTarget(first.targetVersion);
@@ -1884,10 +1954,11 @@ export function App(): ReactElement {
       changes: changes.map((change) => ({ package: change.packageName, target: change.targetVersion })),
       requestId,
     });
-  }, []);
+  }, [clearUpgradeResult]);
 
   const requestConfirmUpgrade = useCallback((securityAcknowledged = false) => {
     if (analysis === null) return;
+    setUpgradeError(null);
     setConfirmBusy(true);
     vscode.postMessage({
       type: 'confirm-upgrade',
@@ -1899,6 +1970,7 @@ export function App(): ReactElement {
 
   const requestUseSmartPlan = useCallback((securityAcknowledged = false) => {
     if (analysis === null) return;
+    setUpgradeError(null);
     setConfirmBusy(true);
     vscode.postMessage({
       type: 'use-smart-plan',
@@ -2071,8 +2143,9 @@ export function App(): ReactElement {
   const handleSelectFilter = useCallback((filter: SummaryFilterId) => {
     setSelectedFilter(filter);
     setSortState(null);
+    setKevOrdering({ order: kev?.matches, lateAttention: [] });
     setPage(1);
-  }, []);
+  }, [kev]);
 
   const handleSearchChange = useCallback((value: string) => {
     setSearch(value);
@@ -2091,8 +2164,9 @@ export function App(): ReactElement {
 
   const handleSort = useCallback((column: SortColumn) => {
     setSortState((previous) => nextColumnSortState(previous, column));
+    setKevOrdering({ order: kev?.matches, lateAttention: [] });
     setPage(1);
-  }, []);
+  }, [kev]);
 
   const handlePageSizeChange = useCallback((size: PageSize) => {
     setPageSize(size);
@@ -2184,21 +2258,14 @@ export function App(): ReactElement {
   const openManage = useCallback((packageName: string) => {
     pendingRequests.retireWhere(read => ['usage', 'upgrade-targets', 'upgrade-analysis', 'remediation-analysis', 'enrichment'].includes(read.context.family));
     setUnavailableReads([]);
-    if (upgradeResultRef.current?.package !== packageName) {
-      upgradeResultRef.current = null;
-      upgradeResultProjectKeyRef.current = null;
-      setUpgradeResult(null);
-      upgradeEnrichmentRef.current = null;
-      setUpgradeEnrichment(null);
-      pendingEnrichmentDashboardMessageRef.current = null;
-    }
+    if (upgradeResultRef.current?.package !== packageName) clearUpgradeResult();
     usageDialogSession.current = `${usageSessionPrefix.current}-${++usageSessionSequence.current}`;
     usageAttempts.current.clear();
     manageRowRef.current = packageName;
     setManageRow(packageName);
     setManageTab('overview');
     if (manageRemovalRef.current?.phase !== 'running') setManageRemoval(null);
-  }, [setManageRemoval]);
+  }, [clearUpgradeResult, setManageRemoval]);
 
   // Each Manage opening binds usage to its dialog session. During that session only a
   // missing entry retries (after a snapshot settles), never progress or errors.
@@ -2324,12 +2391,7 @@ export function App(): ReactElement {
     manageRowRef.current = null;
     setManageRow(null);
     setManageRemoval(null);
-    upgradeResultRef.current = null;
-    upgradeResultProjectKeyRef.current = null;
-    setUpgradeResult(null);
-    upgradeEnrichmentRef.current = null;
-    setUpgradeEnrichment(null);
-    pendingEnrichmentDashboardMessageRef.current = null;
+    clearUpgradeResult();
     setManageTab('overview');
     activeTargetRequestIdRef.current = null;
     setUpgradeTargetState({ phase: 'idle' });
@@ -2346,6 +2408,7 @@ export function App(): ReactElement {
     }
   }, [
     beginSmartCleanupReview,
+    clearUpgradeResult,
     dismissUndoOpening,
     dismissRemediationResult,
     removalImpact,
@@ -2396,6 +2459,8 @@ export function App(): ReactElement {
   // No message yet is the same user-visible state as an explicit loading one.
   const loading = message === undefined || message.status === 'loading';
   const data = message !== undefined && 'data' in message ? message.data : undefined;
+  const heldUpgradeRow = upgradeResult !== null && upgradeResult.package === manageRow ? upgradeResultRowRef.current : undefined;
+  const manageData = data ?? (heldUpgradeRow === undefined ? undefined : dashboardDataRef.current ?? undefined);
   useEffect(() => { setUnavailableReads([]); }, [data?.project.id]);
   const coreDataIncomplete =
     data !== undefined &&
@@ -2513,22 +2578,13 @@ export function App(): ReactElement {
       requestCancelRemovalImpact();
     }
     const execution = smartCleanupExecutionRef.current;
-    if (smartCleanupState.phase === 'confirming' && execution !== null) {
-      setRemovalRequest(null);
-      vscode.postMessage({ type: 'cancel-remove', analysisId: execution.analysisId, requestId: execution.requestId });
-      smartCleanupExecutionRef.current = null;
-      activeRemoveRef.current = null;
-      removeOriginRef.current = null;
-      setActiveRemove(null);
-      setActiveRemoveChanges([]);
-      setRemoveAnalysis(null);
-      setRemoveBusy(false);
-      setRemoveOrigin(null);
+    if (smartCleanupState.phase === 'confirming' && execution !== null && !execution.confirmed) {
+      cancelSmartCleanupFinalCheck();
       dispatchSmartCleanup({ type: 'back-to-review' });
     }
     activeSmartCleanupRequestIdRef.current = null;
     setSmartCleanupOpen(false);
-  }, [dismissUndoOpening, requestCancelRemovalImpact, setRemovalRequest, smartCleanupState.phase]);
+  }, [cancelSmartCleanupFinalCheck, dismissUndoOpening, requestCancelRemovalImpact, smartCleanupState.phase]);
 
   const openDependencyReviewFromSmartCleanup = useCallback((packageName: string, tab: ManageTabId) => {
     const currentData = dashboardDataRef.current;
@@ -2682,6 +2738,7 @@ export function App(): ReactElement {
       actionIds: [...actionIds],
       packages,
       analysisId: null,
+      confirmed: false,
       requestId: smartCleanupState.requestId,
       removalRequestId,
     };
@@ -2707,7 +2764,9 @@ export function App(): ReactElement {
 
   const confirmSmartCleanup = useCallback((analysisId: string) => {
     const snapshot = smartCleanupExecutionRef.current;
-    if (snapshot === null || snapshot.analysisId !== analysisId || removeAnalysis?.analysisId !== analysisId) return;
+    if (snapshot === null || snapshot.confirmed || snapshot.analysisId !== analysisId || removeAnalysis?.analysisId !== analysisId) return;
+    // A snapshot can arrive before React renders the executing phase.
+    snapshot.confirmed = true;
     setRemoveBusy(true);
     dispatchSmartCleanup({
       type: 'execution-started',
@@ -2730,40 +2789,14 @@ export function App(): ReactElement {
   }, []);
 
   const keepDependencyFromSmartCleanupConfirmation = useCallback((actionId: string) => {
-    setRemovalRequest(null);
-    const snapshot = smartCleanupExecutionRef.current;
-    if (snapshot !== null) {
-      vscode.postMessage({ type: 'cancel-remove', analysisId: snapshot.analysisId, requestId: snapshot.requestId });
-    }
-    smartCleanupExecutionRef.current = null;
-    activeRemoveRef.current = null;
-    removeOriginRef.current = null;
-    setActiveRemove(null);
-    setActiveRemoveChanges([]);
-    setRemoveMatchTags(new Map());
-    setRemoveAnalysis(null);
-    setRemoveBusy(false);
-    setRemoveError(null);
-    setRemoveOrigin(null);
+    cancelSmartCleanupFinalCheck();
     dispatchSmartCleanup({ type: 'keep-dependency', actionId });
-  }, [setRemovalRequest]);
+  }, [cancelSmartCleanupFinalCheck]);
 
   const backFromSmartCleanupConfirmation = useCallback(() => {
-    setRemovalRequest(null);
-    const snapshot = smartCleanupExecutionRef.current;
-    if (snapshot !== null) {
-      vscode.postMessage({ type: 'cancel-remove', analysisId: snapshot.analysisId, requestId: snapshot.requestId });
-    }
-    smartCleanupExecutionRef.current = null;
-    activeRemoveRef.current = null;
-    removeOriginRef.current = null;
-    setActiveRemove(null);
-    setActiveRemoveChanges([]);
-    setRemoveAnalysis(null);
-    setRemoveBusy(false);
-    setRemoveOrigin(null);
+    cancelSmartCleanupFinalCheck();
     dispatchSmartCleanup({ type: 'back-to-review' });
-  }, [setRemovalRequest]);
+  }, [cancelSmartCleanupFinalCheck]);
   // Disabled while an upgrade or removal is active: a manual refresh or
   // project switch mid-operation would race the scan (and, for a project
   // switch, a controller replacement) against a package.json/lockfile the
@@ -2774,6 +2807,7 @@ export function App(): ReactElement {
     (state) => state.phase === 'analyzing' || state.phase === 'applying'
   );
   const actionsDisabled =
+    observationPending ||
     openingUndo !== null ||
     recoveryBlocked ||
     loading ||
@@ -2849,10 +2883,15 @@ export function App(): ReactElement {
   }
 
   return (
-    <DependencyChangeContext.Provider value={{ task: dependencyTask, blocked: recoveryBlocked, protocolMismatch, displayUnavailable: displayBlocked, message: recovery?.message ?? RECOVERY_MESSAGES.blocked, retryDiscovery: recovery?.state === 'discovery-error', foreignBackup: recovery?.state === 'foreign', openRecovery: () => { if (recovery?.state !== 'discovery-error') setRecoveryOpen(true); vscode.postMessage({ type: 'inspect-recovery' }); } }}>
+    <DependencyChangeContext.Provider value={{ task: dependencyTask, blocked: recoveryBlocked, protocolMismatch, displayUnavailable: displayBlocked,
+      message: recovery?.state === 'incomplete' ? `${RECOVERY_MESSAGES.incompleteReview} ${recovery.message}` : recovery?.message ?? RECOVERY_MESSAGES.blocked,
+      retryDiscovery: recovery?.state === 'discovery-error', foreignBackup: recovery?.state === 'foreign', restoredRollback: recovery?.restoredRollback === true, openRecovery: () => { if (recovery?.state !== 'discovery-error') setRecoveryOpen(true); vscode.postMessage({ type: 'inspect-recovery' }); } }}>
     <ChangeResultContext.Provider value={{ analyze: refresh, analyzeDisabled: actionsDisabled, reveal: commandId => vscode.postMessage({ type: 'reveal-check-terminal', commandId }), terminals: checkTerminals }}>
     <UndoBackupContext.Provider value={{ entries: cleanupBackups, disabled: actionsDisabled, openingId: openingUndo, error: undoError, review: restoreSmartCleanup }}>
     <UpdateAdvisoryContext.Provider value={data?.availability.advisories === 'off' ? [] : data?.updateAdvisories ?? []}>
+    <KevContext.Provider value={{ kev, ...kevOrdering, openEntry: finding => {
+      vscode.postMessage({ type: 'open-kev-entry', package: finding.package, advisoryId: finding.advisoryId, path: [...finding.path] });
+    } }}>
     <VerificationOptInContext.Provider value={verificationOptInStore}>
     <main className="dashboard">
       {unavailableReview}
@@ -2873,6 +2912,7 @@ export function App(): ReactElement {
         {data !== undefined ? <DependencySearch value={search} onChange={handleSearchChange} /> : null}
       </header>
 
+      {observationCheckedAt ? <StatusBanner tone="info">{`Last checked at ${formatTime(observationCheckedAt)}. Refresh to check again.`}</StatusBanner> : null}
       {recoveryNotice ? <StatusBanner tone="info">{recoveryNotice}</StatusBanner> : null}
       {openingUndo !== null ? <StatusBanner tone="info" live="polite">Opening the backup...</StatusBanner> : null}
       {manageRow === null && !smartCleanupOpen && activeUpgrade === null && activeRemove === null ? <DependencyChangeStatus /> : null}
@@ -2884,7 +2924,7 @@ export function App(): ReactElement {
           {entry.label}: {RECOVERY_MESSAGES.foreign}
         </StatusBanner>
       ) : (
-        <StatusBanner key={entry.id} tone="warning" action={{ label: 'Start recovery', onClick: () => { setRecovery(null); setRecoveryOpen(true); vscode.postMessage({ type: 'inspect-recovery', id: entry.id }); } }}>
+        <StatusBanner key={entry.id} tone="warning" action={{ label: recoveryActionLabel(entry.classification === 'restored-rollback'), onClick: () => { setRecovery(null); setRecoveryOpen(true); vscode.postMessage({ type: 'inspect-recovery', id: entry.id }); } }}>
           Saved recovery files: {entry.label}
         </StatusBanner>
       )) : null}
@@ -3006,15 +3046,13 @@ export function App(): ReactElement {
         />
       ) : null}
 
-      {manageRow !== null && data !== undefined
+      {manageRow !== null && manageData !== undefined
         ? (() => {
-            const row = manageDialogRow(manageRow, data.rows, manageRemoval);
+            const row = manageDialogRow(manageRow, manageData.rows, manageRemoval) ?? heldUpgradeRow;
             if (row === undefined) return null;
             const heldRemoval = manageRemoval !== null && manageRemoval.row.name === row.name ? manageRemoval : null;
             const removalRunning = heldRemoval?.phase === 'running';
-            // The removed package is no longer in the project, so nothing
-            // else in this dialog can act on it.
-            const heldRowGone = heldRemoval !== null && !data.rows.some((candidate) => candidate.name === row.name);
+            const heldRowGone = !data?.rows.some((candidate) => candidate.name === row.name);
             const upgradeActive = upgradeOrigin === 'manage-dependency' && activeUpgrade === row.name;
             const removeActive =
               (removeOrigin === 'manage-dependency' && activeRemove === row.name) || pendingManageRemoval === row.name;
@@ -3037,7 +3075,7 @@ export function App(): ReactElement {
               remediationBusy ||
               cleanupState.phase === 'analyzing' ||
               (activeRemove !== null && !embeddedRemovalCanYield);
-            const manageUpgradeDisabled =
+            const manageUpgradeDisabled = observationPending ||
               recoveryBlocked ||
               removalRunning ||
               heldRowGone ||
@@ -3054,7 +3092,7 @@ export function App(): ReactElement {
               <ManageDependencyModal
                 requestNotice={readNotice}
                 row={row}
-                allRows={data.rows}
+                allRows={manageData.rows}
                 remediation={remediationByPackage.get(row.name)}
                 onDismissRemediation={() => dismissRemediationResult(row.name)}
                 removalImpact={removalImpact}
@@ -3064,9 +3102,11 @@ export function App(): ReactElement {
                 onChangeTab={setManageTab}
                 actionsDisabled={manageActionsDisabled}
                 upgradeDisabled={manageUpgradeDisabled}
-                updateResolutionAvailable={!data.availability.unavailableUpdatePackages.includes(row.name)}
-                advisoriesAvailable={data.availability.advisories === 'complete'}
-                advisoriesOff={data.availability.advisories === 'off'}
+                updateResolutionAvailable={!manageData.availability.unavailableUpdatePackages.includes(row.name)}
+                workspaceRootOutsideFolder={manageData.workspaceRootOutsideFolder}
+                packageManagerReadOnlyReason={manageData.otherPackageManager === undefined ? undefined : manageData.readOnlyReason}
+                advisoriesAvailable={manageData.availability.advisories === 'complete'}
+                advisoriesOff={manageData.availability.advisories === 'off'}
                 blockClose={
                   removalRunning ||
                   removalImpact.phase === 'analyzing' ||
@@ -3088,6 +3128,8 @@ export function App(): ReactElement {
                     upgradeError?.origin === 'manage-dependency' && upgradeError.package === row.name
                       ? upgradeError.message
                       : null,
+                  confirmRefreshing: upgradeError?.origin === 'manage-dependency' && upgradeError.package === row.name &&
+                    upgradeError.code === UPGRADE_CONFIRM_REFRESHING.code,
                   onAnalyze: (target) => requestUpgradeFromManage(row.name, target),
                   onTargetChange: (target) => changeManageUpgradeTarget(row.name, target),
                   onConfirm: requestConfirmUpgrade,
@@ -3172,6 +3214,7 @@ export function App(): ReactElement {
           dispatch={dispatchSmartCleanup}
           onClose={closeSmartCleanup}
           onAnalyze={startSmartCleanup}
+          dashboardRefreshing={message?.status === 'stale' && !refreshStopped}
           onCancelAnalysis={closeSmartCleanup}
           removalPreflight={removeOrigin === 'smart-cleanup' ? removeAnalysis : null}
           preflightBusy={removeOrigin === 'smart-cleanup' && removeBusy}
@@ -3196,6 +3239,7 @@ export function App(): ReactElement {
           targetVersion={activeTarget}
           currentVersion={data?.rows.find((row) => row.name === activeUpgrade)?.current ?? activeUpgradeChanges[0]?.currentVersion ?? 'Unknown'}
           error={upgradeError?.origin !== 'manage-dependency' ? upgradeError?.message ?? null : null}
+          confirmRefreshing={upgradeError?.origin !== 'manage-dependency' && upgradeError?.code === UPGRADE_CONFIRM_REFRESHING.code}
           analysis={analysis}
           pendingChanges={activeUpgradeChanges}
           publisherLtsByPackage={publisherLtsByPackage}
@@ -3230,6 +3274,7 @@ export function App(): ReactElement {
       ) : null}
     </main>
     </VerificationOptInContext.Provider>
+    </KevContext.Provider>
     </UpdateAdvisoryContext.Provider>
     </UndoBackupContext.Provider>
     </ChangeResultContext.Provider>
@@ -3306,6 +3351,7 @@ function Dashboard({
   // say both "refreshing" and which facts are unavailable. Status precedence
   // on the wire must never hide the latter.
   const degraded = partialResultsText(data);
+  const readOnlyReason = dashboardReadOnlyReason(data);
   // Only a convenience: the host independently rejects any upgrade request
   // against stale/revalidating data regardless of what this webview shows
   // (DashboardController.isEligible/beginRevalidation). This just keeps a
@@ -3324,7 +3370,9 @@ function Dashboard({
     !updatesSettled(data.availability) ||
     !advisoryFactsSettled(data);
 
-  const metrics = useMemo(() => summaryMetrics(data.rows), [data.rows]);
+  const { kev, order: kevOrder, lateAttention } = useContext(KevContext);
+  const matches = kev?.matches;
+  const metrics = useMemo(() => summaryMetrics(data.rows, matches), [data.rows, matches]);
   const unavailableUpdatePackages = useMemo(
     () => new Set(data.availability.unavailableUpdatePackages),
     [data.availability.unavailableUpdatePackages]
@@ -3359,18 +3407,22 @@ function Dashboard({
 
   const query = search.trim().toLowerCase();
   const filteredRows = useMemo(() => {
-    const matchesCard = summaryFilterPredicate(selectedFilter);
+    const matchesCard = summaryFilterPredicate(selectedFilter, kevOrder);
     const matchesType = dependencyTypeFilterPredicate(dependencyType);
     const matchesHygiene = hygieneFilterPredicate(hygieneFilter, hygieneFindings);
+    const late = new Set(selectedFilter === 'attention' ? lateAttention : []);
     const rows = data.rows.filter(
       (row) =>
-        matchesCard(row) &&
+        (matchesCard(row) || late.has(row.name)) &&
         matchesType(row) &&
         matchesHygiene(row) &&
         dependencyRowMatchesSearch(row, query)
     );
-    return sortRows(rows, sortState, selectedFilter);
-  }, [data.rows, selectedFilter, dependencyType, hygieneFilter, hygieneFindings, query, sortState]);
+    const ordered = sortRows(rows.filter(matchesCard), sortState, selectedFilter, kevOrder);
+    if (late.size === 0) return ordered;
+    const added = new Map(rows.filter(row => !matchesCard(row)).map(row => [row.name, row]));
+    return [...ordered, ...[...late].flatMap(name => added.get(name) ?? [])];
+  }, [data.rows, selectedFilter, dependencyType, hygieneFilter, hygieneFindings, query, sortState, kevOrder, lateAttention]);
 
   const pageResult = useMemo(
     () => paginate(filteredRows, page, pageSize),
@@ -3413,8 +3465,8 @@ function Dashboard({
         </StatusBanner>
       ) : null}
 
-      {data.readOnlyReason === undefined ? null : (
-        <StatusBanner tone="info">{data.readOnlyReason}</StatusBanner>
+      {readOnlyReason === undefined ? null : (
+        <StatusBanner tone="info">{readOnlyReason}</StatusBanner>
       )}
 
       {status === 'empty' ? (

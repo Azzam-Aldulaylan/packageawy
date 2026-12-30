@@ -1,4 +1,6 @@
 import { isFsError } from './expectedFsError.js';
+import { observeProjectInput } from './projectInputDependencies.js';
+import type { ProjectInputReason } from './projectInputDependencies.js';
 /**
  * pnpm settings that move, split or replace the lockfile pnpm writes, read
  * from every source this host can read without running pnpm.
@@ -31,7 +33,7 @@ export const PNPM_CONFIG_DEPENDENCIES_REASON =
   'This project loads pnpm configuration plugins, which can change where pnpm writes the lockfile. Changes are unavailable.';
 
 export type PnpmSettingsRefusal =
-  | { code: 'LOCKFILE_UNDETERMINED'; reason: string }
+  | { code: 'LOCKFILE_UNDETERMINED'; reason: string; lockfileDisabled?: true }
   | { code: 'PNPMFILE'; reason: string }
   | { code: 'PNPM_CONFIG_DEPENDENCIES'; reason: string };
 
@@ -94,7 +96,7 @@ function isDefault(value: unknown, allowed: SettingDefault, platform: NodeJS.Pla
   return separated === allowed.value;
 }
 
-function undetermined(detail: string): PnpmSettingsRefusal {
+function undetermined(detail: string): Extract<PnpmSettingsRefusal, { code: 'LOCKFILE_UNDETERMINED' }> {
   return { code: 'LOCKFILE_UNDETERMINED', reason: `${LOCKFILE_UNDETERMINED_REASON} ${detail}` };
 }
 
@@ -113,16 +115,19 @@ function settingRefusal(
   const allowed = LOCKFILE_SETTING_DEFAULTS.get(name) ?? null;
   // A value pnpm would expand from the environment is unknown here, so it counts as set.
   if (value === undefined || !isDefault(value, allowed, platform)) {
-    return undetermined(`Setting found: ${name} in ${source}.`);
+    const refusal = undetermined(`Setting found: ${name} in ${source}.`);
+    return (name === 'lockfile' || name === 'use-lockfile') && String(value).trim().toLowerCase() === 'false'
+      ? { ...refusal, lockfileDisabled: true } : refusal;
   }
   return null;
 }
 
 type SourceText = { status: 'absent' } | { status: 'read'; text: string } | { status: 'unreadable' };
 
-async function readSource(filePath: string, strict = false): Promise<SourceText> {
+async function readSource(filePath: string, strict = false, reason?: ProjectInputReason): Promise<SourceText> {
   try {
-    return { status: 'read', text: await readFile(filePath, 'utf8') };
+    return { status: 'read', text: await (reason === undefined ? readFile(filePath, 'utf8')
+      : observeProjectInput(filePath, reason, 'read', () => readFile(filePath, 'utf8'))) };
   } catch (cause) {
     if (!(strict ? isMissingPathError(cause) : isFsError(cause))) throw cause;
     return isMissingPathError(cause) ? { status: 'absent' } : { status: 'unreadable' };
@@ -140,9 +145,10 @@ async function checkNpmrc(
   label: string,
   environment: PnpmSettingsEnvironment,
   redirected = false,
-  strict = false
+  strict = false,
+  selectedSource = false
 ): Promise<PnpmSettingsRefusal | null> {
-  const source = await readSource(filePath, strict);
+  const source = await readSource(filePath, strict, selectedSource ? 'pnpm-config' : undefined);
   if (source.status === 'absent') return null;
   if (source.status === 'unreadable') return undetermined(`Could not read ${label}.`);
   const redirects: Array<{ name: string; value: string | undefined }> = [];
@@ -342,7 +348,7 @@ export interface PnpmSettingsInput {
 
 async function hasPnpmfile(dir: string, strict: boolean): Promise<boolean | 'unreadable'> {
   for (const name of ['.pnpmfile.cjs', '.pnpmfile.mjs']) {
-    const source = await readSource(path.join(dir, name), strict);
+    const source = await readSource(path.join(dir, name), strict, 'pnpmfile');
     if (source.status === 'read') return true;
     if (source.status === 'unreadable') return 'unreadable';
   }
@@ -350,7 +356,7 @@ async function hasPnpmfile(dir: string, strict: boolean): Promise<boolean | 'unr
 }
 
 async function rootManifestConfigDependencies(root: string, strict: boolean): Promise<boolean | 'unreadable'> {
-  const source = await readSource(path.join(root, 'package.json'), strict);
+  const source = await readSource(path.join(root, 'package.json'), strict, 'pnpm-config');
   if (source.status === 'absent') return false;
   if (source.status === 'unreadable') return 'unreadable';
   try {
@@ -394,7 +400,9 @@ export async function findPnpmLockfileOverride(input: PnpmSettingsInput): Promis
   for (const [filePath, label] of npmrcSources) {
     if (seen.has(filePath)) continue;
     seen.add(filePath);
-    const refusal = await checkNpmrc(filePath, label, environment, false, strict);
+    const refusal = await checkNpmrc(filePath, label, environment, false, strict,
+      filePath === path.join(projectDir, '.npmrc') || filePath === path.join(workspaceRoot, '.npmrc')
+      || filePath === path.join(environment.homeDir, '.npmrc'));
     if (refusal !== null) return refusal;
   }
   for (const configDir of pnpmConfigDirs(environment)) {

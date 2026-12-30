@@ -11,7 +11,7 @@ on:
         type: string
         required: true
       pre_release:
-        description: Publish as a pre-release (odd minor versions are pre-releases)
+        description: Publish as a pre-release
         type: boolean
         default: false
       publish_marketplace:
@@ -85,9 +85,7 @@ jobs:
       # Fails when the changelog has no dated section for this version, when
       # the tag already exists, or when a store already has this version.
       - name: Release checks
-        env:
-          PRE_RELEASE: ${{ inputs.pre_release }}
-        run: node scripts/release/release-checks.mjs verify --pre-release "$PRE_RELEASE"
+        run: node scripts/release/release-checks.mjs verify
 
       - name: Typecheck
         run: npm run typecheck

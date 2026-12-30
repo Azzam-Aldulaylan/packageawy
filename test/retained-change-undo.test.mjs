@@ -49,6 +49,10 @@ for (const hostKind of ['vscode', 'jetbrains']) for (const operation of ['remova
     await f.confirm();
     const result = f.messages.findLast(m => ['remove-result', 'upgrade-result', 'remediation-apply-result'].includes(m.status))?.result;
     assert.ok(result?.undoId, JSON.stringify(f.messages));
+    if (operation === 'remediation') {
+      assert.equal(result.verification, 'passed');
+      assert.equal(result.noProjectChecks, true);
+    }
     const entry = f.messages.findLast(m => m.status === 'smart-cleanup-backups').entries[0];
     assert.equal(entry.analysisId, result.undoId);
     assert.equal(entry.operation, operation);

@@ -5,6 +5,7 @@
  * type says null.
  */
 
+import type { ExactFileWatchEvent } from '../exactFileWatchMatcher.js';
 import type { WorkspaceFolder } from '../hostPlatform.js';
 
 export type StorageSnapshot = Record<string, unknown>;
@@ -18,6 +19,7 @@ export interface InitializeParams {
   settings: Record<string, unknown>;
   workspaceState: StorageSnapshot;
   globalState: StorageSnapshot;
+  cacheDirectory?: string;
   /** Shown in the dashboard footer. */
   clientVersion?: string;
 }
@@ -42,6 +44,8 @@ export interface DidChangeSettingsParams {
 export interface FileDidChangeParams {
   watchId: number;
   paths: string[];
+  eventVersion?: 1;
+  events?: ExactFileWatchEvent[];
 }
 
 export interface ProcessDidExitParams {
@@ -94,6 +98,7 @@ export interface ShowModalParams {
 }
 
 export interface ShowQuickPickParams {
+  promptId?: string;
   items: { label: string; description?: string; detail?: string }[];
   options: {
     title: string;
@@ -136,7 +141,12 @@ export const Methods = {
   storageUpdate: 'storage/update',
   filesFind: 'files/find',
   filesWatch: 'files/watch',
+  /** Replace exact identities on an existing parent. Returns the original readiness reply shape. */
+  filesWatchExact: 'files/watchExact',
   filesDidChange: 'files/didChange',
+  filesObservationPending: 'files/observationPending',
+  filesRetryObservation: 'files/retryObservation',
+  filesReleaseObservation: 'files/releaseObservation',
   filesUnwatch: 'files/unwatch',
   filesWatchPaths: 'files/watchPaths',
   gitWatchHead: 'git/watchHead',
@@ -149,6 +159,7 @@ export const Methods = {
   showMessage: 'window/showMessage',
   showModal: 'window/showModal',
   showQuickPick: 'window/showQuickPick',
+  promptOpened: 'window/promptOpened',
   processStart: 'process/start',
   processDidExit: 'process/didExit',
   processTerminate: 'process/terminate',
@@ -163,5 +174,6 @@ export const Methods = {
   webviewDidDispose: 'webview/didDispose',
   webviewReveal: 'webview/reveal',
   openManifest: 'dashboard/openManifest',
+  dashboardRefresh: 'dashboard/refresh',
   cancelRequest: '$/cancelRequest',
 } as const;

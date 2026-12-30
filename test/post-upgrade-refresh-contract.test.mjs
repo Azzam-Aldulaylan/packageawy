@@ -13,7 +13,7 @@ test('upgrade result keeps Manage context, patches local facts, and preserves us
   assert.doesNotMatch(resultBranch, /setManageRow\(/);
   assert.doesNotMatch(resultBranch, /setManageTab\(/);
   assert.doesNotMatch(resultBranch, /setUsageByPackage\(/);
-  assert.match(app, /if \(pendingUpgradeResult === null\) setUsageByPackage\(previous => new Map\(/);
+  assert.match(app, /if \(!shouldQuarantineUpgradeDerivedData\(upgradeEnrichmentRef\.current\)\) setUsageByPackage\(previous => new Map\(/);
 });
 
 test('Manage renders completion and section-level refreshing states without blanking usage', () => {
@@ -48,5 +48,5 @@ test('only a correlated enrichment terminal, never an arbitrary dashboard snapsh
   const snapshotBranch = app.slice(app.indexOf('// A dashboard snapshot is not necessarily a change'), app.indexOf('activeUpgradeRef.current = null', app.indexOf('// A dashboard snapshot is not necessarily a change')));
   assert.doesNotMatch(snapshotBranch, /refreshingDerivedData: false/);
   assert.match(snapshotBranch, /completedDashboardSnapshotAbandonsUpgradeEnrichment/);
-  assert.match(snapshotBranch, /setUpgradeResult\(null\)/);
+  assert.doesNotMatch(snapshotBranch.slice(snapshotBranch.indexOf('const pendingUpgradeResult')), /clearUpgradeResult\(|setUpgradeResult\(/);
 });

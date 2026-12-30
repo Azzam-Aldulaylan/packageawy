@@ -18,11 +18,13 @@ import semver from 'semver';
 import type { AuditRunner } from './audit/npmAudit.js';
 import { runNpmAudit, mapFixAvailableToDirectDependencies, auditUnavailableReasonFor } from './audit/npmAudit.js';
 import type { AuditUnavailableReason, DiagnosticArea } from './diagnostics.js';
+import { registryHost, versionListFailureFromFetch } from './diagnostics.js';
 import { worstSeverity, resolveUpgradeTarget } from './advisories/aggregate.js';
 import { advisoryCoverageByRoot, attributeAdvisories } from './advisories/attribution.js';
 import { attachPatchedVersions, distinctFlaggedPackages } from './advisories/remediation.js';
 import { buildBulkRequestBody, fetchBulkAdvisories } from './advisories/bulk.js';
-import { enrichAdvisoriesWithGitHubIdentifiers, GITHUB_ADVISORIES_API } from './advisories/githubIdentifiers.js';
+import { enrichGitHubAdvisories } from './advisories/githubIdentifiers.js';
+import type { GitHubAdvisoryEvidence } from './advisories/githubIdentifiers.js';
 import { directNodes } from './lockfile/parse.js';
 import { buildDependencyGraph } from './lockfile/build.js';
 import { npmAlias } from './lockfile/identity.js';
@@ -31,16 +33,18 @@ import type { DependencyFinding } from './hygiene/index.js';
 import { isCatalogSpecifier, parseManifest } from './manifest/parse.js';
 import type { PerformanceRecorder } from './performance/measurement.js';
 import { NOOP_PERFORMANCE_RECORDER } from './performance/measurement.js';
+import { instrumentEtagStore, instrumentHttpClient } from './pipelineInstrumentation.js';
 import type { HttpClient } from './registry/http.js';
 import { FetchError } from './registry/http.js';
 import type { EtagStore, VersionRequest } from './registry/versions.js';
-import { ABBREVIATED_ACCEPT, fetchAllVersions, fetchPackument } from './registry/versions.js';
+import { fetchAllVersions, fetchPackument } from './registry/versions.js';
 import type { PackumentDoc } from './registry/versions.js';
 import { DEFAULT_CONCURRENCY, runPool } from './registry/pool.js';
 import { limitMetadataRequests } from './registry/requestLimiter.js';
-import { registryForPackage } from './registry/npmrc.js';
+import { scanResources } from './registry/scanResources.js';
+import { BlockedRegistryError, registryForPackage } from './registry/npmrc.js';
 import { resolveUpgradeCandidate } from './upgrade/candidate.js';
-import type { Advisory, AttributedAdvisory, FixAvailable, PackageRow, ScanDataAvailability, VersionInfo } from './types.js';
+import type { Advisory, AttributedAdvisory, FixAvailable, PackageRow, RegistryConnectionFailureGroup, ScanDataAvailability, VersionInfo } from './types.js';
 import type { PackageManagerKind, ResolvedRegistry } from './types.js';
 
 export interface BuildPackageRowsOptions {
@@ -146,61 +150,15 @@ function throwIfAborted(signal: AbortSignal | undefined): void {
   }
 }
 
-function instrumentEtagStore(store: EtagStore, recorder: PerformanceRecorder): EtagStore {
-  if (!recorder.enabled) return store;
-  return {
-    get(key) {
-      const value = store.get(key);
-      if (value !== undefined) recorder.increment('ETag cache hits');
-      return value;
-    },
-    set(key, value) {
-      store.set(key, value);
-    },
-    delete(key) {
-      store.delete(key);
-    },
-  };
-}
-
-function instrumentHttpClient(client: HttpClient, recorder: PerformanceRecorder): HttpClient {
-  if (!recorder.enabled) return client;
-  return {
-    async get(url, options) {
-      const isGitHubAdvisory =
-        url.startsWith(`${GITHUB_ADVISORIES_API}/`) || url.startsWith(`${GITHUB_ADVISORIES_API}?`);
-      recorder.increment(isGitHubAdvisory ? 'GitHub advisory requests' : 'registry requests');
-      if (!isGitHubAdvisory) {
-        const kind = url.endsWith('/latest') ? '/latest'
-          : options?.headers?.accept === ABBREVIATED_ACCEPT ? 'packument'
-          : url.endsWith('/dist-tags') ? 'dist-tags' : 'exact-version';
-        recorder.increment(`${kind} requests`);
-      }
-      const response = await client.get(url, options);
-      recorder.increment(isGitHubAdvisory ? 'GitHub advisory response wire bytes' : 'registry response wire bytes', response.wireBytes);
-      if (response.status === 304) recorder.increment('304 responses');
-      return response;
-    },
-    async post(url, body, options) {
-      recorder.increment('registry requests');
-      recorder.increment('bulk advisory requests');
-      recorder.increment('bulk advisory request bytes', Buffer.byteLength(body));
-      const response = await client.post(url, body, options);
-      recorder.increment('registry response wire bytes', response.wireBytes);
-      if (response.status === 304) recorder.increment('304 responses');
-      return response;
-    },
-  };
-}
-
 export async function buildPackageRows(
   options: BuildPackageRowsOptions
 ): Promise<BuildPackageRowsResult> {
   const { root, manifestText, lockfileText, registry, signal } = options;
   const recorder = options.performance ?? NOOP_PERFORMANCE_RECORDER;
-  const httpClient = instrumentHttpClient(options.httpClient, recorder);
+  const resources = scanResources(options.httpClient, options.etagStore, signal);
+  const httpClient = instrumentHttpClient(resources.httpClient, recorder);
   const metadataClient = limitMetadataRequests(httpClient, options.concurrency);
-  const etagStore = instrumentEtagStore(options.etagStore, recorder);
+  const etagStore = instrumentEtagStore(resources.etagStore, recorder);
   const resolvedRegistry = options.resolvedRegistry;
   const registryFor = (name: string): string =>
     resolvedRegistry === undefined ? registry : registryForPackage(resolvedRegistry, name);
@@ -226,7 +184,7 @@ export async function buildPackageRows(
   recorder.setMetadata('graph nodes', graph.nodes.size);
 
   const packumentPromises = new Map<string, Promise<PackumentDoc>>();
-  const loadPackument = (
+  const loadPackument = async (
     name: string,
     reason: 'version resolution' | 'patched version' | 'upgrade-target fallback',
     requestSignal?: AbortSignal
@@ -290,11 +248,16 @@ export async function buildPackageRows(
   let knownFlaggedPackages = new Set<string>();
   let advisoryRequestSettled = advisoryCheckOff;
   if (!advisoryCheckOff) options.onProgress?.({ stage: 'advisories' });
-  const advisoryPromise: Promise<{ advisoriesByName: Map<string, Advisory[]>; advisoriesError?: FetchError }> = (async () => {
+  const advisoryPromise: Promise<{
+    advisoriesByName: Map<string, Advisory[]>;
+    evidenceByGhsa?: Map<string, GitHubAdvisoryEvidence>;
+    advisoriesError?: FetchError;
+  }> = (async () => {
     if (advisoryCheckOff) return { advisoriesByName: new Map<string, Advisory[]>() };
     const bulkRequestBody = buildBulkRequestBody(graph);
     const endAdvisoryRequest = recorder.start('bulk advisory request');
     let advisoriesByName = new Map<string, Advisory[]>();
+    let evidenceByGhsa = new Map<string, GitHubAdvisoryEvidence>();
     let advisoriesError: FetchError | undefined;
     try {
       const npmAdvisories = await fetchBulkAdvisories(httpClient, bulkRequestBody, signal, advisoryEnabled);
@@ -304,7 +267,7 @@ export async function buildPackageRows(
         // patched-version stage consumes its result and reports progress.
         loadPackument(name, 'patched version', signal).catch(() => {});
       }
-      advisoriesByName = await enrichAdvisoriesWithGitHubIdentifiers(httpClient, etagStore, npmAdvisories, signal);
+      ({ advisoriesByName, evidenceByGhsa } = await enrichGitHubAdvisories(httpClient, etagStore, npmAdvisories, signal));
     } catch (cause) {
       advisoriesError =
         cause instanceof FetchError
@@ -315,7 +278,7 @@ export async function buildPackageRows(
     }
     endAdvisoryRequest({ packages: advisoriesByName.size });
     recorder.setMetadata('advisory packages', advisoriesByName.size);
-    return advisoriesError === undefined ? { advisoriesByName } : { advisoriesByName, advisoriesError };
+    return advisoriesError === undefined ? { advisoriesByName, evidenceByGhsa } : { advisoriesByName, advisoriesError };
   })();
 
   // --- versions -------------------------------------------------------
@@ -328,8 +291,7 @@ export async function buildPackageRows(
     name: node.registryName ?? node.name,
     range: npmAlias(node.range)?.range ?? node.range,
     installed: node.version,
-    exactPinEligible: registryFor(node.registryName ?? node.name).replace(/\/+$/, '') === 'https://registry.npmjs.org' &&
-      node.unresolvable === undefined && node.registryName === undefined &&
+    exactPinEligible: node.unresolvable === undefined && node.registryName === undefined &&
       npmAlias(node.range) === null && semver.valid(node.range) === node.range &&
       node.version === node.range && semver.prerelease(node.range) === null,
   }));
@@ -354,9 +316,13 @@ export async function buildPackageRows(
   const endVersions = recorder.start('version metadata resolution');
   const settled = await fetchAllVersions(fetchOptions, requests);
   endVersions({ requests: requests.length });
+  throwIfAborted(signal);
   const versionsByName = new Map<string, VersionInfo>();
   const unavailableUpdatePackages: string[] = [];
+  const blockedRegistryUpdates = new Map<string, string>();
   const signInPackagesByHost = new Map<string, string[]>();
+  const insecurePackagesByHost = new Map<string, string[]>();
+  const connectionFailures = new Map<string, RegistryConnectionFailureGroup>();
   versionNodes.forEach((node, i) => {
     const result = settled[i];
     // A per-package failure is simply an absent entry: that row renders with
@@ -366,20 +332,40 @@ export async function buildPackageRows(
       return;
     }
     unavailableUpdatePackages.push(node.name);
-    if (result?.error.code !== 'CANCELLED' && signal?.aborted !== true) {
+    if (result?.error instanceof BlockedRegistryError) {
+      blockedRegistryUpdates.set(node.name, result.error.setting);
+      return;
+    }
+    const code = result?.error.code ?? 'UNKNOWN';
+    const registryUrl = registryFor(node.registryName ?? node.name);
+    if (code !== 'CANCELLED' && signal?.aborted !== true) {
       options.onDiagnostic?.({
         area: 'update-check',
-        code: result?.error.code ?? 'UNKNOWN',
+        code,
         packageName: node.name,
-        // Aliases are fetched under their registry name, so name that registry.
-        registryUrl: registryFor(node.registryName ?? node.name),
+        registryUrl,
       });
     }
-    const host = result?.error.code === 'REGISTRY_AUTH_REQUIRED' ? result.error.registryHost : undefined;
-    if (host !== undefined) {
+    const host = result?.error.registryHost;
+    const status = result?.error.status;
+    if (code === 'REGISTRY_AUTH_REQUIRED' && (status === 401 || status === 403) && host !== undefined) {
       const packages = signInPackagesByHost.get(host) ?? [];
       packages.push(node.name);
       signInPackagesByHost.set(host, packages);
+    }
+    if (versionListFailureFromFetch(code, registryUrl) === 'insecure-registry') {
+      const insecureHost = registryHost(registryUrl);
+      if (insecureHost === undefined) return;
+      const packages = insecurePackagesByHost.get(insecureHost) ?? [];
+      packages.push(node.name);
+      insecurePackagesByHost.set(insecureHost, packages);
+    }
+    const reason = result?.error.connectionFailure;
+    if (reason !== undefined && host !== undefined) {
+      const key = `${reason}:${host}`;
+      const group = connectionFailures.get(key) ?? { registryHost: host, packages: [], reason };
+      group.packages.push(node.name);
+      connectionFailures.set(key, group);
     }
   });
   throwIfAborted(signal);
@@ -388,7 +374,7 @@ export async function buildPackageRows(
   // If versions won the race, make the remaining wait explicit in the
   // loading UI instead of leaving it at "versions N of N".
   if (!advisoryRequestSettled) options.onProgress?.({ stage: 'advisories' });
-  const { advisoriesByName, advisoriesError } = await advisoryPromise;
+  const { advisoriesByName, evidenceByGhsa, advisoriesError } = await advisoryPromise;
   throwIfAborted(signal);
 
   const endAttribution = recorder.start('advisory attribution');
@@ -426,7 +412,7 @@ export async function buildPackageRows(
       if (result?.ok === true) packumentsByPackage.set(name, result.value.versions);
     });
     endPatchedVersions({ packages: names.length });
-    attributed = attachPatchedVersions(attributed, packumentsByPackage);
+    attributed = attachPatchedVersions(attributed, packumentsByPackage, evidenceByGhsa);
   }
   throwIfAborted(signal);
 
@@ -484,7 +470,7 @@ export async function buildPackageRows(
       ...(fixAvailable === undefined ? {} : { fixAvailable }),
     });
     const catalogOwned = isCatalogSpecifier(node.range);
-    const candidate = resolveUpgradeCandidate({
+    const candidate = blockedRegistryUpdates.has(node.name) ? null : resolveUpgradeCandidate({
       securityTarget,
       current: node.version,
       wanted: info?.wanted ?? null,
@@ -526,10 +512,16 @@ export async function buildPackageRows(
       : [...advisoryCoverage.values()].includes('partial') ? 'partial' : 'complete',
     unavailableUpdatePackages,
   };
+  if (blockedRegistryUpdates.size > 0) availability.blockedRegistryUpdates = Object.fromEntries(blockedRegistryUpdates);
   if (signInPackagesByHost.size > 0) {
     availability.signInRequired = [...signInPackagesByHost]
       .map(([registryHost, packages]) => ({ registryHost, packages }));
   }
+  if (insecurePackagesByHost.size > 0) {
+    availability.insecureRegistries = [...insecurePackagesByHost]
+      .map(([registryHost, packages]) => ({ registryHost, packages }));
+  }
+  if (connectionFailures.size > 0) availability.registryConnectionFailures = [...connectionFailures.values()];
   const result: BuildPackageRowsResult = { rows, availability, hygieneFindings };
   if (advisoriesError !== undefined) result.advisoriesError = advisoriesError;
   if (auditUnavailable) {

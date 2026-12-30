@@ -1,20 +1,13 @@
 package io.github.azzamaldulaylan.packageawy.host
 
+import io.github.azzamaldulaylan.packageawy.testPath
 import com.google.gson.JsonElement
 import com.google.gson.JsonPrimitive
 import io.github.azzamaldulaylan.packageawy.ConnectedPair
+import io.github.azzamaldulaylan.packageawy.files.FileWatchEvent
 import io.github.azzamaldulaylan.packageawy.rpc.ErrorCodes
 import io.github.azzamaldulaylan.packageawy.rpc.ResponseError
 import io.github.azzamaldulaylan.packageawy.storage.StateFile
-import org.junit.jupiter.api.AfterEach
-import org.junit.jupiter.api.Assertions.assertEquals
-import org.junit.jupiter.api.Assertions.assertFalse
-import org.junit.jupiter.api.Assertions.assertNull
-import org.junit.jupiter.api.Assertions.assertTrue
-import org.junit.jupiter.api.BeforeEach
-import org.junit.jupiter.api.Test
-import org.junit.jupiter.api.io.TempDir
-import org.junit.jupiter.api.assertThrows
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CompletableFuture
@@ -22,6 +15,15 @@ import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.assertThrows
+import org.junit.jupiter.api.io.TempDir
 
 class ClientHandlersTest {
     @TempDir
@@ -42,7 +44,7 @@ class ClientHandlersTest {
         global = StateFile(dir.resolve("global.json"))
         handlers = ClientHandlers(pair.a, host, workspace, global, executor)
         handlers.register()
-        for (method in listOf("files/didChange", "git/didChangeHead", "progress/cancel", "process/didExit")) {
+        for (method in listOf("files/didChange", "git/didChangeHead", "progress/cancel", "process/didExit", "window/promptOpened")) {
             sidecar.onNotification(method) { notifications.add(method to it) }
         }
         pair.start()
@@ -132,14 +134,15 @@ class ClientHandlersTest {
 
     @Test
     fun `file watch forwards changes with its id and unwatch disposes`() {
-        call("files/watch", mapOf("watchId" to "w7", "baseDir" to dir.toString(), "glob" to "*.json"))
+        call("files/watch", mapOf("watchId" to 7, "baseDir" to dir.toString(), "glob" to "*.json", "eventVersion" to 1))
         assertEquals("watch:*.json", nextEvent())
-        host.fileListeners.single().invoke("/x/package.json")
+        host.fileListeners.single().invoke(FileWatchEvent("change", testPath("/x/package.json")))
         val (method, params) = notifications.poll(5, TimeUnit.SECONDS)!!
         assertEquals("files/didChange", method)
-        assertEquals("w7", params!!.asJsonObject["watchId"].asString)
-        assertEquals("/x/package.json", params.asJsonObject["paths"].asJsonArray.single().asString)
-        sidecar.sendNotification("files/unwatch", mapOf("watchId" to "w7"))
+        assertEquals(7, params!!.asJsonObject["watchId"].asInt)
+        assertEquals(1, params.asJsonObject["eventVersion"].asInt)
+        assertEquals(testPath("/x/package.json"), params.asJsonObject["paths"].asJsonArray.single().asString)
+        sidecar.sendNotification("files/unwatch", mapOf("watchId" to 7))
         assertEquals("unwatch:*.json", nextEvent())
     }
 
@@ -147,7 +150,7 @@ class ClientHandlersTest {
     fun `integer ids are accepted and echoed as integers`() {
         call("files/watch", mapOf("watchId" to 12, "baseDir" to dir.toString(), "glob" to "*.json"))
         nextEvent()
-        host.fileListeners.single().invoke("/x/a.json")
+        host.fileListeners.single().invoke(FileWatchEvent("change", testPath("/x/a.json")))
         val (_, params) = notifications.poll(5, TimeUnit.SECONDS)!!
         assertTrue(params!!.asJsonObject["watchId"].asJsonPrimitive.isNumber)
         assertEquals(12, params.asJsonObject["watchId"].asInt)
@@ -166,8 +169,8 @@ class ClientHandlersTest {
 
     @Test
     fun `close disposes every watch`() {
-        call("files/watch", mapOf("watchId" to "1", "baseDir" to dir.toString(), "glob" to "a"))
-        call("files/watch", mapOf("watchId" to "2", "baseDir" to dir.toString(), "glob" to "b"))
+        call("files/watch", mapOf("watchId" to 1, "baseDir" to dir.toString(), "glob" to "a"))
+        call("files/watch", mapOf("watchId" to 2, "baseDir" to dir.toString(), "glob" to "b"))
         handlers.close()
         assertTrue(host.openWatches.isEmpty())
     }
@@ -192,6 +195,22 @@ class ClientHandlersTest {
         assertEquals("pick:a|b:Pick", nextEvent())
         host.pickAnswer = 7
         assertNull(call("window/showQuickPick", params))
+    }
+
+    @Test
+    fun `quick pick announces its identity only after the IDE confirms it opened`() {
+        host.holdQuickPick = true
+        host.confirmQuickPick = false
+        val params = mapOf("promptId" to "prompt", "items" to listOf(mapOf("label" to "a")), "options" to mapOf("title" to "", "placeholder" to ""))
+        val future: CompletableFuture<JsonElement?> = sidecar.sendRequest("window/showQuickPick", params)
+        nextEvent()
+        assertNull(notifications.poll())
+        host.quickPickOpened!!.invoke()
+        val (method, value) = notifications.poll(5, TimeUnit.SECONDS)!!
+        assertEquals("window/promptOpened", method)
+        assertEquals("prompt", value!!.asJsonObject["promptId"].asString)
+        sidecar.sendNotification("\$/cancelRequest", mapOf("id" to 1))
+        assertNull(future.get(5, TimeUnit.SECONDS))
     }
 
     @Test
@@ -373,7 +392,7 @@ class ClientHandlersTest {
 
     @Test
     fun `notifications reach the host`() {
-        // A real absolute path, since "/a/b.json" has no drive letter and is not absolute on Windows.
+        // This request needs a native absolute path on every OS.
         val file = dir.resolve("b.json").toString()
         sidecar.sendNotification("progress/start", mapOf("progressId" to "p", "title" to "Scanning"))
         sidecar.sendNotification("progress/report", mapOf("progressId" to "p", "message" to "half", "increment" to 50))

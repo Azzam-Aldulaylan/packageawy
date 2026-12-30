@@ -42,5 +42,10 @@ export function unaffectedElsewhereText(security: SecurityOutcome | null | undef
 }
 
 export function requiresSecurityAcknowledgement(security: SecurityOutcome | null | undefined): boolean {
-  return security?.introduced?.some((entry) => entry.advisory.severity === 'high' || entry.advisory.severity === 'critical') ?? false;
+  return security?.introduced?.some((entry) =>
+    entry.kevMatch !== undefined || entry.advisory.severity === 'high' || entry.advisory.severity === 'critical') ?? false;
+}
+
+export function introducesKnownExploited(security: SecurityOutcome): boolean {
+  return security.introduced?.some(entry => entry.kevMatch !== undefined) ?? false;
 }

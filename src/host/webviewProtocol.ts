@@ -1,3 +1,5 @@
+import { isRequestTrace, type RequestTrace } from './requestTrace.js';
+import { isKevMatch, isKevPresentation, type KevPresentation } from './kevPresentation.js';
 /**
  * The postMessage contract between the extension host and the webview.
  *
@@ -24,6 +26,7 @@ import { isUndoOperation, isRecoveryReinstall, type UndoOperation, type Recovery
 import type {
   Advisory,
   AttributedAdvisory,
+  KevMatch,
   PackageRow,
   PatchedVersionResult,
   RemovalAssessment,
@@ -131,6 +134,7 @@ export interface RemainingVulnerability {
   status: 'remains' | 'unknown';
   resolvedVersion: string | null;
   patchedVersion: PatchedVersionResult;
+  kevMatch?: KevMatch;
 }
 
 export interface VulnerabilityContext {
@@ -146,6 +150,7 @@ export interface VulnerabilityContext {
   provenResolution: {
     directDependencyChanges: Array<{ packageName: string; fromVersion: string | null; targetVersion: string }>;
   } | null;
+  kevMatch?: KevMatch;
 }
 
 export interface SecurityOutcome {
@@ -203,6 +208,7 @@ export interface TransitiveRemediationAdvisorySummary {
   severity: Severity;
   flaggedPackage: string;
   affectedPaths: string[][];
+  kevMatch?: KevMatch;
 }
 
 export type TransitiveRemediationPlanOutcome = 'full' | 'partial' | 'no-fix' | 'unsafe' | 'unavailable';
@@ -255,9 +261,12 @@ export type TransitiveRemediationApplyOutcome =
 
 export interface TransitiveRemediationApplyResult {
   checks?: ProjectCheckResult[];
+  /** No project scripts were selected for this change. */
+  noProjectChecks?: true;
   /** Exact retained transaction, offered only while its validated backup is available. */
   undoId?: string;
   outcome: TransitiveRemediationApplyOutcome;
+  reason?: 'install-inputs-changed';
   message: string;
   verification: 'passed' | 'not-configured' | 'failed' | 'not-run' | 'unavailable';
   rollback: 'not-needed' | 'succeeded' | 'failed' | 'conflict';
@@ -654,6 +663,11 @@ export type SmartCleanupExecutionCapability =
 // type, defined once in core so both boundaries share it.
 export type { ProtocolError };
 
+export const UPGRADE_CONFIRM_REFRESHING = {
+  code: 'PROJECT_REFRESHING',
+  message: 'Project data is refreshing. Try again when it finishes.',
+} as const;
+
 /**
  * the currently selected project. Only ever an opaque `id`, a display
  * `label` and a workspace-folder-relative `manifestPath`, never an absolute
@@ -673,7 +687,7 @@ export interface SelectedProjectInfo {
 
 /** Exact-version facts, separate from the installed dependency tree. */
 export type UpdateAdvisoryResult = { name: string; version: string } & (
-  | { status: 'checked'; count: number; highestSeverity: Severity | null }
+  | { status: 'checked'; count: number; highestSeverity: Severity | null; knownExploited?: true }
   | { status: 'unavailable' }
 );
 
@@ -688,6 +702,7 @@ export interface UpdateAdvisoryContext {
 export interface DashboardData {
   updateAdvisoryContext?: UpdateAdvisoryContext;
   updateAdvisories?: UpdateAdvisoryResult[];
+  kev?: KevPresentation | null;
   rows: PackageRow[];
   /** Whether update and advisory facts are complete for this snapshot. */
   availability: ScanDataAvailability;
@@ -704,9 +719,17 @@ export interface DashboardData {
   auditUnavailableReason?: AuditUnavailableReason;
   /** The project's package manager, for wording such as which lockfile to install. */
   packageManager?: SupportedPackageManager;
-  /** The project has no lockfile at all (package-lock.json, npm-shrinkwrap.json or pnpm-lock.yaml). */
+  /** The detected manager when scanning uses a supported manager as a fallback. */
+  otherPackageManager?: 'yarn' | 'bun';
+  /** Whether the current project's npm config sets a TLS option. */
+  projectTlsSettings?: true;
+  /** No lockfile was found within the opened folder. */
   lockfileMissing?: boolean;
-  /** Set when another package manager owns this project: dependencies are shown and changes stay off. */
+  /** The project has no declared dependencies or workspace configuration. */
+  omitLockfileInstallHint?: true;
+  /** The package manager of a member whose workspace root is above the opened folder. */
+  workspaceRootOutsideFolder?: SupportedPackageManager;
+  /** Why dependency changes are unavailable. */
   readOnlyReason?: string;
   /** Deprecated findings, computed fresh with every scan. See src/core/hygiene/index.ts. Likely-unused findings are never included here. See 'cleanup-result' below. */
   hygieneFindings: DependencyFinding[];
@@ -728,13 +751,16 @@ export type ScanProgressStage =
 export interface RecoveryEntry {
   id: string;
   label: string;
-  classification: 'recoverable' | 'foreign';
+  classification: 'recoverable' | 'foreign' | 'restored-rollback';
 }
 
 export interface RecoveryPresentation {
   reinstall?: RecoveryReinstall;
+  restoredRollback?: true;
+  displacedDirectory?: string;
   undoReview?: true;
   undoOperation?: UndoOperation;
+  operation?: UndoOperation;
   state: 'none' | 'undo-available' | 'discovery-error' | 'foreign' | 'running' | 'blocked' | 'uninitialized' | 'invalid' | 'takeover' | 'open' | 'incomplete' | 'completed' | 'removing';
   message: string;
   claim: string | null;
@@ -772,6 +798,7 @@ type HostMessagePayload =
   | { status: 'smart-cleanup-backup'; analysisId: string; outcome: 'changed' | 'restored' | 'resolved' | 'unavailable' }
   | { status: 'smart-cleanup-backups'; entries: UndoBackupEntry[] }
   | { status: 'update-advisories'; context: UpdateAdvisoryContext; results: UpdateAdvisoryResult[] }
+  | { status: 'kev-update'; projectId: string; generatedAt: string; kev: KevPresentation | null }
   | { status: 'loading' }
   | { status: 'scan-progress'; stage: ScanProgressStage; completed?: number; total?: number }
   | { status: 'empty'; data: DashboardData }
@@ -790,6 +817,7 @@ type HostMessagePayload =
    * such failure, unlike the one banner, so each one ends the refreshing
    * indicator. The rows stay stale. Carries nothing else.
    */
+  | { status: 'watch-observation'; complete: boolean; pending?: boolean; showNote?: boolean; lastCheckedAt?: string }
   | { status: 'refresh-failed' }
   | { status: 'upgrade-targets-loading'; package: string; requestId: string }
   | { status: 'upgrade-targets'; package: string; requestId: string; targets: UpgradeTargetOptions }
@@ -811,7 +839,8 @@ type HostMessagePayload =
    * Analysis failures echo requestId. Execution failures echo analysisId.
    * Optional ids preserve handling for older or otherwise untracked errors.
    */
-  | { status: 'upgrade-error'; package: string; error: ProtocolError; requestId?: string; analysisId?: string }
+  | { status: 'upgrade-error'; package: string; error: ProtocolError; requestId?: string; analysisId?: string; rejectionStage?: string }
+  | { status: 'upgrade-confirm-retry'; package: string; analysisId: string; error: typeof UPGRADE_CONFIRM_REFRESHING; rejectionStage: 'eligibility' | 'observation' }
   /**
    * One of the (at most two) genuinely-observable analysis phases has
    * started, never a fabricated progress step. See spec §20. `requestId`
@@ -928,13 +957,14 @@ export interface RequestContext extends RequestIdentity {
 export type MessageDelivery = { kind: 'reply'; context: RequestContext } |
   { kind: 'broadcast'; projectId: string; epoch: string };
 export interface OperationStatusFacts {
+  waitingForUser?: boolean;
   operationId: string;
   operationKind: 'change' | 'read-only';
   outcome: OperationOutcome | AttemptOutcome;
   admission: ChangeAdmission;
 }
 export type HostToWebviewMessage = (HostMessagePayload |
-  { status: 'request-liveness'; sequence: number } |
+  { status: 'request-liveness'; sequence: number; waitingForUser?: boolean } |
   { status: 'display-unavailable'; request: RequestContext; reason: string; facts?: OperationStatusFacts } |
   { status: 'stale-session'; request: RequestContext; reason: string; facts: OperationStatusFacts } |
   { status: 'request-rejected'; request: RequestContext; reason: string; facts: OperationStatusFacts } |
@@ -960,14 +990,14 @@ export const REQUEST_FAMILIES = {
   'retry-upgrade-enrichment': 'enrichment', 'restore-smart-cleanup': 'undo', 'inspect-recovery': 'undo',
   'start-recovery': 'recovery', 'apply-recovery': 'recovery', 'dismiss-recovery': 'recovery',
   'query-operation-status': 'operation-status',
-  'rendered': 'utility', 'reveal-check-terminal': 'utility', 'cancel-upgrade-targets': 'utility',
-  'open-advisory': 'utility', 'cancel-upgrade': 'utility', 'cancel-remove': 'utility',
+  'request-trace': 'utility', 'rendered': 'utility', 'reveal-check-terminal': 'utility', 'cancel-upgrade-targets': 'utility',
+  'open-advisory': 'utility', 'open-kev-entry': 'utility', 'cancel-upgrade': 'utility', 'cancel-remove': 'utility',
   'configure-verification': 'utility', 'configure-advisory-check': 'utility', 'cancel-remediation': 'utility',
   'cancel-remediation-analysis': 'utility', 'cancel-smart-cleanup-metadata': 'utility', 'cancel-removal-impact': 'utility',
   'cancel-usage-analysis': 'utility', 'open-usage-reference': 'utility', 'show-log': 'utility', 'unhandled-host-message': 'utility',
 } as const satisfies Record<WebviewToHostMessage['type'], ReplyFamily>;
 
-/** Fixed read display budgets; neither stage progress nor reconciliation renews them. */
+/** Read display budgets exclude confirmed waits for a user choice. */
 export const READ_LIFETIMES_MS: Partial<Record<ReplyFamily, number>> = {
   dashboard: 600_000, usage: 600_000, cleanup: 600_000, 'removal-impact': 600_000,
   'upgrade-analysis': 300_000, 'remove-analysis': 300_000, 'remediation-analysis': 300_000,
@@ -979,7 +1009,7 @@ export const REPLY_FLOWS = {
   dashboard: { progress: ['loading', 'scan-progress', 'stale'], terminal: ['ready', 'empty', 'partial-error', 'fatal-error', 'refresh-failed'] },
   'upgrade-targets': { progress: ['upgrade-targets-loading'], terminal: ['upgrade-targets', 'upgrade-targets-error'] },
   'upgrade-analysis': { progress: ['upgrade-analyzing', 'upgrade-analysis-partial', 'upgrade-targets-loading', 'upgrade-targets', 'upgrade-targets-error'], terminal: ['upgrade-analysis', 'upgrade-error'] },
-  'upgrade-change': { progress: ['dependency-task'], terminal: ['upgrade-result', 'upgrade-error', 'upgrade-analysis-stale'] },
+  'upgrade-change': { progress: ['dependency-task'], terminal: ['upgrade-result', 'upgrade-error', 'upgrade-confirm-retry', 'upgrade-analysis-stale'] },
   'remove-analysis': { progress: ['remove-analyzing'], terminal: ['remove-analysis', 'remove-error'] },
   'remove-change': { progress: ['remove-progress', 'dependency-task'], terminal: ['remove-result', 'remove-error'] },
   'remediation-analysis': { progress: ['remediation-analyzing'], terminal: ['remediation-result', 'remediation-plan', 'remediation-error', 'remediation-unavailable'] },
@@ -1014,6 +1044,7 @@ export const HOST_MESSAGE_STATUSES = {
   'smart-cleanup-backup': true,
   'smart-cleanup-backups': true,
   'update-advisories': true,
+  'kev-update': true,
   'loading': true,
   'scan-progress': true,
   'empty': true,
@@ -1022,6 +1053,7 @@ export const HOST_MESSAGE_STATUSES = {
   'partial-error': true,
   'fatal-error': true,
   'runtime-error': true,
+  'watch-observation': true,
   'refresh-failed': true,
   'upgrade-targets-loading': true,
   'upgrade-targets': true,
@@ -1029,6 +1061,7 @@ export const HOST_MESSAGE_STATUSES = {
   'upgrade-result': true,
   'upgrade-enrichment-result': true,
   'upgrade-error': true,
+  'upgrade-confirm-retry': true,
   'upgrade-analyzing': true,
   'upgrade-analysis-partial': true,
   'upgrade-analysis': true,
@@ -1118,6 +1151,7 @@ type WebviewMessagePayload =
       removalRequestId: string;
     }
   | { type: 'open-advisory'; package: string; advisoryId: string | number; path: string[]; reference?: string }
+  | { type: 'open-kev-entry'; package: string; advisoryId: string | number; path: string[] }
   | ({ type: 'confirm-upgrade'; analysisId: string; securityAcknowledged?: boolean } & ConfirmVerificationOptIn)
   /**
    * `analysisId: null` cancels a still-loading analysis (no id has been
@@ -1188,6 +1222,8 @@ type WebviewMessagePayload =
    * src/host/usage/usageReferenceStore.ts for the trust boundary.
    */
   | { type: 'open-usage-reference'; usageId: string; referenceIndex: number }
+  /** Bounded request diagnostics from the webview. */
+  | { type: 'request-trace'; trace: RequestTrace }
   /** Shows the Packageawy log from the internal error banner. Carries nothing else. */
   | { type: 'show-log' }
   /** A payload-free report so unrecognized data never reaches the log. */
@@ -1246,6 +1282,7 @@ function isDashboardData(value: unknown): value is DashboardData {
     isPackageRows(rows) &&
     isAbsentOr(value['updateAdvisoryContext'], isUpdateAdvisoryContext) &&
     isAbsentOr(value['updateAdvisories'], isUpdateAdvisoryResults) &&
+    (value['kev'] === null || isAbsentOr(value['kev'], isKevPresentation)) &&
     isScanDataAvailability(value['availability']) &&
     typeof value['generatedAt'] === 'string' &&
     isSelectedProjectInfo(value['project']) &&
@@ -1254,7 +1291,11 @@ function isDashboardData(value: unknown): value is DashboardData {
     isAbsentOr(value['auditUnavailable'], (v) => typeof v === 'boolean') &&
     isAbsentOr(value['auditUnavailableReason'], isAuditUnavailableReason) &&
     isAbsentOr(value['packageManager'], (v) => v === 'npm' || v === 'pnpm') &&
+    isAbsentOr(value['otherPackageManager'], (v) => v === 'yarn' || v === 'bun') &&
+    isAbsentOr(value['projectTlsSettings'], (v) => v === true) &&
     isAbsentOr(value['lockfileMissing'], (v) => typeof v === 'boolean') &&
+    isAbsentOr(value['omitLockfileInstallHint'], (v) => v === true) &&
+    isAbsentOr(value['workspaceRootOutsideFolder'], (v) => v === 'npm' || v === 'pnpm') &&
     isAbsentOr(value['readOnlyReason'], isNonEmptyString) &&
     Array.isArray(hygieneFindings) &&
     hygieneFindings.every(isDependencyFinding) &&
@@ -1329,6 +1370,7 @@ function isWebviewPayload(value: unknown): boolean {
   if (!isRecord(value)) return false;
 
   const type = value['type'];
+  if (type === 'request-trace') return hasOnlyKeys(value, ['type', 'trace']) && isRequestTrace(value['trace']);
   if (type === 'query-operation-status') return hasOnlyKeys(value, ['type', 'operationId', 'operationKind']) &&
     isNonEmptyString(value['operationId']) && (value['operationKind'] === 'change' || value['operationKind'] === 'read-only');
   if (type === 'inspect-recovery') return hasOnlyKeys(value, ['type', 'id']) && (value['id'] === undefined || isRecoveryHash(value['id']));
@@ -1423,12 +1465,13 @@ function isWebviewPayload(value: unknown): boolean {
       (requestId === undefined || isNonEmptyString(requestId))
     );
   }
-  if (type === 'open-advisory') {
+  if (type === 'open-advisory' || type === 'open-kev-entry') {
     const advisoryId = value['advisoryId'];
     const path = value['path'];
     const reference = value['reference'];
     return (
-      hasOnlyKeys(value, ['type', 'package', 'advisoryId', 'path', 'reference']) &&
+      hasOnlyKeys(value, type === 'open-kev-entry'
+        ? ['type', 'package', 'advisoryId', 'path'] : ['type', 'package', 'advisoryId', 'path', 'reference']) &&
       isNonEmptyString(value['package']) &&
       (typeof advisoryId === 'number' || isNonEmptyString(advisoryId)) &&
       Array.isArray(path) &&
@@ -1654,7 +1697,7 @@ function isCompatibilityCompleteness(value: unknown): value is CompatibilityComp
 function isRemainingVulnerability(value: unknown): value is RemainingVulnerability {
   if (
     !isRecord(value) ||
-    !hasOnlyKeys(value, ['advisory', 'flaggedPackage', 'path', 'status', 'resolvedVersion', 'patchedVersion'])
+    !hasOnlyKeys(value, ['advisory', 'flaggedPackage', 'path', 'status', 'resolvedVersion', 'patchedVersion', 'kevMatch'])
   ) {
     return false;
   }
@@ -1667,7 +1710,8 @@ function isRemainingVulnerability(value: unknown): value is RemainingVulnerabili
     path.every((segment) => typeof segment === 'string') &&
     (status === 'remains' || status === 'unknown') &&
     isStringOrNullField(value['resolvedVersion']) &&
-    isPatchedVersionResult(value['patchedVersion'])
+    isPatchedVersionResult(value['patchedVersion']) &&
+    isAbsentOr(value['kevMatch'], isKevMatch)
   );
 }
 
@@ -1685,7 +1729,7 @@ function isVulnerabilityPath(value: unknown): boolean {
 function isVulnerabilityContext(value: unknown): value is VulnerabilityContext {
   if (!isRecord(value) || !hasOnlyKeys(value, [
     'advisory', 'flaggedPackage', 'flaggedVersion', 'patchedVersion', 'primaryPath',
-    'paths', 'pathsTruncated', 'directRoots', 'provenResolution',
+    'paths', 'pathsTruncated', 'directRoots', 'provenResolution', 'kevMatch',
   ])) return false;
   const paths = value['paths'];
   const roots = value['directRoots'];
@@ -1718,7 +1762,8 @@ function isVulnerabilityContext(value: unknown): value is VulnerabilityContext {
       isStringOrNullField(root['version']) &&
       typeof root['pathCount'] === 'number' && Number.isInteger(root['pathCount']) && root['pathCount'] > 0
     ) &&
-    resolutionOk
+    resolutionOk &&
+    isAbsentOr(value['kevMatch'], isKevMatch)
   );
 }
 
@@ -2151,14 +2196,15 @@ function isTransitiveRemediationChange(value: unknown): value is TransitiveRemed
 function isTransitiveRemediationAdvisorySummary(value: unknown): value is TransitiveRemediationAdvisorySummary {
   return (
     isRecord(value) &&
-    hasOnlyKeys(value, ['advisoryId', 'identifiers', 'title', 'severity', 'flaggedPackage', 'affectedPaths']) &&
+    hasOnlyKeys(value, ['advisoryId', 'identifiers', 'title', 'severity', 'flaggedPackage', 'affectedPaths', 'kevMatch']) &&
     isNonEmptyString(value['advisoryId']) &&
     isBoundedStringArray(value['identifiers'], 32) &&
     isNonEmptyString(value['title']) &&
     typeof value['severity'] === 'string' &&
     TRANSITIVE_REMEDIATION_SEVERITIES.has(value['severity'] as Severity) &&
     isNonEmptyString(value['flaggedPackage']) &&
-    isRemediationPaths(value['affectedPaths'])
+    isRemediationPaths(value['affectedPaths']) &&
+    isAbsentOr(value['kevMatch'], isKevMatch)
   );
 }
 
@@ -2250,8 +2296,9 @@ function isTransitiveRemediationApplyResult(value: unknown): value is Transitive
   const valid = (
     isRecord(value) &&
     hasOnlyKeys(value, [
-      'checks', 'undoId',
+      'checks', 'undoId', 'noProjectChecks',
       'outcome',
+      'reason',
       'message',
       'verification',
       'rollback',
@@ -2261,9 +2308,11 @@ function isTransitiveRemediationApplyResult(value: unknown): value is Transitive
     ]) &&
     typeof value['outcome'] === 'string' &&
     TRANSITIVE_REMEDIATION_APPLY_OUTCOMES.has(value['outcome']) &&
+    (value['reason'] === undefined || (value['reason'] === 'install-inputs-changed' && value['outcome'] === 'recovery-required')) &&
     (value['undoId'] === undefined || (isRecoveryId(value['undoId']) && ['verified', 'partial', 'unverified'].includes(value['outcome']))) &&
     isNonEmptyString(value['message']) &&
     isProjectChecks(value['checks']) &&
+    isAbsentOr(value['noProjectChecks'], (v) => v === true) &&
     typeof value['verification'] === 'string' &&
     TRANSITIVE_REMEDIATION_VERIFICATION_OUTCOMES.has(value['verification']) &&
     typeof value['rollback'] === 'string' &&
@@ -2481,8 +2530,9 @@ function isUpdateAdvisoryResults(value: unknown): value is UpdateAdvisoryResult[
   return Array.isArray(value) && value.every(result => {
     if (!isRecord(result) || !isNonEmptyString(result['name']) || !isNonEmptyString(result['version'])) return false;
     if (result['status'] === 'unavailable') return hasOnlyKeys(result, ['name', 'version', 'status']);
-    return result['status'] === 'checked' && hasOnlyKeys(result, ['name', 'version', 'status', 'count', 'highestSeverity']) &&
+    return result['status'] === 'checked' && hasOnlyKeys(result, ['name', 'version', 'status', 'count', 'highestSeverity', 'knownExploited']) &&
       Number.isSafeInteger(result['count']) && (result['count'] as number) >= 0 &&
+      (result['knownExploited'] === undefined || (result['knownExploited'] === true && (result['count'] as number) > 0)) &&
       (result['count'] === 0 ? result['highestSeverity'] === null :
         ['critical', 'high', 'moderate', 'low', 'info'].includes(result['highestSeverity'] as string));
   });
@@ -2530,7 +2580,8 @@ export function isRequestContext(value: unknown): value is RequestContext {
     REQUEST_FAMILIES[value['action'] as WebviewToHostMessage['type']] === value['family'];
 }
 function isOperationFacts(value: unknown): value is OperationStatusFacts {
-  return isRecord(value) && hasOnlyKeys(value, ['operationId', 'operationKind', 'outcome', 'admission']) &&
+  return isRecord(value) && hasOnlyKeys(value, ['operationId', 'operationKind', 'outcome', 'admission', 'waitingForUser']) &&
+    (value['waitingForUser'] === undefined || typeof value['waitingForUser'] === 'boolean') &&
     isNonEmptyString(value['operationId']) && (value['admission'] === 'blocked' || value['admission'] === 'allowed') &&
     (value['operationKind'] === 'change' ? ['pending', 'settled', 'rejected-before-writing', 'unknown'].includes(String(value['outcome'])) :
       value['operationKind'] === 'read-only' && ['running', 'answered', 'unknown'].includes(String(value['outcome'])));
@@ -2563,7 +2614,8 @@ function isHostPayload(value: unknown): boolean {
 
   const status = value['status'];
   if (typeof status !== 'string') return false;
-  if (status === 'request-liveness') return hasOnlyKeys(value, ['status', 'sequence']) &&
+  if (status === 'request-liveness') return hasOnlyKeys(value, ['status', 'sequence', 'waitingForUser']) &&
+    (value['waitingForUser'] === undefined || typeof value['waitingForUser'] === 'boolean') &&
     Number.isSafeInteger(value['sequence']) && (value['sequence'] as number) > 0;
   if (status === 'operation-status') {
     const { status: _status, ...facts } = value;
@@ -2581,7 +2633,7 @@ function isHostPayload(value: unknown): boolean {
   if (status === 'recovery-entries') return hasOnlyKeys(value, ['status', 'entries']) &&
     Array.isArray(value['entries']) && value['entries'].length <= 1000 && value['entries'].every((entry: unknown) =>
       isRecord(entry) && hasOnlyKeys(entry, ['id', 'label', 'classification']) && isRecoveryHash(entry['id']) && typeof entry['label'] === 'string' &&
-      (entry['classification'] === 'recoverable' || entry['classification'] === 'foreign'));
+      (entry['classification'] === 'recoverable' || entry['classification'] === 'foreign' || entry['classification'] === 'restored-rollback'));
   if (status === 'recovery') return hasOnlyKeys(value, ['status', 'recovery']) && isRecoveryPresentation(value['recovery']);
   if (status === 'smart-cleanup-backup') return hasOnlyKeys(value, ['status', 'analysisId', 'outcome']) && isNonEmptyString(value['analysisId']) &&
     (value['outcome'] === 'changed' || value['outcome'] === 'restored' || value['outcome'] === 'resolved' || value['outcome'] === 'unavailable');
@@ -2591,6 +2643,11 @@ function isHostPayload(value: unknown): boolean {
   if (status === 'update-advisories') {
     return hasOnlyKeys(value, ['status', 'context', 'results']) &&
       isUpdateAdvisoryContext(value['context']) && isUpdateAdvisoryResults(value['results']);
+  }
+  if (status === 'kev-update') {
+    return hasOnlyKeys(value, ['status', 'projectId', 'generatedAt', 'kev']) &&
+      isNonEmptyString(value['projectId']) && isNonEmptyString(value['generatedAt']) &&
+      (value['kev'] === null || isKevPresentation(value['kev']));
   }
   if (status === 'loading') return hasOnlyKeys(value, ['status']);
   if (status === 'scan-progress') {
@@ -2609,6 +2666,10 @@ function isHostPayload(value: unknown): boolean {
   if (status === 'fatal-error') {
     return hasOnlyKeys(value, ['status', 'error']) && isProtocolError(value['error']);
   }
+  if (status === 'watch-observation') return hasOnlyKeys(value, ['status', 'complete', 'pending', 'showNote', 'lastCheckedAt']) &&
+    typeof value['complete'] === 'boolean' && (value['pending'] === undefined || typeof value['pending'] === 'boolean') &&
+    (value['showNote'] === undefined || typeof value['showNote'] === 'boolean') &&
+    (value['lastCheckedAt'] === undefined || isNonEmptyString(value['lastCheckedAt']));
   if (status === 'refresh-failed') return hasOnlyKeys(value, ['status']);
   if (status === 'runtime-error') {
     return hasOnlyKeys(value, ['status', 'code', 'message']) &&
@@ -2686,12 +2747,21 @@ function isHostPayload(value: unknown): boolean {
   }
   if (status === 'upgrade-error') {
     return (
-      hasOnlyKeys(value, ['status', 'package', 'error', 'requestId', 'analysisId']) &&
+      hasOnlyKeys(value, ['status', 'package', 'error', 'requestId', 'analysisId', 'rejectionStage']) &&
+      (value['rejectionStage'] === undefined || isNonEmptyString(value['rejectionStage'])) &&
       (value['requestId'] === undefined || isNonEmptyString(value['requestId'])) &&
       (value['analysisId'] === undefined || isNonEmptyString(value['analysisId'])) &&
       isNonEmptyString(value['package']) &&
       isProtocolError(value['error'])
     );
+  }
+  if (status === 'upgrade-confirm-retry') {
+    const error = value['error'];
+    return hasOnlyKeys(value, ['status', 'package', 'error', 'analysisId', 'rejectionStage']) &&
+      isNonEmptyString(value['package']) && isNonEmptyString(value['analysisId']) &&
+      (value['rejectionStage'] === 'eligibility' || value['rejectionStage'] === 'observation') &&
+      isProtocolError(error) && error.code === UPGRADE_CONFIRM_REFRESHING.code &&
+      error.message === UPGRADE_CONFIRM_REFRESHING.message;
   }
   if (status === 'upgrade-analyzing') {
     const phase = value['phase'];
@@ -2965,10 +3035,13 @@ function isRecoveryId(value: unknown): value is string {
   return typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(value);
 }
 function isRecoveryPresentation(value: unknown): value is RecoveryPresentation {
-  return isRecord(value) && hasOnlyKeys(value, ['state', 'message', 'claim', 'canDismiss', 'canApply', 'files', 'undoReview', 'undoOperation', 'reinstall']) &&
+  return isRecord(value) && hasOnlyKeys(value, ['state', 'message', 'claim', 'canDismiss', 'canApply', 'files', 'undoReview', 'undoOperation', 'operation', 'reinstall', 'restoredRollback', 'displacedDirectory']) &&
     (value['reinstall'] === undefined || isRecoveryReinstall(value['reinstall'])) &&
+    (value['restoredRollback'] === undefined || (value['restoredRollback'] === true && value['state'] === 'completed')) &&
+    (value['displacedDirectory'] === undefined || (value['restoredRollback'] === true && isNonEmptyString(value['displacedDirectory']))) &&
     (value['undoReview'] === undefined || value['undoReview'] === true) &&
     (value['undoOperation'] === undefined || isUndoOperation(value['undoOperation'])) &&
+    (value['operation'] === undefined || isUndoOperation(value['operation'])) &&
     ['none', 'undo-available', 'discovery-error', 'foreign', 'running', 'blocked', 'uninitialized', 'invalid', 'takeover', 'open', 'incomplete', 'completed', 'removing'].includes(value['state'] as string) &&
     typeof value['message'] === 'string' && (value['claim'] === null || isRecoveryHash(value['claim'])) && typeof value['canDismiss'] === 'boolean' && typeof value['canApply'] === 'boolean' &&
     Array.isArray(value['files']) && value['files'].length <= 1000 && value['files'].every((file: unknown) =>

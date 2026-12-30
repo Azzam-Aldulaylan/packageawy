@@ -4,6 +4,8 @@ import { ChangeResult } from './ChangeResult.js';
 import { useContext } from 'react';
 import { DependencyChangeContext } from './DependencyChangeStatus.js';
 import type { ReactElement } from 'react';
+import { buildLockfileReconciliationArgs } from '../../../src/core/upgrade/plan.js';
+import { compareSeverityAndKev } from '../../../src/host/severityDisplay.js';
 
 import type {
   TransitiveRemediationAdvisorySummary,
@@ -24,6 +26,7 @@ import {
   IconXCircle,
 } from '../icons.js';
 import { DirectionalButton } from './DirectionalButton.js';
+import { KnownExploitedBadge } from './KnownExploited.js';
 import { SeverityBadge } from './SeverityBadge.js';
 import { StatusBanner } from './StatusBanner.js';
 import { VulnerabilityIdentifierLinks } from './VulnerabilityCard.js';
@@ -48,7 +51,7 @@ function ChangeSummary({ change }: { change: TransitiveRemediationChange }): Rea
       <div className="transitive-review__change-line">
         <code>{change.packageName}</code>
         <span className="transitive-review__version"><code>{versionSet(change.fromVersions, 'Not installed')}</code></span>
-        <span aria-hidden="true">→</span>
+        <span>to</span>
         <span className="transitive-review__version transitive-review__version--target"><code>{versionSet(change.toVersions, 'Removed')}</code></span>
         {change.targeted ? <span className="status-badge">Security target</span> : null}
       </div>
@@ -56,7 +59,7 @@ function ChangeSummary({ change }: { change: TransitiveRemediationChange }): Rea
         <details className="transitive-review__paths">
           <summary>{change.affectedPaths.length} affected dependency {change.affectedPaths.length === 1 ? 'path' : 'paths'}</summary>
           <ul>
-            {change.affectedPaths.map((path) => <li key={path.join('\u0000')}><code>{path.join(' → ')}</code></li>)}
+            {change.affectedPaths.map((path) => <li key={path.join('\u0000')}><code>{path.join(' then ')}</code></li>)}
           </ul>
         </details>
       ) : (
@@ -84,9 +87,10 @@ function AdvisoryList({
     <section className={`transitive-review__advisories transitive-review__advisories--${tone}`}>
       <h5>{title} <span>{advisories.length}</span></h5>
       <ul>
-        {advisories.map((advisory) => (
+        {[...advisories].sort((a, b) => compareSeverityAndKev(a.severity, b.severity, a.kevMatch, b.kevMatch)).map((advisory) => (
           <li key={`${advisory.advisoryId}:${advisory.flaggedPackage}`}>
             <SeverityBadge severity={advisory.severity} />
+            {advisory.kevMatch !== undefined ? <KnownExploitedBadge /> : null}
             <span className="transitive-review__advisory-copy">
               <VulnerabilityIdentifierLinks
                 identifiers={advisory.identifiers}
@@ -108,6 +112,8 @@ function AdvisoryList({
 
 function SafetyFacts({ plan, selectable }: { plan: TransitiveRemediationPlanSummary; selectable: boolean }): ReactElement {
   const { selected } = useVerificationOptIn(plan.analysisId, plan.verification);
+  const installCommand = plan.packageManager === null ? null
+    : [plan.packageManager, ...buildLockfileReconciliationArgs(plan.packageManager, { ignoreScripts: false })].join(' ');
   return (
     <div className="transitive-review__facts">
       <section>
@@ -137,7 +143,8 @@ function SafetyFacts({ plan, selectable }: { plan: TransitiveRemediationPlanSumm
               : 'Security rescan only. No project verification scripts configured.'}
         </p>
         <p>
-          Installed packages will be reconciled to the reviewed lockfile. Lifecycle scripts are{' '}
+          {installCommand === null ? null : <>Packageawy runs <code>{installCommand}</code> using the reviewed lockfile.{' '}</>}
+          Lifecycle scripts are{' '}
           {plan.lifecycleScriptsEnabled ? 'enabled' : 'disabled'}.
         </p>
       </section>
@@ -189,7 +196,7 @@ function PlanUnavailable({
 }): ReactElement {
   const unsafe = plan.outcome === 'unsafe';
   return (
-    <div className="transitive-review__outcome">
+    <div className="transitive-review">
       <StatusBanner
         tone={unsafe ? 'warning' : 'info'}
         icon={unsafe ? <IconAlertTriangle /> : plan.outcome === 'unavailable' ? <IconHelpCircle /> : <IconXCircle />}
@@ -241,7 +248,7 @@ export function TransitiveFixReview({
   if (state === undefined) {
     return (
       <div className="transitive-review">
-        <p className="transitive-review__context"><code>{subject}</code> is introduced through <code>{dependencyPath.join(' → ')}</code>.</p>
+        <p className="transitive-review__context"><code>{subject}</code> is introduced through <code>{dependencyPath.join(' then ')}</code>.</p>
         <DialogFooterActions><DirectionalButton direction="forward" className="button button--primary" disabled={disabled} onClick={onAnalyze}>
           Check transitive fixes
         </DirectionalButton></DialogFooterActions>
@@ -340,6 +347,7 @@ export function TransitiveFixReview({
     return <ChangeResult flow="Transitive fix" headingId="transitive-result-heading"
       title={success ? 'Transitive fix done' : recovery ? 'Recovery required' : result.outcome === 'rolled-back' ? 'Changes rolled back' : result.outcome === 'cancelled' ? 'Fix cancelled' : 'Transitive fix done with a warning'}
       summary={result.message} warning={!success} error={recovery} blocked={recovery}
+      noProjectChecks={result.noProjectChecks === true || result.verification === 'not-configured'}
       packages={plan.changes.map(change => kept
         ? { name: change.packageName, from: versionSet(change.fromVersions, 'not installed'), to: versionSet(change.toVersions, 'removed') }
         : { name: change.packageName, ...(restored ? { from: versionSet(change.fromVersions, 'not installed') } : {}), status: restored ? result.rollback === 'succeeded' ? 'Restored' : 'Unchanged' : 'Current version unknown' })}
@@ -350,7 +358,7 @@ export function TransitiveFixReview({
         { label: 'Manifest', value: plan.files.manifestPath },
         { label: 'Lockfile', value: plan.files.lockfilePath },
       ]}>
-      {recovery ? <section className="transitive-review__recovery"><h5>Recover the installed dependency state</h5><p>
+      {recovery && result.reason !== 'install-inputs-changed' ? <section className="transitive-review__recovery"><h5>Recover the installed dependency state</h5><p>
         Select Start recovery and choose which dependency files to keep or restore first.
         {' '}node_modules may not match the dependency files. To reinstall by hand, review the dependency files and run{' '}
         <code>{plan.packageManager} install</code> in the project directory.
@@ -372,7 +380,11 @@ export function TransitiveFixReview({
       <StatusBanner tone={plan.outcome === 'partial' ? 'warning' : 'info'} icon={plan.outcome === 'partial' ? <IconAlertTriangle /> : <IconRoute />}>
         <strong>{plan.outcome === 'partial' ? 'Partial transitive fix available' : 'Transitive fix available'}</strong>
         <span>
-          {headlineChanges.map((change) => `${change.packageName} ${versionSet(change.fromVersions, 'not installed')} → ${versionSet(change.toVersions, 'removed')}`).join('; ')}.
+          {headlineChanges.map(({ packageName, fromVersions, toVersions }) => {
+            if (toVersions.length === 0) return `${packageName} will be removed.`;
+            if (fromVersions.length === 0) return `${packageName} will be installed at ${toVersions.join(', ')}.`;
+            return `${packageName} changes from ${fromVersions.join(', ')} to ${toVersions.join(', ')}.`;
+          }).join(' ')}
           {' '}This does not change <code>{plan.rootPackage}</code> from <code>{plan.currentVersion}</code>.
         </span>
       </StatusBanner>

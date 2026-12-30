@@ -1,3 +1,4 @@
+import { QueuedObservationActions } from '../out/host/queuedObservationActions.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { UsageAnalysisCoordinator } from '../out/host/usage/usageCoordinator.js';
@@ -961,6 +962,10 @@ test('panel admission and unexpected cleanup failures retain the review request 
   let busy = true;
   const panel = {
     sink: { postMessage: message => messages.push(message) },
+    observation: { waitForActions: async () => {}, pending: false, revision: 0 },
+    queuedActions: new QueuedObservationActions(),
+    requests: { epoch: 'test', epochRetired: false },
+    requestTarget: () => undefined,
     upgradeCoordinator: { isMutationBusy: () => busy },
     usageCoordinator: { handleAnalyzeCleanup: async options => requests.push(options) },
   };

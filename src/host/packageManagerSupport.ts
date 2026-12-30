@@ -22,7 +22,7 @@ export function otherPackageManagerMessage(kind: OtherPackageManager): string {
 /** Code every expected mutation-target refusal is posted with, so none of them reads as an internal error. */
 export const MUTATION_TARGET_REFUSED_CODE = 'CHANGES_UNAVAILABLE';
 
-interface ChangeSource {
+export interface ChangeSource {
   otherPackageManager?: OtherPackageManager | null | undefined;
   mutationTarget?: MutationTargetResolution | null | undefined;
 }

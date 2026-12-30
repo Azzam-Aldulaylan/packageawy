@@ -87,6 +87,15 @@ const picker = { registryName: 'app', state: { phase: 'ready', targets: { recomm
     { version: '3.0.0-beta.1', labels: [], channel: 'prerelease' }] } },
   selectedVersion: '1.9.0', fallbackVersion: '2.3.0', disabled: false, onChange: noop };
 
+test('the offered warning and picker name the known exploited finding', () => {
+  const flagged = { ...result(), knownExploited: true };
+  assert.match(render(AvailableVersionCell, { row }, [flagged]), /aria-label="[^"]*Includes a known exploited vulnerability/);
+  const html = render(UpgradeTargetSelector, { ...picker, selectedVersion: '2.3.0' }, [flagged, result('1.9.0', 1)]);
+  assert.match(html, /<option value="2.3.0" title="[^"]*known exploited[^"]*" selected="">[^<]*\(high, known exploited\)/);
+  assert.match(html, /id="upgrade-target-version-warning">[^<]*known exploited/);
+  assert.doesNotMatch(html.match(/<option value="1.9.0"[^<]+/)[0], /known exploited/);
+});
+
 test('picker options show a short tag after the version and the selected version gets the warning beside the list', () => {
   const html = render(UpgradeTargetSelector, picker, [result(), result('1.9.0', 1), result('3.0.0-beta.1', 1)]);
   assert.match(html, /<option value="1.9.0" title="1.9.0 has 1 known vulnerability. Highest severity: high." selected="">1.9.0 · Publisher LTS · 1 vulnerability \(high\)<\/option>/);

@@ -40,7 +40,7 @@ test('install exit code and both range preservation commands survive the transac
   const first = { id: 'first', kind: 'install', command: 'npm install', status: 'passed', exitCode: 0 };
   const second = { id: 'second', kind: 'install', command: 'npm install --package-lock-only', status: 'failed', exitCode: 2, terminalAvailable: true };
   const install = createRangePreservingInstall({ manifestPath: path.join('project', 'package.json'), stagedManifest: '{}', styledManifest: '{ }', resolve: async () => ({ ok: true, command: first }), restyle: async () => ({ ok: false, code: 'TASK_FAILED', message: 'Failed.', command: second }) });
-  const outcome = await install.execute({ compareAndSwap: async () => 'restored' });
+  const outcome = await install.execute({ compareAndSwap: async () => 'restored', inputsChanged: async () => false });
   assert.equal(outcome.status, 'failed'); assert.deepEqual(outcome.commands, [first, second]);
   const rows = projectChecks(transaction(outcome, { status: 'not-run', reason: 'install-failed' }), snapshotProjectScripts(manifest, ['test'], [selected[0]]), 'npm');
   assert.deepEqual(rows.slice(0, 2), [first, second]); assert.equal(rows[2].status, 'not-run'); assert.match(rows[2].reason, /install failed/);
