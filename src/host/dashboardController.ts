@@ -60,6 +60,7 @@ import { UpdateAdvisories, offeredVersionPairs } from './updateAdvisories.js';
 import type { UpdateVersionPair } from './updateAdvisories.js';
 import type { UpdateAdvisoryContext } from './webviewProtocol.js';
 import { updatesSettled } from './registrySignIn.js';
+import type { DashboardKev } from './dashboardKev.js';
 
 export interface MessageSink {
   /** Shared by forwarding sinks for the same webview. */
@@ -120,6 +121,7 @@ export interface DashboardControllerOptions {
   /** reads `packageawy.cacheTtlMinutes` at the host boundary. Called fresh on every freshness check, so a config change takes effect on the next check, not just the next controller. */
   ttlMinutesProvider: () => number;
   onScanSettled?: () => void;
+  kev?: DashboardKev;
   /** injected clock for deterministic freshness tests. Defaults to the real clock. */
   now?: () => number;
   /** Local diagnostic switch. Read for each operation so settings changes apply without reopening VS Code. */
@@ -293,7 +295,7 @@ export class DashboardController {
     this.diskReadGenerations.set(options.root, 0);
     this.optionsDiskGeneration = options.scanGeneration?.();
     this.updateAdvisories = new UpdateAdvisories(options.httpClient, () => this.publicAdvisoryCheckEnabled(),
-      () => this.options.log?.(diagnosticLine({ area: 'version-advisories', code: 'UNKNOWN' })));
+      () => this.options.log?.(diagnosticLine({ area: 'version-advisories', code: 'UNKNOWN' })), options.kev);
     this.declaredDependencies = DashboardController.parseDeclaredDependencies(options.manifestText);
   }
 
@@ -309,6 +311,10 @@ export class DashboardController {
   private now(): number { return this.options.now?.() ?? Date.now(); }
 
   private performanceEnabled(): boolean { return this.options.performanceEnabled?.() ?? false; }
+
+  private refreshKev(rows: readonly PackageRow[]): void {
+    this.options.kev?.refresh(rows, () => !this.disposed && this.publicAdvisoryCheckEnabled());
+  }
 
   /** Absolute path to the directory holding package.json: the Upgrade task's cwd. */
   get root(): string {
@@ -672,15 +678,24 @@ export class DashboardController {
     return this.lastResult === undefined ? null : toScanSnapshot(this.lastResult);
   }
 
-  /** Reusable watch evidence requires coverage. Final reports instead require
-   * a current scan and perform their own confirmation reread. */
+  /** Reusable watch evidence requires coverage, or a current scan with settled file watching. */
   lastResultEvidence(requireCurrent = false): { snapshot: ScanSnapshot; sourceFingerprint: ProjectSourceFingerprint } | null {
-    return (requireCurrent ? !this.isEligible() : !this.observationComplete) || this.lastResult === undefined || this.lastResultSourceFingerprint === undefined
+    return (requireCurrent ? this.isEligible() : this.observationComplete) ? this.resultEvidence() : null;
+  }
+
+  /**
+   * Smart Cleanup's final counts need a current scan and confirm it with their
+   * own reread. File watching can stay pending here: JetBrains settles it only
+   * while the dashboard shows, and the Run window covers it until the result.
+   */
+  smartCleanupFinalEvidence(): { snapshot: ScanSnapshot; sourceFingerprint: ProjectSourceFingerprint } | null {
+    return this.hasCurrentResult() ? this.resultEvidence() : null;
+  }
+
+  private resultEvidence(): { snapshot: ScanSnapshot; sourceFingerprint: ProjectSourceFingerprint } | null {
+    return this.lastResult === undefined || this.lastResultSourceFingerprint === undefined
       ? null
-      : {
-          snapshot: toScanSnapshot(this.lastResult),
-          sourceFingerprint: this.lastResultSourceFingerprint,
-        };
+      : { snapshot: toScanSnapshot(this.lastResult), sourceFingerprint: this.lastResultSourceFingerprint };
   }
 
   /** Fingerprint of the exact manifest/lockfile inputs currently owned by this controller. */
@@ -871,6 +886,7 @@ export class DashboardController {
       sink.postMessage({ status: 'loading' });
       return startup?.running ? startup.promise : this.run(sink);
     }
+    this.refreshKev(cached.rows);
 
     const endFreshness = cachePerformance.start('cache freshness');
     const freshness = classifyFreshness(this.lastGeneratedAt, this.options.ttlMinutesProvider(), this.now());
@@ -985,6 +1001,7 @@ export class DashboardController {
   }
 
   handleAdvisorySettingChanged(sink?: MessageSink): void {
+    if (sink !== undefined) this.postKevUpdate(sink);
     if (sink !== undefined && this.updateContext !== undefined) {
       sink.postMessage({ status: 'update-advisories', context: this.updateContext, results: [] });
     }
@@ -1013,11 +1030,27 @@ export class DashboardController {
     this.presentations.delete(sink.presentationKey ?? sink);
   }
 
+  postKevUpdate(sink: MessageSink): void {
+    if (this.disposed || this.lastResult === undefined || this.lastGeneratedAt === undefined ||
+        this.options.kev === undefined) return;
+    sink.postMessage({ status: 'kev-update', projectId: this.options.projectInfo.id, generatedAt: this.lastGeneratedAt,
+      kev: this.options.kev.presentation(this.lastResult.rows, this.publicAdvisoryCheckEnabled()) });
+    if (this.updateContext === undefined) return;
+    const results = this.updateAdvisories.results();
+    if (results.length > 0) {
+      sink.postMessage({ status: 'update-advisories', context: this.updateContext, results });
+    }
+  }
+
   private postSnapshot(sink: MessageSink, message: HostToWebviewMessage): void {
     if (this.observationPending && 'data' in message) message = { ...message, status: 'stale' };
+    if ('data' in message && this.options.kev !== undefined) {
+      message = { ...message, data: { ...message.data,
+        kev: this.options.kev.presentation(message.data.rows, this.publicAdvisoryCheckEnabled()) } };
+    }
     if ('data' in message && this.updateContext !== undefined) {
       message = { ...message, data: { ...message.data, updateAdvisoryContext: this.updateContext,
-        updateAdvisories: this.publicAdvisoryCheckEnabled() ? this.updateAdvisories.results() : [] } };
+        updateAdvisories: this.updateAdvisories.results() } };
     }
     const key = sink.presentationKey ?? sink;
     const presentation = JSON.stringify(message);
@@ -1145,6 +1178,7 @@ export class DashboardController {
       const generatedAt = new Date().toISOString();
       const snapshot = toScanSnapshot({ ...result, ...scanSource.projectFacts });
       this.lastResult = snapshot;
+      this.refreshKev(snapshot.rows);
       this.lastResultSourceFingerprint = scanSource.sourceFingerprint;
       this.lastResultDiskReadGeneration = diskReadGeneration;
       this.lastGeneratedAt = generatedAt;

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useContext, useState } from 'react';
 import type { ReactElement } from 'react';
 
 import type { PackageRow, Severity } from '../../../src/core/types.js';
@@ -11,10 +11,12 @@ import {
 import type { ManageVulnerabilityContext } from '../../../src/host/vulnerabilityUiState.js';
 import { directUpgradeRecommendation } from '../../../src/host/vulnerabilityRecommendation.js';
 import { ADVISORY_CHECK_OFF_TEXT } from '../../../src/host/severityDisplay.js';
+import { kevMatchFor, kevStatusText } from '../../../src/host/kevPresentation.js';
 import { remediationPlanFromState } from '../transitiveRemediationState.js';
 import type { TransitiveFixUiState } from '../transitiveRemediationState.js';
 import { IconCheck, IconExternalLink, IconInfo, IconRefresh, IconShield } from '../icons.js';
 import { DirectionalButton } from './DirectionalButton.js';
+import { KevContext, KevDetails, KnownExploitedBadge } from './KnownExploited.js';
 import { SeverityBadge } from './SeverityBadge.js';
 import { TransitiveFixReview } from './TransitiveFixReview.js';
 import { patchedVersionText, VulnerabilityIdentifierLinks } from './VulnerabilityCard.js';
@@ -68,6 +70,8 @@ function VulnerabilityDetailCard({
   rootPackageName: string;
   onOpenAdvisory: OpenAdvisoryHandler;
 }): ReactElement {
+  const { kev } = useContext(KevContext);
+  const match = kevMatchFor(context, kev?.matches);
   const identifiers = vulnerabilityIdentifiers(context.advisory);
   // When the advisory is on the direct dependency itself, the path and the
   // direct dependency would only repeat the flagged package.
@@ -76,6 +80,7 @@ function VulnerabilityDetailCard({
     <li className={`vuln-card vuln-card--${context.advisory.severity}`}>
       <div className="vuln-card__head">
         <SeverityBadge severity={context.advisory.severity} />
+        {match !== undefined ? <KnownExploitedBadge /> : null}
         <span className="vuln-card__title">{context.advisory.title}</span>
         <VulnerabilityIdentifierLinks
           identifiers={identifiers}
@@ -93,6 +98,9 @@ function VulnerabilityDetailCard({
           </button>
         ) : null}
       </div>
+      {match !== undefined ? (
+        <KevDetails match={match} packageName={rootPackageName} advisoryId={context.advisory.id} path={context.primaryPath} />
+      ) : null}
       <dl className="vuln-card__meta">
         <div className="vuln-card__meta-col">
           <dt>Flagged package</dt>
@@ -289,6 +297,7 @@ export function VulnerabilitiesPanel({
   onRetryRemediation: (analysisId: string) => void;
 }): ReactElement {
   const [filter, setFilter] = useState<SeverityFilter>('all');
+  const { kev, order } = useContext(KevContext);
 
   if (advisoriesOff) {
     return (
@@ -317,7 +326,8 @@ export function VulnerabilitiesPanel({
     );
   }
 
-  const contexts = buildManageVulnerabilityContexts(allRows, row.name);
+  const contexts = buildManageVulnerabilityContexts(allRows, row.name, order);
+  const kevStatus = kevStatusText(row, kev);
   const counts = severityCounts(contexts);
   const total = contexts.length;
   const worstPresent = counts[0]?.[0] ?? 'info';
@@ -375,8 +385,9 @@ export function VulnerabilitiesPanel({
         <h3 className="manage-section-heading">Vulnerability details</h3>
         <p className="vuln-source-note">
           <IconInfo aria-hidden="true" />
-          Findings come from npm’s security service, CVE aliases from GitHub’s Advisory Database, and dependency paths from this project’s active lockfile.
+          Findings come from npm’s security service, CVE aliases from GitHub’s Advisory Database, known exploited status from CISA, and dependency paths from this project’s active lockfile.
         </p>
+        {kevStatus !== undefined ? <p className="vuln-tab__showing" role="status">{kevStatus}</p> : null}
         <div className="vuln-filters" role="tablist" aria-label="Filter by severity">
           <button
             type="button"

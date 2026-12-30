@@ -4,6 +4,27 @@ All notable changes to Packageawy are listed here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-28
+
+### Added
+
+- A **Known exploited** badge marks vulnerabilities on CISA's Known Exploited Vulnerabilities list, including those in nested dependencies. The details show when CISA added the entry, with a link to its catalog.
+- Offered versions, upgrade reviews and transitive fix reviews show when a version has a known exploited vulnerability.
+
+### Changed
+
+- The default order puts packages with a known exploited vulnerability first, then the rest by severity. Needs Attention includes them at every severity.
+- When a review finds that an upgrade adds a known exploited vulnerability, you confirm that you understand before continuing, at every severity.
+
+### Fixed
+
+- The fixed version shows for vulnerabilities in packages with very long version histories, such as Next.js, Prisma, Wrangler and Gatsby.
+- The upgrade list always includes the newest release of the major version you are on.
+- The fixed version follows GitHub's advisory, such as 4.18.1 for lodash 4.17.23.
+- When the dashboard refreshes during the final check of a Smart Cleanup, the check stops and you can analyze again.
+- In JetBrains IDEs, the final counts show after a Smart Cleanup and the dashboard stays in place.
+- Undo now explains that opening a backup pauses dependency changes, and how to continue if you leave without choosing.
+
 ## [1.2.1] - 2026-12-25
 
 ### Changed
@@ -324,6 +345,7 @@ First public pre-release.
 - Rejects unresolved `${...}` values in project `.npmrc` registry settings and never stores auth tokens.
 - Re-reads the project right before every change and stops rollback if it sees dependency files changed.
 
+[1.3.0]: https://github.com/Azzam-Aldulaylan/packageawy/releases/tag/v1.3.0
 [1.2.1]: https://github.com/Azzam-Aldulaylan/packageawy/releases/tag/v1.2.1
 [1.2.0]: https://github.com/Azzam-Aldulaylan/packageawy/releases/tag/v1.2.0
 [1.0.5]: https://github.com/Azzam-Aldulaylan/packageawy/releases/tag/v1.0.5

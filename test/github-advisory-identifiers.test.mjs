@@ -6,6 +6,7 @@ import {
   GITHUB_API_VERSION,
   enrichAdvisoriesWithGitHubIdentifiers,
   ghsaIdentifierFromAdvisoryUrl,
+  readGitHubAdvisoryEvidence,
 } from '../out/core/advisories/githubIdentifiers.js';
 import { MemoryEtagStore } from '../out/core/registry/versions.js';
 
@@ -113,4 +114,32 @@ test('a later batch page failure preserves identifiers verified on an earlier pa
     { type: 'GHSA', value: GHSA },
   ]);
   assert.equal(result.get('other')[0].identifiers, undefined);
+});
+
+test('old cache entries survive GitHub failure and refresh once when GitHub returns', async t => {
+  const store = new MemoryEtagStore();
+  const key = `${GITHUB_ADVISORIES_API}/${GHSA}`;
+  const old = { etag: '', body: JSON.stringify({ ...JSON.parse(githubBody()), upstream_cves: [], cached_at: Date.now() }) };
+  store.set(key, old);
+  const input = new Map([['nanoid', [advisory()]]]);
+  const blocked = t.mock.fn(async () => ({ status: 403, headers: {}, body: '' }));
+  const saved = await enrichAdvisoriesWithGitHubIdentifiers({ get: blocked }, store, input);
+  assert.equal(blocked.mock.callCount(), 1);
+  assert.equal(saved.get('nanoid')[0].identifiers[0].value, 'CVE-2026-67213');
+  assert.equal(store.get(key), old);
+  assert.equal(readGitHubAdvisoryEvidence(store, GHSA).identifiers[0].value, 'CVE-2026-67213');
+
+  const patch = { package: { ecosystem: 'npm', name: 'nanoid' },
+    vulnerable_version_range: '>= 3.0.0, < 3.3.8', first_patched_version: '3.3.8' };
+  const record = { ...JSON.parse(githubBody()), vulnerabilities: [patch,
+    { ...patch, first_patched_version: null }, { ...patch, vulnerable_version_range: ' '.repeat(257) },
+    ...Array.from({ length: 20 }, (_, index) => ({ ...patch, first_patched_version: `3.4.${index}` }))] };
+  const get = t.mock.fn(async () => ({ status: 200, headers: {}, body: JSON.stringify([record]) }));
+  await enrichAdvisoriesWithGitHubIdentifiers({ get }, store, input);
+  await enrichAdvisoriesWithGitHubIdentifiers({ get }, store, input);
+  assert.equal(get.mock.callCount(), 1);
+  const evidence = readGitHubAdvisoryEvidence(store, GHSA);
+  assert.equal(evidence.npmPatches.length, 14);
+  assert.deepEqual(evidence.npmPatches[0], ['nanoid', '>= 3.0.0 < 3.3.8', '3.3.8']);
+  assert.deepEqual(JSON.parse(store.get(key).body).npm_patches, evidence.npmPatches);
 });

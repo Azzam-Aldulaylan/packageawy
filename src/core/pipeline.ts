@@ -23,7 +23,8 @@ import { worstSeverity, resolveUpgradeTarget } from './advisories/aggregate.js';
 import { advisoryCoverageByRoot, attributeAdvisories } from './advisories/attribution.js';
 import { attachPatchedVersions, distinctFlaggedPackages } from './advisories/remediation.js';
 import { buildBulkRequestBody, fetchBulkAdvisories } from './advisories/bulk.js';
-import { enrichAdvisoriesWithGitHubIdentifiers } from './advisories/githubIdentifiers.js';
+import { enrichGitHubAdvisories } from './advisories/githubIdentifiers.js';
+import type { GitHubAdvisoryEvidence } from './advisories/githubIdentifiers.js';
 import { directNodes } from './lockfile/parse.js';
 import { buildDependencyGraph } from './lockfile/build.js';
 import { npmAlias } from './lockfile/identity.js';
@@ -247,11 +248,16 @@ export async function buildPackageRows(
   let knownFlaggedPackages = new Set<string>();
   let advisoryRequestSettled = advisoryCheckOff;
   if (!advisoryCheckOff) options.onProgress?.({ stage: 'advisories' });
-  const advisoryPromise: Promise<{ advisoriesByName: Map<string, Advisory[]>; advisoriesError?: FetchError }> = (async () => {
+  const advisoryPromise: Promise<{
+    advisoriesByName: Map<string, Advisory[]>;
+    evidenceByGhsa?: Map<string, GitHubAdvisoryEvidence>;
+    advisoriesError?: FetchError;
+  }> = (async () => {
     if (advisoryCheckOff) return { advisoriesByName: new Map<string, Advisory[]>() };
     const bulkRequestBody = buildBulkRequestBody(graph);
     const endAdvisoryRequest = recorder.start('bulk advisory request');
     let advisoriesByName = new Map<string, Advisory[]>();
+    let evidenceByGhsa = new Map<string, GitHubAdvisoryEvidence>();
     let advisoriesError: FetchError | undefined;
     try {
       const npmAdvisories = await fetchBulkAdvisories(httpClient, bulkRequestBody, signal, advisoryEnabled);
@@ -261,7 +267,7 @@ export async function buildPackageRows(
         // patched-version stage consumes its result and reports progress.
         loadPackument(name, 'patched version', signal).catch(() => {});
       }
-      advisoriesByName = await enrichAdvisoriesWithGitHubIdentifiers(httpClient, etagStore, npmAdvisories, signal);
+      ({ advisoriesByName, evidenceByGhsa } = await enrichGitHubAdvisories(httpClient, etagStore, npmAdvisories, signal));
     } catch (cause) {
       advisoriesError =
         cause instanceof FetchError
@@ -272,7 +278,7 @@ export async function buildPackageRows(
     }
     endAdvisoryRequest({ packages: advisoriesByName.size });
     recorder.setMetadata('advisory packages', advisoriesByName.size);
-    return advisoriesError === undefined ? { advisoriesByName } : { advisoriesByName, advisoriesError };
+    return advisoriesError === undefined ? { advisoriesByName, evidenceByGhsa } : { advisoriesByName, advisoriesError };
   })();
 
   // --- versions -------------------------------------------------------
@@ -368,7 +374,7 @@ export async function buildPackageRows(
   // If versions won the race, make the remaining wait explicit in the
   // loading UI instead of leaving it at "versions N of N".
   if (!advisoryRequestSettled) options.onProgress?.({ stage: 'advisories' });
-  const { advisoriesByName, advisoriesError } = await advisoryPromise;
+  const { advisoriesByName, evidenceByGhsa, advisoriesError } = await advisoryPromise;
   throwIfAborted(signal);
 
   const endAttribution = recorder.start('advisory attribution');
@@ -406,7 +412,7 @@ export async function buildPackageRows(
       if (result?.ok === true) packumentsByPackage.set(name, result.value.versions);
     });
     endPatchedVersions({ packages: names.length });
-    attributed = attachPatchedVersions(attributed, packumentsByPackage);
+    attributed = attachPatchedVersions(attributed, packumentsByPackage, evidenceByGhsa);
   }
   throwIfAborted(signal);
 

@@ -102,6 +102,48 @@ test('a huge version history is bounded while preserving representative lines', 
   assert.equal(result.truncated, true);
 });
 
+test('Next.js keeps the newest patch on its major, the rc and the preview', () => {
+  const distTags = {
+    'next-14': '14.2.35',
+    latest: '16.3.3',
+    rc: '16.3.0-rc.1',
+    preview: '16.4.0-preview.1',
+    canary: '16.4.0-canary.10',
+  };
+  const stable = Array.from({ length: 28 }, (_, index) => `15.${index}.0`);
+  const canaries = Array.from({ length: 10 }, (_, index) => `16.4.0-canary.${index + 1}`);
+  const result = selectUpgradeTargets(
+    packument(['14.2.11', ...stable, ...canaries, ...Object.values(distTags)], distTags),
+    '14.2.11',
+    '16.3.3'
+  );
+
+  const stableVersions = result.options.filter((option) => option.channel === 'stable').map((option) => option.version);
+  assert.equal(stableVersions.length, MAX_STABLE_UPGRADE_TARGETS);
+  assert.ok(stableVersions.includes('14.2.35'));
+  assert.ok(stableVersions.includes('15.27.0'));
+  assert.deepEqual(result.options.filter((option) => option.channel === 'prerelease').map((option) => option.version), [
+    '16.4.0-preview.1', '16.4.0-canary.10', '16.4.0-canary.9', '16.4.0-canary.8', '16.3.0-rc.1',
+  ]);
+});
+
+test('many compatibility tags on old releases do not push out newer versions', () => {
+  const stable = Array.from({ length: 30 }, (_, index) => `${index + 1}.0.0`);
+  const tagged = Array.from({ length: 24 }, (_, index) => `1.0.${index + 1}`);
+  const distTags = { latest: '30.0.0', ...Object.fromEntries(tagged.map((version, index) => [`ts5.${index}`, version])) };
+  const result = selectUpgradeTargets(packument([...stable, ...tagged], distTags), '1.0.0', '30.0.0');
+  assert.deepEqual(result.options.map((option) => option.version), [
+    ...Array.from({ length: MAX_STABLE_UPGRADE_TARGETS - 1 }, (_, index) => `${30 - index}.0.0`), '1.0.24',
+  ]);
+});
+
+test('at most five tagged prereleases are offered, highest first', () => {
+  const prerelease = Array.from({ length: 7 }, (_, index) => `6.0.0-beta.${index}`);
+  const distTags = Object.fromEntries(prerelease.map((version, index) => [`tag-${index}`, version]));
+  const result = selectUpgradeTargets(packument(['1.0.0', ...prerelease, '7.0.0-beta.0'], distTags), '1.0.0', null);
+  assert.deepEqual(result.options.map((option) => option.version), prerelease.slice(-MAX_PRERELEASE_UPGRADE_TARGETS).reverse());
+});
+
 test('tag-only selection keeps useful maintained lines when a complete history is unavailable', () => {
   const result = selectUpgradeTargetsFromDistTags(
     {

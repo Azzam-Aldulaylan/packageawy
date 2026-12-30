@@ -5,6 +5,7 @@ import { useContext } from 'react';
 import { DependencyChangeContext } from './DependencyChangeStatus.js';
 import type { ReactElement } from 'react';
 import { buildLockfileReconciliationArgs } from '../../../src/core/upgrade/plan.js';
+import { compareSeverityAndKev } from '../../../src/host/severityDisplay.js';
 
 import type {
   TransitiveRemediationAdvisorySummary,
@@ -25,6 +26,7 @@ import {
   IconXCircle,
 } from '../icons.js';
 import { DirectionalButton } from './DirectionalButton.js';
+import { KnownExploitedBadge } from './KnownExploited.js';
 import { SeverityBadge } from './SeverityBadge.js';
 import { StatusBanner } from './StatusBanner.js';
 import { VulnerabilityIdentifierLinks } from './VulnerabilityCard.js';
@@ -85,9 +87,10 @@ function AdvisoryList({
     <section className={`transitive-review__advisories transitive-review__advisories--${tone}`}>
       <h5>{title} <span>{advisories.length}</span></h5>
       <ul>
-        {advisories.map((advisory) => (
+        {[...advisories].sort((a, b) => compareSeverityAndKev(a.severity, b.severity, a.kevMatch, b.kevMatch)).map((advisory) => (
           <li key={`${advisory.advisoryId}:${advisory.flaggedPackage}`}>
             <SeverityBadge severity={advisory.severity} />
+            {advisory.kevMatch !== undefined ? <KnownExploitedBadge /> : null}
             <span className="transitive-review__advisory-copy">
               <VulnerabilityIdentifierLinks
                 identifiers={advisory.identifiers}

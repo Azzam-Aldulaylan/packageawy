@@ -44,6 +44,7 @@ import { createPerformanceSession } from '../core/performance/measurement.js';
 import { DashboardController, PUBLIC_ADVISORY_CHECK_SETTING } from './dashboardController.js';
 import type { BackgroundRefreshOutcome, MessageSink } from './dashboardController.js';
 import type { BuildInfo } from './dashboardData.js';
+import { DashboardKev } from './dashboardKev.js';
 import type { ReloadSource } from './fileChangeReload.js';
 import { reloadControllerFromDisk } from './fileChangeReload.js';
 import { OPEN_MANIFEST_BUSY_MESSAGE, OPEN_MANIFEST_UNAVAILABLE_MESSAGE, findProjectForManifest } from './openManifestTarget.js';
@@ -166,6 +167,7 @@ export class DashboardPanel {
    */
   private readonly httpClient = new NodeHttpClient();
   private readonly etagStore: PersistentEtagStore;
+  private readonly kev: DashboardKev;
   private readonly projectCacheStore: PersistentProjectCacheStore;
   private readonly auditRunner = new ResolvedNpmAuditRunner();
   private readonly backgroundTimer: BackgroundRefreshTimer;
@@ -334,6 +336,8 @@ export class DashboardPanel {
       },
     };
     this.etagStore = new PersistentEtagStore(platform.cacheStore ?? platform.globalState);
+    this.kev = new DashboardKev(this.httpClient, platform.kevStore ?? platform.cacheStore ?? platform.globalState, this.etagStore);
+    this.kev.onDidChange(() => this.controller?.postKevUpdate(this.sink));
     this.projectCacheStore = new PersistentProjectCacheStore(platform.workspaceState);
     this.upgradeCoordinator = new UpgradeAssistantCoordinator({
       recoverySource: () => this.controller?.upgradeSource,
@@ -341,6 +345,7 @@ export class DashboardPanel {
       sink: this.sink,
       httpClient: this.httpClient,
       etagStore: this.etagStore,
+      captureKev: (enabled) => this.kev.capture(enabled),
       ensureController: (strict) => this.ensureController(strict),
       getSelectedProject: () => this.selectedProject,
       gitHeadGeneration: () => this.gitHeadGeneration,
@@ -462,6 +467,7 @@ export class DashboardPanel {
       this.fileChangeCoordinator.dispose();
       this.backgroundTimer.dispose();
       this.advisorySettingSubscription.dispose();
+      this.kev.dispose();
       this.etagStore.dispose();
       this.projectCacheStore.dispose();
       DashboardPanel.current = undefined;
@@ -507,6 +513,7 @@ export class DashboardPanel {
   }
   /** The refresh command only refreshes what is already open. It never opens a panel. */
   static async refresh(): Promise<void> {
+    DashboardPanel.current?.kev.requestRetry();
     await DashboardPanel.current?.handle({ type: 'refresh' });
   }
   /**
@@ -638,6 +645,7 @@ export class DashboardPanel {
         return;
       }
       try {
+        if (message.type === 'refresh') this.kev.requestRetry();
         await this.handle(message);
       } catch (error) {
         if (change) await this.upgradeCoordinator.settleChangeFailure();
@@ -932,6 +940,7 @@ export class DashboardPanel {
     if (firstReady && this.startup !== undefined) {
       const startup = this.startup;
       await startup.preparation;
+      await this.kev.loaded;
       if (this.disposed) return;
       this.startup = undefined;
       const matches = startup.generation === this.startupGeneration &&
@@ -954,6 +963,8 @@ export class DashboardPanel {
       this.pending = undefined;
     }
     this.deliveryReady = true;
+    // Rows keep the order of the first snapshot, so known exploited packages have to be known by then.
+    await this.kev.loaded;
     await this.presentDashboard();
   }
 
@@ -1215,6 +1226,13 @@ export class DashboardPanel {
     }
     if (message.type === 'open-advisory') {
       this.openAdvisory(message);
+      return;
+    }
+    if (message.type === 'open-kev-entry') {
+      const controller = this.controller;
+      if (controller === undefined) return;
+      const url = this.kev.entryUrl(controller.lastResultRows(), controller.publicAdvisoryCheckEnabled(), message);
+      if (url !== null) this.platform.openExternal(url);
       return;
     }
     const controller = await this.ensureController();
@@ -1479,7 +1497,7 @@ export class DashboardPanel {
       outcome = await this.reloadAndScan(candidate, { forceUsageRecheck: true, strict: true });
     }
     if (outcome?.status !== 'succeeded' || this.disposed || candidate !== this.selectedProject || controller !== this.controller) return undefined;
-    const evidence = controller.lastResultEvidence(true);
+    const evidence = controller.smartCleanupFinalEvidence();
     if (evidence === null) return undefined;
 
     const generationAtReadStart = this.smartCleanupSourceGeneration;
@@ -1828,6 +1846,7 @@ export class DashboardPanel {
       progressEnabled: true,
       scanGeneration: () => this.reloadGeneration,
       publicAdvisoryCheckEnabled: this.publicAdvisoryCheckEnabled,
+      kev: this.kev,
       log: (line) => this.platform.log?.(line),
     });
   }

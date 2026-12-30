@@ -1,7 +1,10 @@
+import { useContext } from 'react';
 import type { ReactElement } from 'react';
 
 import type { AttributedAdvisory, PackageRow, Severity } from '../../../src/core/types.js';
 import { ADVISORY_CHECK_OFF_TEXT, sortAdvisoriesBySeverity } from '../../../src/host/severityDisplay.js';
+import { kevMatchFor } from '../../../src/host/kevPresentation.js';
+import { KevContext, KnownExploitedBadge } from './KnownExploited.js';
 import { classifyRowUpdate } from '../../../src/host/updateClassification.js';
 import type { TransitiveRemediationUiState as LegacyTransitiveRemediationUiState } from '../../../src/host/upgradeAction.js';
 import { hasEligibleTransitiveFix, resolveActionState } from '../../../src/host/upgradeAction.js';
@@ -369,6 +372,7 @@ function VulnerabilitySummary({
   advisoriesOff: boolean;
   onChangeTab: (tab: ManageTabId) => void;
 }): ReactElement | null {
+  const { kev, order } = useContext(KevContext);
   if (advisoriesOff) {
     return (
       <section className="manage-vulnerabilities" aria-labelledby="manage-vulnerabilities-heading">
@@ -392,7 +396,7 @@ function VulnerabilitySummary({
     );
   }
   if (row.advisories.length === 0) return null;
-  const sorted = sortAdvisoriesBySeverity(row.advisories);
+  const sorted = sortAdvisoriesBySeverity(row.advisories, order);
   const shown = sorted.slice(0, MAX_COMPACT_VULNERABILITIES);
   const remaining = sorted.length - shown.length;
 
@@ -415,6 +419,7 @@ function VulnerabilitySummary({
           <li key={`${String(entry.advisory.id)}:${entry.flaggedPackage}:${index}`} className="manage-vulnerabilities__item">
             <code className="manage-vulnerabilities__item-package">{entry.flaggedPackage}</code>
             <SeverityBadge severity={entry.advisory.severity} />
+            {kevMatchFor(entry, kev?.matches) !== undefined ? <KnownExploitedBadge /> : null}
             <span className="manage-vulnerabilities__item-fix">{fixLabel(entry.patchedVersion)}</span>
           </li>
         ))}

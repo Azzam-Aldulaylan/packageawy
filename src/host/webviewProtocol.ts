@@ -1,4 +1,5 @@
 import { isRequestTrace, type RequestTrace } from './requestTrace.js';
+import { isKevMatch, isKevPresentation, type KevPresentation } from './kevPresentation.js';
 /**
  * The postMessage contract between the extension host and the webview.
  *
@@ -25,6 +26,7 @@ import { isUndoOperation, isRecoveryReinstall, type UndoOperation, type Recovery
 import type {
   Advisory,
   AttributedAdvisory,
+  KevMatch,
   PackageRow,
   PatchedVersionResult,
   RemovalAssessment,
@@ -132,6 +134,7 @@ export interface RemainingVulnerability {
   status: 'remains' | 'unknown';
   resolvedVersion: string | null;
   patchedVersion: PatchedVersionResult;
+  kevMatch?: KevMatch;
 }
 
 export interface VulnerabilityContext {
@@ -147,6 +150,7 @@ export interface VulnerabilityContext {
   provenResolution: {
     directDependencyChanges: Array<{ packageName: string; fromVersion: string | null; targetVersion: string }>;
   } | null;
+  kevMatch?: KevMatch;
 }
 
 export interface SecurityOutcome {
@@ -204,6 +208,7 @@ export interface TransitiveRemediationAdvisorySummary {
   severity: Severity;
   flaggedPackage: string;
   affectedPaths: string[][];
+  kevMatch?: KevMatch;
 }
 
 export type TransitiveRemediationPlanOutcome = 'full' | 'partial' | 'no-fix' | 'unsafe' | 'unavailable';
@@ -682,7 +687,7 @@ export interface SelectedProjectInfo {
 
 /** Exact-version facts, separate from the installed dependency tree. */
 export type UpdateAdvisoryResult = { name: string; version: string } & (
-  | { status: 'checked'; count: number; highestSeverity: Severity | null }
+  | { status: 'checked'; count: number; highestSeverity: Severity | null; knownExploited?: true }
   | { status: 'unavailable' }
 );
 
@@ -697,6 +702,7 @@ export interface UpdateAdvisoryContext {
 export interface DashboardData {
   updateAdvisoryContext?: UpdateAdvisoryContext;
   updateAdvisories?: UpdateAdvisoryResult[];
+  kev?: KevPresentation | null;
   rows: PackageRow[];
   /** Whether update and advisory facts are complete for this snapshot. */
   availability: ScanDataAvailability;
@@ -792,6 +798,7 @@ type HostMessagePayload =
   | { status: 'smart-cleanup-backup'; analysisId: string; outcome: 'changed' | 'restored' | 'resolved' | 'unavailable' }
   | { status: 'smart-cleanup-backups'; entries: UndoBackupEntry[] }
   | { status: 'update-advisories'; context: UpdateAdvisoryContext; results: UpdateAdvisoryResult[] }
+  | { status: 'kev-update'; projectId: string; generatedAt: string; kev: KevPresentation | null }
   | { status: 'loading' }
   | { status: 'scan-progress'; stage: ScanProgressStage; completed?: number; total?: number }
   | { status: 'empty'; data: DashboardData }
@@ -984,7 +991,7 @@ export const REQUEST_FAMILIES = {
   'start-recovery': 'recovery', 'apply-recovery': 'recovery', 'dismiss-recovery': 'recovery',
   'query-operation-status': 'operation-status',
   'request-trace': 'utility', 'rendered': 'utility', 'reveal-check-terminal': 'utility', 'cancel-upgrade-targets': 'utility',
-  'open-advisory': 'utility', 'cancel-upgrade': 'utility', 'cancel-remove': 'utility',
+  'open-advisory': 'utility', 'open-kev-entry': 'utility', 'cancel-upgrade': 'utility', 'cancel-remove': 'utility',
   'configure-verification': 'utility', 'configure-advisory-check': 'utility', 'cancel-remediation': 'utility',
   'cancel-remediation-analysis': 'utility', 'cancel-smart-cleanup-metadata': 'utility', 'cancel-removal-impact': 'utility',
   'cancel-usage-analysis': 'utility', 'open-usage-reference': 'utility', 'show-log': 'utility', 'unhandled-host-message': 'utility',
@@ -1037,6 +1044,7 @@ export const HOST_MESSAGE_STATUSES = {
   'smart-cleanup-backup': true,
   'smart-cleanup-backups': true,
   'update-advisories': true,
+  'kev-update': true,
   'loading': true,
   'scan-progress': true,
   'empty': true,
@@ -1143,6 +1151,7 @@ type WebviewMessagePayload =
       removalRequestId: string;
     }
   | { type: 'open-advisory'; package: string; advisoryId: string | number; path: string[]; reference?: string }
+  | { type: 'open-kev-entry'; package: string; advisoryId: string | number; path: string[] }
   | ({ type: 'confirm-upgrade'; analysisId: string; securityAcknowledged?: boolean } & ConfirmVerificationOptIn)
   /**
    * `analysisId: null` cancels a still-loading analysis (no id has been
@@ -1273,6 +1282,7 @@ function isDashboardData(value: unknown): value is DashboardData {
     isPackageRows(rows) &&
     isAbsentOr(value['updateAdvisoryContext'], isUpdateAdvisoryContext) &&
     isAbsentOr(value['updateAdvisories'], isUpdateAdvisoryResults) &&
+    (value['kev'] === null || isAbsentOr(value['kev'], isKevPresentation)) &&
     isScanDataAvailability(value['availability']) &&
     typeof value['generatedAt'] === 'string' &&
     isSelectedProjectInfo(value['project']) &&
@@ -1455,12 +1465,13 @@ function isWebviewPayload(value: unknown): boolean {
       (requestId === undefined || isNonEmptyString(requestId))
     );
   }
-  if (type === 'open-advisory') {
+  if (type === 'open-advisory' || type === 'open-kev-entry') {
     const advisoryId = value['advisoryId'];
     const path = value['path'];
     const reference = value['reference'];
     return (
-      hasOnlyKeys(value, ['type', 'package', 'advisoryId', 'path', 'reference']) &&
+      hasOnlyKeys(value, type === 'open-kev-entry'
+        ? ['type', 'package', 'advisoryId', 'path'] : ['type', 'package', 'advisoryId', 'path', 'reference']) &&
       isNonEmptyString(value['package']) &&
       (typeof advisoryId === 'number' || isNonEmptyString(advisoryId)) &&
       Array.isArray(path) &&
@@ -1686,7 +1697,7 @@ function isCompatibilityCompleteness(value: unknown): value is CompatibilityComp
 function isRemainingVulnerability(value: unknown): value is RemainingVulnerability {
   if (
     !isRecord(value) ||
-    !hasOnlyKeys(value, ['advisory', 'flaggedPackage', 'path', 'status', 'resolvedVersion', 'patchedVersion'])
+    !hasOnlyKeys(value, ['advisory', 'flaggedPackage', 'path', 'status', 'resolvedVersion', 'patchedVersion', 'kevMatch'])
   ) {
     return false;
   }
@@ -1699,7 +1710,8 @@ function isRemainingVulnerability(value: unknown): value is RemainingVulnerabili
     path.every((segment) => typeof segment === 'string') &&
     (status === 'remains' || status === 'unknown') &&
     isStringOrNullField(value['resolvedVersion']) &&
-    isPatchedVersionResult(value['patchedVersion'])
+    isPatchedVersionResult(value['patchedVersion']) &&
+    isAbsentOr(value['kevMatch'], isKevMatch)
   );
 }
 
@@ -1717,7 +1729,7 @@ function isVulnerabilityPath(value: unknown): boolean {
 function isVulnerabilityContext(value: unknown): value is VulnerabilityContext {
   if (!isRecord(value) || !hasOnlyKeys(value, [
     'advisory', 'flaggedPackage', 'flaggedVersion', 'patchedVersion', 'primaryPath',
-    'paths', 'pathsTruncated', 'directRoots', 'provenResolution',
+    'paths', 'pathsTruncated', 'directRoots', 'provenResolution', 'kevMatch',
   ])) return false;
   const paths = value['paths'];
   const roots = value['directRoots'];
@@ -1750,7 +1762,8 @@ function isVulnerabilityContext(value: unknown): value is VulnerabilityContext {
       isStringOrNullField(root['version']) &&
       typeof root['pathCount'] === 'number' && Number.isInteger(root['pathCount']) && root['pathCount'] > 0
     ) &&
-    resolutionOk
+    resolutionOk &&
+    isAbsentOr(value['kevMatch'], isKevMatch)
   );
 }
 
@@ -2183,14 +2196,15 @@ function isTransitiveRemediationChange(value: unknown): value is TransitiveRemed
 function isTransitiveRemediationAdvisorySummary(value: unknown): value is TransitiveRemediationAdvisorySummary {
   return (
     isRecord(value) &&
-    hasOnlyKeys(value, ['advisoryId', 'identifiers', 'title', 'severity', 'flaggedPackage', 'affectedPaths']) &&
+    hasOnlyKeys(value, ['advisoryId', 'identifiers', 'title', 'severity', 'flaggedPackage', 'affectedPaths', 'kevMatch']) &&
     isNonEmptyString(value['advisoryId']) &&
     isBoundedStringArray(value['identifiers'], 32) &&
     isNonEmptyString(value['title']) &&
     typeof value['severity'] === 'string' &&
     TRANSITIVE_REMEDIATION_SEVERITIES.has(value['severity'] as Severity) &&
     isNonEmptyString(value['flaggedPackage']) &&
-    isRemediationPaths(value['affectedPaths'])
+    isRemediationPaths(value['affectedPaths']) &&
+    isAbsentOr(value['kevMatch'], isKevMatch)
   );
 }
 
@@ -2516,8 +2530,9 @@ function isUpdateAdvisoryResults(value: unknown): value is UpdateAdvisoryResult[
   return Array.isArray(value) && value.every(result => {
     if (!isRecord(result) || !isNonEmptyString(result['name']) || !isNonEmptyString(result['version'])) return false;
     if (result['status'] === 'unavailable') return hasOnlyKeys(result, ['name', 'version', 'status']);
-    return result['status'] === 'checked' && hasOnlyKeys(result, ['name', 'version', 'status', 'count', 'highestSeverity']) &&
+    return result['status'] === 'checked' && hasOnlyKeys(result, ['name', 'version', 'status', 'count', 'highestSeverity', 'knownExploited']) &&
       Number.isSafeInteger(result['count']) && (result['count'] as number) >= 0 &&
+      (result['knownExploited'] === undefined || (result['knownExploited'] === true && (result['count'] as number) > 0)) &&
       (result['count'] === 0 ? result['highestSeverity'] === null :
         ['critical', 'high', 'moderate', 'low', 'info'].includes(result['highestSeverity'] as string));
   });
@@ -2628,6 +2643,11 @@ function isHostPayload(value: unknown): boolean {
   if (status === 'update-advisories') {
     return hasOnlyKeys(value, ['status', 'context', 'results']) &&
       isUpdateAdvisoryContext(value['context']) && isUpdateAdvisoryResults(value['results']);
+  }
+  if (status === 'kev-update') {
+    return hasOnlyKeys(value, ['status', 'projectId', 'generatedAt', 'kev']) &&
+      isNonEmptyString(value['projectId']) && isNonEmptyString(value['generatedAt']) &&
+      (value['kev'] === null || isKevPresentation(value['kev']));
   }
   if (status === 'loading') return hasOnlyKeys(value, ['status']);
   if (status === 'scan-progress') {

@@ -12,6 +12,7 @@ import type { PackageRow, Severity } from '../core/types.js';
 import type { SummaryFilterId } from './summaryMetrics.js';
 import { UPDATE_KIND_RANK, classifyRowUpdate } from './updateClassification.js';
 import { availablePrimaryVersion } from './versionDisplay.js';
+import { kevMatchFor, type KevMatches } from './kevPresentation.js';
 
 export type SortColumn = 'package' | 'current' | 'available' | 'vulnerabilities' | 'type';
 export type SortDirection = 'asc' | 'desc';
@@ -69,6 +70,31 @@ function attentionRank(row: PackageRow): number {
   return 0;
 }
 
+function vulnerabilityComparator(
+  direction: SortDirection, matches: KevMatches | undefined, attention = false
+): (a: PackageRow, b: PackageRow) => number {
+  const sign = direction === 'asc' ? 1 : -1;
+  const taggedRanks = new WeakMap<PackageRow, number>();
+  const taggedRank = (row: PackageRow): number => {
+    if (matches === undefined) return -1;
+    const cached = taggedRanks.get(row);
+    if (cached !== undefined) return cached;
+    let rank = -1;
+    for (const entry of row.advisories) {
+      if (kevMatchFor(entry, matches) !== undefined) rank = Math.max(rank, severityRank(entry.advisory.severity));
+    }
+    taggedRanks.set(row, rank);
+    return rank;
+  };
+  return (a, b) => {
+    const taggedA = taggedRank(a);
+    const taggedB = taggedRank(b);
+    const overall = attention && taggedA < 0 && taggedB < 0
+      ? attentionRank(a) - attentionRank(b) : severityRank(a.worstSeverity) - severityRank(b.worstSeverity);
+    return sign * (taggedA - taggedB || overall) || byName(a, b);
+  };
+}
+
 /** `null`/invalid-semver values always sort after every real version, in either direction. */
 function compareVersions(a: string | null, b: string | null): number {
   const validA = a !== null && semver.valid(a) !== null;
@@ -84,11 +110,10 @@ function availableSortValue(row: PackageRow): string | null {
   return availablePrimaryVersion(row);
 }
 
-const COLUMN_COMPARATORS: Record<SortColumn, (a: PackageRow, b: PackageRow) => number> = {
+const COLUMN_COMPARATORS: Record<Exclude<SortColumn, 'vulnerabilities'>, (a: PackageRow, b: PackageRow) => number> = {
   package: byName,
   current: (a, b) => compareVersions(a.current, b.current),
   available: (a, b) => compareVersions(availableSortValue(a), availableSortValue(b)),
-  vulnerabilities: (a, b) => severityRank(a.worstSeverity) - severityRank(b.worstSeverity),
   type: (a, b) => Number(a.dev) - Number(b.dev),
 };
 
@@ -116,8 +141,10 @@ const COLUMN_IS_EMPTY: Partial<Record<SortColumn, (row: PackageRow) => boolean>>
  */
 export function columnSortComparator(
   column: SortColumn,
-  direction: SortDirection
+  direction: SortDirection,
+  matches?: KevMatches
 ): (a: PackageRow, b: PackageRow) => number {
+  if (column === 'vulnerabilities') return vulnerabilityComparator(direction, matches);
   const base = COLUMN_COMPARATORS[column];
   const isEmpty = COLUMN_IS_EMPTY[column];
   const sign = direction === 'asc' ? 1 : -1;
@@ -146,18 +173,12 @@ function updateTierRank(row: PackageRow): number {
   return kind === null ? 0 : UPDATE_KIND_RANK[kind];
 }
 
-export function cardDefaultComparator(filter: SummaryFilterId): (a: PackageRow, b: PackageRow) => number {
-  if (filter === 'all') {
-    return (a, b) => severityRank(b.worstSeverity) - severityRank(a.worstSeverity) || byName(a, b);
-  }
+export function cardDefaultComparator(filter: SummaryFilterId, matches?: KevMatches): (a: PackageRow, b: PackageRow) => number {
   if (filter === 'updates') {
     return (a, b) => updateTierRank(b) - updateTierRank(a) || byName(a, b);
   }
-  if (filter === 'vulnerabilities') {
-    return (a, b) => severityRank(b.worstSeverity) - severityRank(a.worstSeverity) || byName(a, b);
-  }
-  if (filter === 'attention') {
-    return (a, b) => attentionRank(b) - attentionRank(a) || byName(a, b);
+  if (filter === 'all' || filter === 'vulnerabilities' || filter === 'attention') {
+    return vulnerabilityComparator('desc', matches, filter === 'attention');
   }
   return byName;
 }
@@ -165,16 +186,18 @@ export function cardDefaultComparator(filter: SummaryFilterId): (a: PackageRow, 
 /** Resolves the active comparator: a manual header sort if one is set, otherwise the selected card's default. */
 export function resolveSortComparator(
   sortState: TableSortState,
-  filter: SummaryFilterId
+  filter: SummaryFilterId,
+  matches?: KevMatches
 ): (a: PackageRow, b: PackageRow) => number {
-  if (sortState !== null) return columnSortComparator(sortState.column, sortState.direction);
-  return cardDefaultComparator(filter);
+  if (sortState !== null) return columnSortComparator(sortState.column, sortState.direction, matches);
+  return cardDefaultComparator(filter, matches);
 }
 
 export function sortRows(
   rows: readonly PackageRow[],
   sortState: TableSortState,
-  filter: SummaryFilterId
+  filter: SummaryFilterId,
+  matches?: KevMatches
 ): PackageRow[] {
-  return [...rows].sort(resolveSortComparator(sortState, filter));
+  return [...rows].sort(resolveSortComparator(sortState, filter, matches));
 }

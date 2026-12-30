@@ -293,8 +293,21 @@ export async function fetchPackument(
   signal?: AbortSignal
 ): Promise<PackumentDoc> {
   const url = joinUrl(registry, encodePackageName(name));
-  const { json } = await getConditional(client, store, url, ABBREVIATED_ACCEPT, signal);
+  const { json } = await getConditional(client, store, url, ABBREVIATED_ACCEPT, signal, {
+    maxWireBytes: 10 * 1024 * 1024,
+    maxResponseBytes: 64 * 1024 * 1024,
+    serializeForCache: (json) => {
+      const { versions, distTags } = readPackument(json);
+      return JSON.stringify({
+        versions: Object.fromEntries(versions.map((version) => [version, null])),
+        'dist-tags': distTags,
+      });
+    },
+  });
+  return readPackument(json);
+}
 
+function readPackument(json: Record<string, unknown>): PackumentDoc {
   const versionsBlock = json['versions'];
   const versions =
     typeof versionsBlock === 'object' && versionsBlock !== null

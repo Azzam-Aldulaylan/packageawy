@@ -159,6 +159,53 @@ function baseOptions(client, extra = {}) {
 
 const rowFor = (result, name) => result.rows.find((r) => r.name === name);
 
+for (const { label, name = 'lodash', installed = '4.17.23', later = ['4.18.0', '4.18.1'],
+  ghsa = 'GHSA-f23m-r3pf-42rh', npmRange = '=4.17.23', entry = {}, blocked = false, expected = '4.18.0' } of [
+  { label: 'prefers the lodash patch published by GitHub', expected: '4.18.1' },
+  { label: 'prefers the Vite patch across version lines', name: 'vite', installed: '4.5.14',
+    later: ['5.0.0', '5.4.21'], ghsa: 'GHSA-93m4-6634-74q7', expected: '5.4.21',
+    npmRange: '>=4.5.3 <5.0.0 || >=5.2.6 <=5.4.20',
+    entry: { vulnerable_version_range: '>= 4.5.3, < 5.0.0', first_patched_version: '5.4.21' } },
+  { label: 'ignores an unpublished patch', later: ['4.18.0'] },
+  { label: 'ignores a patch for lodash.omit', entry: { package: { ecosystem: 'npm', name: 'lodash.omit' } } },
+  { label: 'ignores a patch for another ecosystem', entry: { package: { ecosystem: 'maven', name: 'lodash' } } },
+  { label: 'ignores an invalid patch version', entry: { first_patched_version: 'invalid' } },
+  { label: 'ignores an invalid affected range', entry: { vulnerable_version_range: 'invalid' } },
+  { label: 'ignores a range for another version', entry: { vulnerable_version_range: '< 4.17.23' } },
+  { label: 'ignores a patch still inside the npm range', npmRange: '=4.17.23 || =4.18.1' },
+  { label: 'ignores a patch equal to the installed version', entry: { first_patched_version: '4.17.23' } },
+  { label: 'ignores a prerelease patch for a stable install', later: ['4.18.0', '4.18.1-beta.1'],
+    entry: { first_patched_version: '4.18.1-beta.1' } },
+  { label: 'keeps the npm result when GitHub is blocked', blocked: true },
+]) {
+  test(label, async () => {
+    const dependencies = { [name]: installed };
+    const batch = `https://api.github.com/advisories?ecosystem=npm&affects=${name}&per_page=100`;
+    const client = fakeClient({
+      [`${REGISTRY}/${name}/latest`]: json({ version: later.at(-1) }),
+      [`${REGISTRY}/${name}`]: json({ 'dist-tags': { latest: later.at(-1) }, versions: {
+        [installed]: {}, [later[0]]: { deprecated: 'Use a newer release.' },
+        ...Object.fromEntries(later.slice(1).map(version => [version, {}])),
+      } }),
+      [batch]: blocked ? { status: 403, headers: {}, body: '', wireBytes: 0 } : json([{
+        ghsa_id: ghsa, vulnerabilities: [{ package: { ecosystem: 'npm', name },
+          vulnerable_version_range: '>= 4.17.23, < 4.18.1', first_patched_version: '4.18.1', ...entry }],
+      }]),
+    }, json({ [name]: [{ ...MINIMATCH_ADVISORY, url: `https://github.com/advisories/${ghsa}`, vulnerable_versions: npmRange }] }));
+    const result = await buildPackageRows(baseOptions(client, {
+      manifestText: JSON.stringify({ dependencies }),
+      lockfileText: JSON.stringify({ lockfileVersion: 3, packages: {
+        '': { dependencies }, [`node_modules/${name}`]: { version: installed },
+      } }),
+    }));
+    assert.equal(result.availability.advisories, 'complete');
+    assert.equal(result.advisoriesError, undefined);
+    assert.deepEqual(rowFor(result, name).advisories[0].patchedVersion, { status: 'known', version: expected });
+    assert.doesNotMatch(JSON.stringify(rowFor(result, name).advisories), /npmPatches|npm_patches|vulnerabilities/);
+    assert.deepEqual(client.urls.filter(url => url.startsWith('https://api.github.com/')), [batch]);
+  });
+}
+
 // ------------------------------------------------------------ happy path
 
 test('a clean row and a vulnerable row are both fully populated', async () => {

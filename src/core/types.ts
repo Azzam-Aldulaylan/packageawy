@@ -139,6 +139,12 @@ export interface AdvisoryIdentifier {
   value: string;
 }
 
+export interface KevMatch {
+  cve: string;
+  dateAdded: string;
+  relation: 'own' | 'upstream';
+}
+
 /**
  * The provable "first patched version" for one advisory. See
  * `resolveFirstPatchedVersion` in src/core/version/resolve.ts for how each

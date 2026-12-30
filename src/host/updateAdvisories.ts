@@ -1,12 +1,14 @@
 import semver from 'semver';
 import { fetchBulkAdvisories } from '../core/advisories/bulk.js';
 import type { HttpClient } from '../core/registry/http.js';
-import type { PackageRow, Severity } from '../core/types.js';
+import type { Advisory, PackageRow, Severity } from '../core/types.js';
+import type { DashboardKev } from './dashboardKev.js';
 import type { UpdateAdvisoryResult } from './webviewProtocol.js';
 import { isInstalledVersion, updateAdvisoryKey } from './updateAdvisoryState.js';
 
 export type UpdateVersionPair = { name: string; version: string };
 const severityRank: Severity[] = ['info', 'low', 'moderate', 'high', 'critical'];
+type SettledResult = { result: UpdateAdvisoryResult; advisories: Advisory[] };
 
 /**
  * Only the offered upgrade is checked: it is the one version the table
@@ -25,7 +27,7 @@ export function offeredVersionPairs(rows: readonly PackageRow[]): UpdateVersionP
 /** Panel memory only. One queue shares the bulk client's two-worker budget with picker requests. */
 export class UpdateAdvisories {
   private abort = new AbortController();
-  private settled = new Map<string, UpdateAdvisoryResult>();
+  private settled = new Map<string, SettledResult>();
   private pending = new Set<string>();
   /** Settled but not yet delivered to anyone who asked (the asker left first). */
   private unpublished = new Set<string>();
@@ -38,7 +40,8 @@ export class UpdateAdvisories {
     private readonly client: HttpClient,
     private readonly enabled: () => boolean,
     /** Told about an unexpected failure inside a job. Must not throw; a throw is ignored. */
-    private readonly report: (error: unknown) => void = () => undefined
+    private readonly report: (error: unknown) => void = () => undefined,
+    private readonly kev?: Pick<DashboardKev, 'capture' | 'refreshCatalog'>
   ) {}
 
   clear(keepSettled = false): void {
@@ -51,7 +54,15 @@ export class UpdateAdvisories {
     this.generation += 1;
   }
 
-  results(): UpdateAdvisoryResult[] { return [...this.settled.values()]; }
+  results(): UpdateAdvisoryResult[] {
+    if (!this.enabled()) return [];
+    const entries = [...this.settled.values()];
+    const matches = this.kev?.capture(true)?.(entries.flatMap(entry => entry.advisories));
+    return entries.map(({ result, advisories }) =>
+      result.status === 'checked' && advisories.some(advisory => matches?.has(advisory))
+        ? { ...result, knownExploited: true }
+        : result);
+  }
 
   /**
    * `wanted` lets a caller that no longer needs the answer (a closed version
@@ -65,6 +76,7 @@ export class UpdateAdvisories {
     if (!this.enabled() || !isCurrent()) return Promise.resolve();
     const signal = this.abort.signal;
     const keyOf = (pair: UpdateVersionPair): string => updateAdvisoryKey(pair.name, pair.version);
+    const enabled = (): boolean => !signal.aborted && this.enabled() && isCurrent();
     const claim = (): UpdateVersionPair[] => pairs.filter(pair => {
       const key = keyOf(pair);
       if (this.settled.has(key) || this.pending.has(key)) return false;
@@ -80,7 +92,7 @@ export class UpdateAdvisories {
     const generation = this.generation;
     let claimed = missing;
     const run = async (): Promise<void> => {
-      if (signal.aborted || !this.enabled() || !isCurrent()) return;
+      if (!enabled()) return;
       const work = heldElsewhere ? [...missing, ...claim()] : missing;
       claimed = work;
       if (!wanted()) {
@@ -89,13 +101,15 @@ export class UpdateAdvisories {
       }
       if (work.length > 0) {
         const results = await this.check(work, signal);
-        if (signal.aborted || !this.enabled() || !isCurrent()) return;
-        for (const result of results) {
+        if (!enabled()) return;
+        for (const entry of results) {
+          const { result } = entry;
           const key = updateAdvisoryKey(result.name, result.version);
           this.pending.delete(key);
-          this.settled.set(key, result);
+          this.settled.set(key, entry);
           this.unpublished.add(key);
         }
+        if (results.some(entry => entry.advisories.length > 0)) this.kev?.refreshCatalog(enabled);
       }
       if (!wanted()) return;
       if (!pairs.some(pair => this.unpublished.has(keyOf(pair)))) return;
@@ -131,7 +145,9 @@ export class UpdateAdvisories {
     return task;
   }
 
-  private async check(work: readonly UpdateVersionPair[], signal: AbortSignal): Promise<UpdateAdvisoryResult[]> {
+  private async check(work: readonly UpdateVersionPair[], signal: AbortSignal): Promise<SettledResult[]> {
+    const unavailable = (pair: UpdateVersionPair): SettledResult =>
+      ({ result: { ...pair, status: 'unavailable' }, advisories: [] });
     const body: Record<string, string[]> = Object.create(null) as Record<string, string[]>;
     const valid = work.filter(pair => semver.valid(pair.version) !== null);
     for (const { name, version } of valid) (body[name] ??= []).push(version);
@@ -139,16 +155,16 @@ export class UpdateAdvisories {
       // Strict evidence parsing prevents malformed entries/ranges from implying a clean version.
       const advisories = await fetchBulkAdvisories(this.client, body, signal, this.enabled, true);
       return work.map(pair => {
-        if (semver.valid(pair.version) === null) return { ...pair, status: 'unavailable' };
+        if (semver.valid(pair.version) === null) return unavailable(pair);
         const matching = (advisories.get(pair.name) ?? []).filter(advisory =>
           semver.satisfies(pair.version, advisory.vulnerableVersions, { includePrerelease: true }));
         const unique = [...new Map(matching.map(advisory => [advisory.id, advisory])).values()];
         const highestSeverity = unique.reduce<Severity | null>((highest, advisory) => highest === null ||
           severityRank.indexOf(advisory.severity) > severityRank.indexOf(highest) ? advisory.severity : highest, null);
-        return { ...pair, status: 'checked', count: unique.length, highestSeverity };
+        return { result: { ...pair, status: 'checked', count: unique.length, highestSeverity }, advisories: matching };
       });
     } catch {
-      return work.map(pair => ({ ...pair, status: 'unavailable' }));
+      return work.map(unavailable);
     }
   }
 }

@@ -7,7 +7,8 @@ import type { AttributedAdvisory, DependencyGraph } from '../core/types.js';
 import { compareProposedGraphSecurityImpact } from './proposedGraphSecurityImpact.js';
 import type { SecurityIdentityEvidence } from './proposedGraphSecurityImpact.js';
 import { scopeUnchangedFindings } from './upgradeReviewSecurityScope.js';
-import type { SecurityOutcome } from './webviewProtocol.js';
+import type { KevMatcher } from './dashboardKev.js';
+import type { RemainingVulnerability, SecurityOutcome } from './webviewProtocol.js';
 
 type VulnerabilityContext = NonNullable<SecurityOutcome['contexts']>[number];
 type ContextPath = VulnerabilityContext['paths'][number];
@@ -55,6 +56,7 @@ export async function auditUpgradeReview(input: {
   client: HttpClient;
   enabled: () => boolean;
   signal: AbortSignal;
+  matchKev?: KevMatcher | undefined;
 }): Promise<SecurityOutcome> {
   if (!input.enabled()) return unavailableUpgradeSecurity(true);
   if (input.after === undefined || input.signal.aborted) return unavailableUpgradeSecurity();
@@ -84,9 +86,9 @@ export async function auditUpgradeReview(input: {
         flaggedVersion: resolveNodeAlongPath(before ? input.before : afterGraph, path)?.version ?? null,
         patchedVersion: { status: 'unknown' } };
     };
-    const remaining = (evidence: SecurityIdentityEvidence, scopedPath?: string[]) => {
+    const remaining = (evidence: SecurityIdentityEvidence, scopedPath?: string[]): RemainingVulnerability => {
       const { flaggedVersion, ...entry } = attributed(evidence, false, scopedPath);
-      return { ...entry, status: 'remains' as const, resolvedVersion: flaggedVersion };
+      return { ...entry, status: 'remains', resolvedVersion: flaggedVersion };
     };
     // Fixed and introduced findings are project-wide. Unchanged findings are
     // scoped to paths that start at a target, separately in each graph.
@@ -94,7 +96,7 @@ export async function auditUpgradeReview(input: {
     const unaffectedElsewhereCount = scope.elsewhere;
     const resolvedAdvisories = impact.fixed.map((entry) => attributed(entry, true));
     const proposed = input.proposal === undefined ? {} : { proposed: { graph: afterGraph, proposal: input.proposal } };
-    const contexts = buildVulnerabilityContexts({ graph: input.before,
+    const contexts: VulnerabilityContext[] = buildVulnerabilityContexts({ graph: input.before,
       attributedAdvisories: resolvedAdvisories.slice(0, 500), ...proposed });
     for (const entry of scope.before) {
       if (contexts.length >= 500) break;
@@ -109,14 +111,22 @@ export async function auditUpgradeReview(input: {
       if (scopedContext !== null) contexts.push(scopedContext);
     }
     const beforeCount = resolvedAdvisories.length + scope.before.length;
+    const remainingFindings = scope.remaining.map((entry) => remaining(entry.evidence, entry.path));
+    const introduced = impact.introduced.map((entry) => remaining(entry));
+    const findings = [...contexts, ...remainingFindings, ...introduced];
+    const matches = input.matchKev?.(findings.map(entry => entry.advisory));
+    for (const entry of findings) {
+      const match = matches?.get(entry.advisory);
+      if (match !== undefined) entry.kevMatch = match;
+    }
     return {
       contexts,
       status: scope.remaining.length + impact.introduced.length > 0 ? 'remains'
         : beforeCount > 0 ? 'resolved' : 'not-applicable',
       checkState: 'complete',
       resolvedAdvisories,
-      remaining: scope.remaining.map((entry) => remaining(entry.evidence, entry.path)),
-      introduced: impact.introduced.map((entry) => remaining(entry)),
+      remaining: remainingFindings,
+      introduced,
       beforeCount,
       ...(unaffectedElsewhereCount > 0 ? { unaffectedElsewhereCount } : {}),
     };

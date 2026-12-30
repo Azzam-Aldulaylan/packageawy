@@ -30,6 +30,7 @@ const bundle = await build({ stdin: { contents: `
   } }] });
 const { UpgradeReviewPanel, UpgradeAnalysisModal } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`);
 const now = Date.now();
+const kevMatch = { cve: 'CVE-2026-10001', dateAdded: '2026-12-01', relation: 'own' };
 const change = { packageName: 'app', currentVersion: '1.0.0', targetVersion: '2.0.0', classification: 'prod', majorUpdate: true };
 function finding(severity = 'high', transitive = false) {
   return { advisory: { id: 100, severity, title: 'Target vulnerability', url: 'https://example.com/advisory', vulnerableVersions: '>=2' },
@@ -116,6 +117,33 @@ for (const [name, Component] of [['embedded', UpgradeReviewPanel], ['standalone'
       assert.equal(result.consent.required, severity === 'critical');
     });
   }
+  test(`${name} sorts tagged findings first within each group and acknowledges a tagged low finding`, () => {
+    state.values = [];
+    const entry = (id, title, severity, match) => ({
+      ...finding(severity, true), advisory: { ...finding(severity, true).advisory, id, title }, kevMatch: match,
+    });
+    const remaining = [
+      entry(1, 'Remaining untagged low', 'low'),
+      entry(2, 'Remaining untagged critical', 'critical'),
+      entry(3, 'Remaining tagged low', 'low', kevMatch),
+      entry(4, 'Remaining tagged moderate', 'moderate', kevMatch),
+    ];
+    const introduced = [entry(5, 'Introduced untagged moderate', 'moderate'), entry(6, 'Introduced tagged low', 'low', kevMatch)];
+    const security = { status: 'remains', checkState: 'complete', resolvedAdvisories: [], remaining, introduced };
+    const result = inspect(Component, review(false, security));
+    assert.match(result.html, /Introduced tagged low[\s\S]*Introduced untagged moderate/);
+    assert.match(result.html, /Remaining tagged moderate[\s\S]*Remaining tagged low[\s\S]*Remaining untagged critical[\s\S]*Remaining untagged low/);
+    assert.equal(result.html.match(/severity--kev/g)?.length, 3);
+    assert.match(result.html, /including a known exploited vulnerability/);
+    assert.doesNotMatch(result.html, /View CISA entry|Dec 1, 2026/);
+    assert.equal(result.consent.required, true);
+    assert.equal(result.action.disabled, true);
+    assert.match(result.html, /I understand this upgrade adds known vulnerabilities/);
+    const retained = inspect(Component, review(false, { ...security, introduced: [] }));
+    assert.match(retained.html, /Known exploited/);
+    assert.equal(retained.consent.required, false);
+    assert.equal(retained.action.disabled, false);
+  });
   test(`${name} vulnerabilities elsewhere in the project are mentioned once and not counted for this upgrade`, () => {
     state.values = [];
     const security = { status: 'not-applicable', checkState: 'complete', resolvedAdvisories: [], remaining: [], introduced: [], unaffectedElsewhereCount: 12 };

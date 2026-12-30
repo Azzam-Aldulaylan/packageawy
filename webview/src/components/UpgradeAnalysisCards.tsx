@@ -13,6 +13,7 @@ import type {
 import { compatibilityOutcomeDisplay, securityOutcomeDisplay } from '../../../src/host/outcomeCopy.js';
 import { summarizeProjectCompatibility } from '../../../src/host/projectCompatibilityUiState.js';
 import { sortAdvisoriesBySeverity } from '../../../src/host/severityDisplay.js';
+import { KnownExploitedBadge } from './KnownExploited.js';
 import { vulnerabilityIdentifiers } from '../../../src/host/vulnerabilityUiState.js';
 import {
   plannerAddedUpgradeChanges,
@@ -350,6 +351,7 @@ export function SecurityOutcomeCard({
                     <li className="vulnerability-context" key={`${String(context.advisory.id)}:${context.flaggedPackage}:${context.flaggedVersion ?? ''}`}>
                       <div className="vulnerability-context__head">
                         <SeverityBadge severity={context.advisory.severity} />
+                        {context.kevMatch !== undefined ? <KnownExploitedBadge /> : null}
                         <strong>{context.advisory.title}</strong>
                         {onOpenAdvisory === undefined ? null : (
                           <VulnerabilityIdentifierLinks
@@ -444,6 +446,7 @@ export function SecurityOutcomeCard({
                     <li className="security-remaining__item" key={`${String(entry.advisory.id)}:${entry.flaggedPackage}:${index}`}>
                       <div className="security-remaining__head">
                         <SeverityBadge severity={entry.advisory.severity} />
+                        {entry.kevMatch !== undefined ? <KnownExploitedBadge /> : null}
                         <strong>{entry.advisory.title}</strong>
                         {onOpenAdvisory === undefined ? (
                           vulnerabilityIdentifiers(entry.advisory).map((identifier) => (

@@ -57,8 +57,10 @@ function addIfPresent(target: Set<string>, version: string | null): void {
  * Stable choices include the newest releases plus the newest release on
  * older major/minor lines, so a package with hundreds of patch releases does
  * not crowd every meaningful jump out of the menu. Tagged and recommended
- * releases are pinned into the result even when they fall outside that
- * recent-release window. Prereleases are a small, clearly separate tail.
+ * releases, and the newest release on the installed major, are pinned into
+ * the result even when they fall outside that recent-release window.
+ * Prereleases are a small, clearly separate tail where published tags such
+ * as rc and preview come before other recent builds.
  */
 export function selectUpgradeTargets(
   packument: PackumentDoc,
@@ -93,6 +95,9 @@ export function selectUpgradeTargets(
   addIfPresent(chosenStable, latest);
   addIfPresent(chosenStable, fallback);
 
+  // The newest release on the installed major is the upgrade with the least risk.
+  addIfPresent(chosenStable, stable.find((version) => semver.major(version) === semver.major(installed)) ?? null);
+
   // Recent releases answer the common "pick the newest patch/minor" case.
   for (const version of stable.slice(0, 16)) chosenStable.add(version);
 
@@ -107,14 +112,17 @@ export function selectUpgradeTargets(
     chosenStable.add(version);
   }
 
-  const stableVersions = [...chosenStable]
-    .sort((left, right) => {
-      if (left === recommendedVersion) return -1;
-      if (right === recommendedVersion) return 1;
-      return semver.rcompare(left, right);
-    })
-    .slice(0, MAX_STABLE_UPGRADE_TARGETS);
-  const prereleaseVersions = prerelease.slice(0, MAX_PRERELEASE_UPGRADE_TARGETS);
+  const stableVersions = [...chosenStable].sort((left, right) => {
+    if (left === recommendedVersion) return -1;
+    if (right === recommendedVersion) return 1;
+    return semver.rcompare(left, right);
+  });
+  const tagged = new Set(Object.values(packument.distTags));
+  const taggedPrereleases = prerelease.filter((version) => tagged.has(version)).slice(0, MAX_PRERELEASE_UPGRADE_TARGETS);
+  const recentPrereleases = prerelease.slice(0, MAX_PRERELEASE_UPGRADE_TARGETS);
+  const prereleaseVersions = [...new Set([...taggedPrereleases, ...recentPrereleases])]
+    .slice(0, MAX_PRERELEASE_UPGRADE_TARGETS)
+    .sort(semver.rcompare);
 
   const toOption = (version: string, channel: UpgradeTargetOption['channel']): UpgradeTargetOption => {
     const labels: UpgradeTargetLabel[] = [];
@@ -208,9 +216,7 @@ export async function loadUpgradeTargets(
       throw isAborted(signal) ? fallbackCause : cause;
     }
     const selection = selectUpgradeTargetsFromDistTags(distTags, installed, existingFallback, fallbackReason);
-    // A package whose history is simply too large (next, for example) always
-    // takes this path, and nothing failed, so it keeps the quiet "recent and
-    // tagged releases" note. Only a real failure is called out.
+    // Keep the usual release note when the history exceeds the size limit.
     if (cause.code === 'TOO_LARGE') return selection;
     onFallback?.(cause.code);
     return { ...selection, tagsOnly: true };
