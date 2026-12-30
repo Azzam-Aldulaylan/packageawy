@@ -93,14 +93,14 @@ async function journey(t, hostKind = 'vscode', operation = 'cleanup', emptyClean
     const node = button(label); assert.ok(node, `button ${label} exists`); assert.equal(node.disabled, false, label);
     act(() => { node.focus(); node.click(); });
   };
-  const flush = async () => {
+  const flush = async (coordinator = f.coordinator) => {
     while (outgoing.length) {
       const message = outgoing.shift(); assert.equal(isWebviewToHostMessage(message), true);
-      if (message.type === 'restore-smart-cleanup') await f.coordinator.handleRestoreSmartCleanup(message);
-      if (message.type === 'inspect-recovery') await f.coordinator.recovery.inspect(message.id);
-      if (message.type === 'start-recovery') await f.coordinator.recovery.start(message.stopped, message.claim);
-      if (message.type === 'apply-recovery') await f.coordinator.recovery.apply(message.choices);
-      if (message.type === 'dismiss-recovery') await f.coordinator.recovery.dismiss(message.stopped, message.discardIncomplete);
+      if (message.type === 'restore-smart-cleanup') await coordinator.handleRestoreSmartCleanup(message);
+      if (message.type === 'inspect-recovery') await coordinator.recovery.inspect(message.id);
+      if (message.type === 'start-recovery') await coordinator.recovery.start(message.stopped, message.claim);
+      if (message.type === 'apply-recovery') await coordinator.recovery.apply(message.choices);
+      if (message.type === 'dismiss-recovery') await coordinator.recovery.dismiss(message.stopped, message.discardIncomplete);
     }
   };
   t.after(() => {
@@ -109,7 +109,7 @@ async function journey(t, hostKind = 'vscode', operation = 'cleanup', emptyClean
   });
   click(labels[operation]);
   if (!deferUndo) await flush();
-  return { ...f, project, manifest, lock: lock(dependencies), document: dom.window.document, button, click, flush,
+  return { ...f, project, manifest, lock: lock(dependencies), document: dom.window.document, button, click, flush, event,
     backup: path.join(project.root, '.packageawy-recovery'),
     async open() { act(() => dom.window.document.querySelector('.recovery input[type="checkbox"]').click()); click('Review backup'); await flush(); },
     async assertRestored() { assert.equal(await readFile(project.manifestPath, 'utf8'), manifest); assert.equal(await readFile(project.lockfilePath, 'utf8'), lock(dependencies)); },
@@ -246,6 +246,51 @@ for (const hostKind of ['vscode', 'jetbrains']) test(`${hostKind} deleting first
   assert.match(f.document.querySelector('[role="status"]').textContent, /Deleting the backup without restoring/);
   await f.flush();
   assert.equal(await readFile(f.project.manifestPath, 'utf8'), current);
+  await assert.rejects(access(f.backup));
+  assert.match(f.document.body.textContent, /Backup deleted/);
+});
+
+for (const hostKind of ['vscode', 'jetbrains']) for (const action of ['restore', 'delete']) test(`${hostKind} can ${action} after reopening a claimed backup in a new host`, async t => {
+  const f = await journey(t, hostKind);
+  const readFiles = () => Promise.all([f.project.manifestPath, f.project.lockfilePath].map(file => readFile(file)));
+  const before = await readFiles();
+  assert.equal(f.button('Review backup').previousElementSibling.textContent, RECOVERY_MESSAGES.reviewPauses);
+  await f.open();
+  assert.ok(!f.document.querySelector('.recovery').textContent.includes(RECOVERY_MESSAGES.reviewPauses));
+  assert.deepEqual(await readFiles(), before);
+  f.click('Keep the backup for later'); await f.flush();
+  assert.equal(f.document.querySelector('.recovery'), null);
+  assert.equal(f.document.querySelector('.dashboard .banner--warning .banner__text').textContent, RECOVERY_MESSAGES.open);
+  assert.match(RECOVERY_MESSAGES.open, /Dependency changes are paused until you finish undo or delete the backup/);
+
+  const { coordinator } = makeCoordinator(f.project, { mutationRoot: () => f.project.root, mutationLocks: new ProjectMutationLocks(), sink: { postMessage: f.event } });
+  coordinator.options.platform.hostKind = hostKind;
+  t.after(() => coordinator.disposeWhenIdle());
+  await coordinator.recovery.inspect();
+  const banner = f.document.querySelector('.dashboard .banner--warning');
+  assert.equal(banner.querySelector('.banner__text').textContent, RECOVERY_MESSAGES.reviewOpened);
+  assert.equal(banner.querySelector('button'), f.button('Start recovery'));
+  assert.doesNotMatch(f.document.querySelector('.dashboard').textContent, /may still be running/);
+  f.click('Start recovery'); await f.flush(coordinator);
+  assert.equal(f.document.querySelector('.recovery [role="status"]').textContent, RECOVERY_MESSAGES.reviewOpened);
+  assert.equal(f.button('Start recovery').disabled, true);
+  act(() => f.document.querySelector('.recovery input[type="checkbox"]').click());
+  f.click('Start recovery'); await f.flush(coordinator);
+  assert.deepEqual(await readFiles(), before);
+
+  if (action === 'restore') {
+    act(() => f.document.querySelector('details > summary').click());
+    for (const field of f.document.querySelectorAll('fieldset')) act(() => field.querySelectorAll('input[type="radio"]')[1].click());
+    assert.deepEqual(await readFiles(), before);
+    f.click('Apply file choices'); await f.flush(coordinator); await f.assertRestored();
+    f.click('Finish undo'); await f.flush(coordinator); await f.assertRestored();
+  } else {
+    f.click('Delete backup without restoring');
+    act(() => [...f.document.querySelectorAll('input[type="checkbox"]')].find(node => node.parentElement.textContent.includes('I understand')).click());
+    assert.deepEqual(await readFiles(), before);
+    f.click('Confirm delete backup'); await f.flush(coordinator);
+    assert.deepEqual(await readFiles(), before);
+  }
   await assert.rejects(access(f.backup));
   assert.match(f.document.body.textContent, /Backup deleted/);
 });
