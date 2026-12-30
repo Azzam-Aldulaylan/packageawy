@@ -23,6 +23,7 @@ All notable changes to Packageawy are listed here. The format follows [Keep a Ch
 - The fixed version follows GitHub's advisory, such as 4.18.1 for lodash 4.17.23.
 - When the dashboard refreshes during the final check of a Smart Cleanup, the check stops and you can analyze again.
 - In JetBrains IDEs, the final counts show after a Smart Cleanup and the dashboard stays in place.
+- Undo now explains that opening a backup pauses dependency changes, and how to continue if you leave without choosing.
 
 ## [1.2.1] - 2026-12-25
 
