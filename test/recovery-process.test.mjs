@@ -276,6 +276,49 @@ test('undo and a new mutation in different hosts cannot both claim the retained 
   assert.equal((await f.inspect()).view.state, 'blocked');
 });
 
+for (const pauseAt of ['', 'published:claim.json']) test(`kept backup after ${pauseAt ? 'a claim publication crash' : 'a child opens review and exits'}`, async t => {
+  const f = await recoveryFixture(t);
+  const journal = await f.prepare();
+  await fs.writeFile(f.manifest, '{"dependencies":{"a":"2.0.0"}}');
+  await fs.writeFile(f.lockfile, 'updated lockfile');
+  await journal.finish('kept');
+  const readFiles = () => Promise.all(f.target.allowlistedPaths.map(file => fs.readFile(file)));
+  const before = await readFiles();
+  const result = await runChild(f.target, 'undo', pauseAt, journal.owner.transactionId);
+  if (pauseAt) assert.equal(result.boundary, pauseAt);
+  else assert.equal(result.done, true, result.error);
+  const inspected = await f.inspect();
+  assert.equal(inspected.journal.data.outcome, pauseAt ? 'kept' : 'unknown');
+  assert.equal(inspected.view.state, 'blocked');
+  assert.equal(inspected.view.message, pauseAt ? RECOVERY_MESSAGES.blocked : RECOVERY_MESSAGES.reviewOpened);
+  assert.deepEqual(await readFiles(), before);
+});
+
+test('an interrupted restore of a kept backup retains the blocked message', async t => {
+  const f = await recoveryFixture(t);
+  const journal = await f.prepare();
+  await fs.writeFile(f.manifest, 'changed');
+  await journal.finish('kept');
+  await f.open();
+  assert.equal((await runChild(f.target, 'restore', 'displacement:moved')).boundary, 'displacement:moved');
+  const inspected = await f.inspect();
+  assert.equal(inspected.journal.data.outcome, 'unknown');
+  assert.equal(inspected.view.files[0].progress, 'moved but not restored');
+  assert.equal(inspected.view.message, RECOVERY_MESSAGES.blocked);
+});
+
+for (const [label, change] of [['a mismatched claim token', { claimToken: newId() }], ['different journal activity', { step: 'verification' }]]) test(`a claimed backup with ${label} retains the blocked message`, async t => {
+  const f = await recoveryFixture(t);
+  await (await f.prepare()).finish('kept');
+  await f.open();
+  const journalPath = path.join(f.folder, 'journal.json');
+  const journal = JSON.parse(await fs.readFile(journalPath, 'utf8'));
+  await fs.writeFile(journalPath, JSON.stringify({ ...journal, ...change }));
+  const { view } = await f.inspect();
+  assert.equal(view.state, 'blocked');
+  assert.equal(view.message, RECOVERY_MESSAGES.blocked);
+});
+
 test('crashes while replacing a retained backup never authorize an uncertain change', async t => {
   const boundaries = ['published:claim.json', 'removal:1', 'removal:2', 'removal:3', 'removal:4', 'removal:5', 'removal:6', 'removal:7', 'removal:8', 'removal:9', 'folder:created', 'prepared'];
   for (const boundary of boundaries) await t.test(boundary, async t => {

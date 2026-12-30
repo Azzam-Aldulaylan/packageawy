@@ -131,6 +131,10 @@ export async function inspectRecovery(target: RecoveryTarget, hooks: StorageHook
   if ((data.outcome === 'recovery-incomplete' || data.outcome === 'rollback-incomplete') && restoredFile) {
     view.message += ` ${manualReinstallNote(recoveryPackageManager(target.allowlistedPaths))}`;
   }
-  if (isClaim(await storage.json('claim.json')) && view.state === 'blocked') view.message = RECOVERY_MESSAGES.blocked;
+  const parsedClaim = await storage.json('claim.json');
+  if (view.state === 'blocked' && data.outcome === 'unknown' && data.phase === 'finished' && data.step === 'completion' &&
+      isClaim(parsedClaim) && parsedClaim.token === data.claimToken && data.files.every(file => file.progress === 'pending')) {
+    view.message = RECOVERY_MESSAGES.reviewOpened;
+  }
   return result;
 }
