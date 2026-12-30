@@ -11,6 +11,7 @@ import { fileWatchMatcher, type FileWatchFilter, type FileWatcher } from '../fil
 import { isRecoveryPath } from '../../../core/workspace/scan.js';
 import { readFile, stat } from 'node:fs/promises';
 import { readFileChunks } from '../fileChunks.js';
+import { FileKeyValueStore } from '../fileKeyValueStore.js';
 
 import type { KeyValueStore } from '../../../core/cache/keyValueStore.js';
 import { SIDECAR_SHOW_LOG_TEXT } from '../../../core/diagnostics.js';
@@ -187,6 +188,7 @@ export class RpcPlatform implements HostPlatform {
   readonly hostKind = 'jetbrains';
   readonly workspaceState: KeyValueStore;
   readonly globalState: KeyValueStore;
+  readonly kevStore?: KeyValueStore;
 
   private folders: readonly WorkspaceFolder[];
   private trusted: boolean;
@@ -232,6 +234,7 @@ export class RpcPlatform implements HostPlatform {
       this.dispose();
     });
     this.folders = init.workspaceFolders;
+    if (init.cacheDirectory !== undefined) this.kevStore = new FileKeyValueStore(init.cacheDirectory);
     this.trusted = init.isWorkspaceTrusted;
     this.settings = { ...init.settings };
     this.workspaceState = new RpcStore(connection, 'workspace', init.workspaceState);

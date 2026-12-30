@@ -8,7 +8,10 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { getEventListeners } from 'node:events';
+import { EventEmitter, getEventListeners } from 'node:events';
+import https from 'node:https';
+import { Readable } from 'node:stream';
+import { gzipSync } from 'node:zlib';
 
 import {
   NodeHttpClient,
@@ -16,6 +19,24 @@ import {
   errorForStatus,
   MAX_RESPONSE_BYTES,
 } from '../out/core/registry/http.js';
+import { fetchLatest, fetchPackument, MemoryEtagStore } from '../out/core/registry/versions.js';
+
+function mockHttps(t, nextResponse) {
+  const requests = [];
+  t.mock.method(https, 'request', (options, receive) => {
+    requests.push(options);
+    const request = new EventEmitter();
+    request.setTimeout = () => request;
+    request.destroy = () => request;
+    request.end = () => queueMicrotask(() => receive(nextResponse()));
+    return request;
+  });
+  return requests;
+}
+
+function response(statusCode, headers, wireBody) {
+  return Object.assign(Readable.from([wireBody]), { statusCode, headers });
+}
 
 test('an undefined header value does not crash the request', async () => {
   // node:https throws ERR_HTTP_INVALID_HEADER_VALUE on an undefined value.
@@ -92,6 +113,60 @@ test('status codes map to typed, correctly-retryable errors', () => {
 
 test('the response size cap is set to something sane', () => {
   assert.equal(MAX_RESPONSE_BYTES, 10 * 1024 * 1024);
+});
+
+test('a redirect is returned without a new request when redirects are disabled', async t => {
+  const requests = mockHttps(t, () => response(302, { location: 'https://other.invalid' }, Buffer.alloc(0)));
+  const result = await new NodeHttpClient().get('https://invalid.invalid/catalog', { followRedirects: false });
+  assert.equal(result.status, 302);
+  assert.equal(requests.length, 1);
+});
+
+test('compressed and decompressed bytes have independent limits', async t => {
+  const data = Buffer.alloc(1024, 'x');
+  const compressed = gzipSync(data);
+  mockHttps(t, () => response(200, { 'content-encoding': 'gzip' }, compressed));
+  const client = new NodeHttpClient();
+  const url = 'https://invalid.invalid/catalog';
+  const result = await client.get(url, { maxWireBytes: compressed.length, maxResponseBytes: data.length });
+  assert.equal(result.wireBytes, compressed.length);
+  assert.equal(result.body.length, data.length);
+  await assert.rejects(client.get(url, { maxWireBytes: compressed.length - 1 }), { code: 'TOO_LARGE' });
+  await assert.rejects(client.get(url, { maxResponseBytes: data.length - 1 }), { code: 'TOO_LARGE' });
+});
+
+test('only the packument accepts a compressed document above the default unpacked limit', async t => {
+  const body = JSON.stringify({
+    versions: { '1.0.0': { description: 'x'.repeat(MAX_RESPONSE_BYTES) }, '2.0.0': {} },
+    'dist-tags': { latest: '2.0.0' },
+  });
+  const compressed = gzipSync(body, { level: 1 });
+  mockHttps(t, () => response(200, { 'content-encoding': 'gzip' }, compressed));
+  const client = new NodeHttpClient();
+  const store = new MemoryEtagStore();
+  const registry = 'https://registry.example';
+
+  assert.deepEqual(await fetchPackument(client, store, registry, 'pkg'), {
+    versions: ['1.0.0', '2.0.0'], distTags: { latest: '2.0.0' },
+  });
+  await assert.rejects(fetchLatest(client, store, registry, 'pkg'), { code: 'TOO_LARGE' });
+});
+
+test('packuments reject more than 10 MiB on the wire', async t => {
+  const bytes = 10 * 1024 * 1024;
+  mockHttps(t, () => response(200, {}, Buffer.alloc(bytes + 1, ' ')));
+  await assert.rejects(fetchPackument(new NodeHttpClient(), new MemoryEtagStore(), 'https://registry.example', 'pkg'), {
+    code: 'TOO_LARGE', message: `response exceeded ${bytes} bytes`,
+  });
+});
+
+test('packuments reject more than 64 MiB unpacked', async t => {
+  const bytes = 64 * 1024 * 1024;
+  const compressed = gzipSync(Buffer.alloc(bytes + 1, ' '), { level: 1 });
+  mockHttps(t, () => response(200, { 'content-encoding': 'gzip' }, compressed));
+  await assert.rejects(fetchPackument(new NodeHttpClient(), new MemoryEtagStore(), 'https://registry.example', 'pkg'), {
+    code: 'TOO_LARGE', message: `response exceeded ${bytes} bytes`,
+  });
 });
 
 // -------------------------------------------------------------------- POST

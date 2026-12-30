@@ -231,6 +231,7 @@ class PackageawyProject(private val project: Project) : Disposable {
                 settingsSnapshot(PackageawySettings.getInstance().state),
                 workspaceState.snapshot(),
                 GlobalState.getInstance().file.snapshot(),
+                StatePaths.root.resolve("cache"),
             )
             sidecar.connection.sendRequest("initialize", params)
         },

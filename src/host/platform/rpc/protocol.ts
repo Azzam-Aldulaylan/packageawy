@@ -19,6 +19,7 @@ export interface InitializeParams {
   settings: Record<string, unknown>;
   workspaceState: StorageSnapshot;
   globalState: StorageSnapshot;
+  cacheDirectory?: string;
   /** Shown in the dashboard footer. */
   clientVersion?: string;
 }

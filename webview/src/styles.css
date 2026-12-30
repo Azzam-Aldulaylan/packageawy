@@ -1007,6 +1007,10 @@ button {
   margin-top: 0.35rem;
 }
 
+.packages__name-tags > .status-badge {
+  margin-left: 0;
+}
+
 .packages__name-text {
   overflow-wrap: anywhere;
 }
@@ -1272,6 +1276,25 @@ button {
   background: color-mix(in srgb, var(--vscode-editorError-foreground) 14%, transparent);
   font-weight: 700;
 }
+
+.severity--kev {
+  border-color: var(--vscode-contrastBorder, transparent);
+  background: var(--vscode-editorError-foreground, #f14c4c);
+  color: var(--vscode-editor-background, #1e1e1e);
+  font-weight: 700;
+  letter-spacing: normal;
+}
+
+body.vscode-light .severity--kev {
+  background: color-mix(in srgb, var(--vscode-editorError-foreground, #c72e2e) 85%, black);
+}
+
+body.vscode-high-contrast .severity--kev,
+body.vscode-high-contrast-light .severity--kev {
+  background: var(--vscode-editor-background);
+  color: var(--vscode-editor-foreground, var(--vscode-foreground));
+  border-color: var(--vscode-contrastBorder, currentColor);
+}
 .severity--high {
   color: var(--vscode-editorError-foreground);
   background: color-mix(in srgb, var(--vscode-editorError-foreground) 8%, transparent);
@@ -1315,6 +1338,33 @@ button {
   display: flex;
   align-items: center;
   gap: 0.5rem;
+}
+
+.advisory__head:has(.severity--kev) {
+  flex-wrap: wrap;
+}
+
+.kev-details {
+  margin: 0.4rem 0 0;
+  overflow-wrap: anywhere;
+}
+
+.vuln-card > .kev-details {
+  margin: 0 0 0.6rem;
+}
+
+.advisory > .kev-details {
+  max-inline-size: calc(100vw - 7rem);
+}
+
+.kev-details .kev-details__link {
+  margin: 0;
+  font: inherit;
+}
+
+.kev-details__link svg {
+  width: 0.85em;
+  height: 0.85em;
 }
 
 .advisory__title {
@@ -3195,14 +3245,15 @@ body.vscode-high-contrast-light .dialog-footer .button--primary:hover:not(:disab
 }
 
 .transitive-review__advisories li {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  align-items: start;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
   gap: 0.5rem;
 }
 
 .transitive-review__advisory-copy {
   display: flex;
+  flex: 1 1 9rem;
   min-width: 0;
   flex-direction: column;
   gap: 0.1rem;
@@ -5061,6 +5112,10 @@ body.vscode-high-contrast-light .dialog-footer .button--primary:hover:not(:disab
   display: flex;
   align-items: flex-start;
   gap: 0.6rem;
+}
+
+.security-outcome__introduced {
+  margin-bottom: 0.8rem;
 }
 
 .security-outcome > .usage-path__arrow {

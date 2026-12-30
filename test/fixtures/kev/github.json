@@ -1,0 +1,30 @@
+[
+  {
+    "ghsa_id": "GHSA-9qr9-h5gf-34mp",
+    "cve_id": null,
+    "identifiers": [
+      {
+        "value": "GHSA-9qr9-h5gf-34mp",
+        "type": "GHSA"
+      }
+    ],
+    "description": "A vulnerability affects certain React packages<sup>1</sup> for versions 19.0.0, 19.1.0, 19.1.1, and 19.2.0 and frameworks that use the affected packages, including Next.js 15.x and 16.x using the App Router. The issue is tracked upstream as [CVE-2025-55182](https://www.cve.org/CVERecord?id=CVE-2025-55182).",
+    "references": [
+      "https://nvd.nist.gov/vuln/detail/CVE-2025-55182"
+    ]
+  },
+  {
+    "ghsa_id": "GHSA-5w9c-rv96-fr7g",
+    "cve_id": null,
+    "identifiers": [
+      {
+        "value": "GHSA-5w9c-rv96-fr7g",
+        "type": "GHSA"
+      }
+    ],
+    "description": "Faker.js helps users create large amounts of data for testing and development. The maintainer deliberately removed the functional code from this package. This appears to be a purposeful and successful attempt to make the package unusable. This is related to the colors.js [CVE-2021-23567](https://github.com/advisories/GHSA-gh88-3pxp-6fm8).",
+    "references": [
+      "https://nvd.nist.gov/vuln/detail/CVE-2021-23567"
+    ]
+  }
+]

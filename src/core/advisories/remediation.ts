@@ -13,8 +13,11 @@
  * owns every other registry call in this pipeline.
  */
 
+import semver from 'semver';
 import { createImmutableAttributionList, immutableJsonCopy, isImmutableAttributionList } from '../immutableJson.js';
-import { resolveFirstPatchedVersion } from '../version/resolve.js';
+import { parsePublishedVersions, resolveFirstPatchedVersion } from '../version/resolve.js';
+import { ghsaIdentifierFromAdvisoryUrl } from './identifiers.js';
+import type { GitHubAdvisoryEvidence } from './githubIdentifiers.js';
 import type { AttributedAdvisory } from '../types.js';
 
 /**
@@ -26,8 +29,11 @@ import type { AttributedAdvisory } from '../types.js';
  */
 export function attachPatchedVersions(
   attributedByRoot: ReadonlyMap<string, readonly AttributedAdvisory[]>,
-  packumentsByPackage: ReadonlyMap<string, readonly string[]>
+  packumentsByPackage: ReadonlyMap<string, readonly string[]>,
+  evidenceByGhsa?: ReadonlyMap<string, GitHubAdvisoryEvidence>
 ): Map<string, AttributedAdvisory[]> {
+  const publishedByPackage = new Map(
+    [...packumentsByPackage].map(([name, versions]) => [name, parsePublishedVersions(versions)] as const));
   const result = new Map<string, AttributedAdvisory[]>();
   for (const [root, entries] of attributedByRoot) {
     const owned = isImmutableAttributionList(entries);
@@ -37,9 +43,14 @@ export function attachPatchedVersions(
     const output = createImmutableAttributionList();
     const copies: AttributedAdvisory[] = [];
     for (const entry of safeEntries) {
+      const ghsa = evidenceByGhsa === undefined ? null : ghsaIdentifierFromAdvisoryUrl(entry.advisory.url);
+      const preferredVersions = ghsa === null ? undefined : evidenceByGhsa?.get(ghsa)?.npmPatches
+        .filter(([name, range]) => name === entry.flaggedPackage && entry.flaggedVersion !== null &&
+          semver.satisfies(entry.flaggedVersion, range, { includePrerelease: true }))
+        .map(([, , version]) => version);
       const patchedVersion = resolveFirstPatchedVersion(
-        packumentsByPackage.get(entry.flaggedPackage) ?? [],
-        entry.advisory.vulnerableVersions, entry.flaggedVersion);
+        publishedByPackage.get(entry.flaggedPackage) ?? [],
+        entry.advisory.vulnerableVersions, entry.flaggedVersion, preferredVersions);
       if (owned) output.append(entry.advisory, entry.flaggedPackage, entry.flaggedVersion, entry.path, patchedVersion);
       else copies.push({ ...entry, patchedVersion });
     }

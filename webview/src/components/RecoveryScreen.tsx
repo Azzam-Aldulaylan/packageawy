@@ -152,6 +152,7 @@ export function RecoveryScreen({ recovery, send, close, changesBlocked = false, 
             <h3>{restoredRollback ? 'Open the backup' : 'Review file choices'}</h3>
             <p>Confirm that other commands have stopped before opening the backup.</p>
             <label><input type="checkbox" checked={stopped} disabled={busy || changesBlocked} onChange={event => setStopped(event.target.checked)} />{RECOVERY_MESSAGES.stop}</label>
+            {recovery.state === 'undo-available' ? <p>{RECOVERY_MESSAGES.reviewPauses}</p> : null}
             <button type="button" className="button button--primary" disabled={!stopped || busy || changesBlocked} onClick={() => request({ type: 'start-recovery', stopped: true, claim: recovery.claim }, 'Opening the backup...')}>{recovery.state === 'undo-available' ? 'Review backup' : recoveryActionLabel(restoredRollback)}</button>
           </div>
         ) : null}

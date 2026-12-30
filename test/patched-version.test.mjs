@@ -13,7 +13,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { resolveFirstPatchedVersion } from '../out/core/version/resolve.js';
+import { parsePublishedVersions, resolveFirstPatchedVersion as resolvePatched } from '../out/core/version/resolve.js';
+
+const resolveFirstPatchedVersion = (versions, range, resolved) =>
+  resolvePatched(parsePublishedVersions(versions), range, resolved);
 
 test('the exact regression case: historical unaffected versions below the resolved version are never returned', () => {
   const result = resolveFirstPatchedVersion(
@@ -128,4 +131,9 @@ test('no downgrade: never returns a version lower than or equal to the resolved 
   assert.notEqual(result.status === 'known' && result.version, '1.0.0');
   assert.notEqual(result.status === 'known' && result.version, '3.0.0');
   assert.deepEqual(result, { status: 'known', version: '4.0.6' });
+});
+
+test('the lowest fix is found whatever order the registry lists versions in', () => {
+  const result = resolveFirstPatchedVersion(['3.0.0', '1.10.0', '1.2.0', '1.9.0'], '<1.9.0', '1.0.0');
+  assert.deepEqual(result, { status: 'known', version: '1.9.0' });
 });
