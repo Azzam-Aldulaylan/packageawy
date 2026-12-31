@@ -63,17 +63,18 @@ To check signing locally, use Java 21 and OpenSSL and run `node scripts/release/
 
 ### One-time setup
 
-1. In the repository settings, open **Environments** and create an environment named `release`. To approve each release before anything is published, add yourself as a required reviewer.
+1. In the repository settings, open **Environments** and create an environment named `release`. Under **Deployment branches and tags**, allow only `main`. To approve each release before anything is published, add yourself as a required reviewer.
 2. Add these secrets to the `release` environment:
 
 | Secret | Used for | Where it comes from |
 | --- | --- | --- |
-| `VSCE_PAT` | Visual Studio Marketplace | An Azure DevOps personal access token for the organization that owns the `Azzam` publisher. Set Organization to **All accessible organizations** and give it the **Marketplace: Manage** scope. |
 | `OVSX_PAT` | Open VSX | An access token created on open-vsx.org under **Settings**, **Access Tokens**, signed in as the owner of the `Azzam` namespace. |
 | `JETBRAINS_PUBLISH_TOKEN` | JetBrains Marketplace | A permanent token from the JetBrains Marketplace profile page under **My Tokens**. |
 | `JETBRAINS_CERTIFICATE_CHAIN` | Plugin signing | The full text of the signing certificate chain, `chain.crt`. |
 | `JETBRAINS_PRIVATE_KEY` | Plugin signing | The full text of the private key, `private.pem`. |
 | `JETBRAINS_PRIVATE_KEY_PASSWORD` | Plugin signing | The password for that private key. |
+
+3. Sign in to the [Visual Studio Marketplace publisher page](https://marketplace.visualstudio.com/manage), open the `Azzam` publisher and select **Trusted Publishing**. Choose **Create** and enter repository owner `Azzam-Aldulaylan`, repository `packageawy`, workflow `release.yml` and environment `release`. The Marketplace then accepts releases from this workflow without a stored token. Update the entry when any of these names change.
 
 JetBrains documents how to create the certificate chain and private key in its plugin signing guide. The four JetBrains secrets are only needed when **publish_jetbrains** is on. The shared secrets preflight job checks all secrets required by the selected stores before any signing or publishing. It names every missing secret and stops all store jobs if any are missing.
 
@@ -83,7 +84,7 @@ The same steps can be done by hand from the repository root:
 
 - [ ] Tag the release commit `v<version>`.
 - [ ] Create GitHub release notes from the changelog and attach the tested VSIX.
-- [ ] Publish the same VSIX to the Marketplace with `npx @vscode/vsce publish --packagePath packageawy-<version>.vsix`. Add `--pre-release` for a pre-release.
+- [ ] Upload the same VSIX on the [Visual Studio Marketplace publisher page](https://marketplace.visualstudio.com/manage).
 - [ ] Publish the same VSIX to Open VSX with `npx ovsx publish packageawy-<version>.vsix -p <token>`. Add `--pre-release` for a pre-release. The token comes from open-vsx.org and stays off the repo.
 
 ## Manual smoke test
