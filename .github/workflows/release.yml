@@ -381,12 +381,11 @@ jobs:
     # Add a required reviewer to this environment to approve publication.
     environment: release
     steps:
-      # Fails before anything is published when a chosen store has no token.
+      # Fails before anything is published when a chosen store that needs a
+      # secret has none. The Visual Studio Marketplace uses trusted publishing.
       - name: Check publish secrets
         env:
-          PUBLISH_MARKETPLACE: ${{ inputs.publish_marketplace }}
           PUBLISH_OPEN_VSX: ${{ inputs.publish_open_vsx }}
-          HAS_VSCE_PAT: ${{ secrets.VSCE_PAT != '' }}
           HAS_OVSX_PAT: ${{ secrets.OVSX_PAT != '' }}
           PUBLISH_JETBRAINS: ${{ inputs.publish_jetbrains }}
           HAS_TOKEN: ${{ secrets.JETBRAINS_PUBLISH_TOKEN != '' }}
@@ -395,10 +394,6 @@ jobs:
           HAS_PASSWORD: ${{ secrets.JETBRAINS_PRIVATE_KEY_PASSWORD != '' }}
         run: |
           missing=0
-          if [ "$PUBLISH_MARKETPLACE" = "true" ] && [ "$HAS_VSCE_PAT" != "true" ]; then
-            echo "::error::publish_marketplace is on but the VSCE_PAT secret is not set in the release environment."
-            missing=1
-          fi
           if [ "$PUBLISH_OPEN_VSX" = "true" ] && [ "$HAS_OVSX_PAT" != "true" ]; then
             echo "::error::publish_open_vsx is on but the OVSX_PAT secret is not set in the release environment."
             missing=1
@@ -503,8 +498,12 @@ jobs:
   publish-marketplace:
     needs: [verify, smoke, jetbrains, secrets-preflight]
     if: ${{ !inputs.dry_run && inputs.publish_marketplace }}
+    # The Marketplace accepts trusted publishing from GitHub-hosted runners only.
     runs-on: ubuntu-latest
     environment: release
+    permissions:
+      contents: read
+      id-token: write
     env:
       VERSION: ${{ needs.verify.outputs.version }}
       VSIX: packageawy-${{ needs.verify.outputs.version }}.vsix
@@ -519,7 +518,8 @@ jobs:
           cache: npm
 
       - name: Install
-        run: npm ci
+        # Install scripts could request a publishing token in this job.
+        run: npm ci --ignore-scripts
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -529,10 +529,8 @@ jobs:
         run: sha256sum -c "$VSIX.sha256"
 
       - name: Publish to the Marketplace
-        env:
-          VSCE_PAT: ${{ secrets.VSCE_PAT }}
         run: |
-          args=(publish --packagePath "$VSIX" --skip-duplicate)
+          args=(publish --oidc --packagePath "$VSIX" --skip-duplicate)
           if [ "$PRE_RELEASE" = "true" ]; then args+=(--pre-release); fi
           npx vsce "${args[@]}"
 

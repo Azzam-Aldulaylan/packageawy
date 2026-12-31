@@ -99,7 +99,7 @@ test('release publishing waits for verification, smoke tests, JetBrains and shar
     assert.deepEqual(needsOf(job), ['verify', 'smoke', 'jetbrains', 'secrets-preflight']);
     assert.equal(job.if, '${{ !inputs.dry_run && inputs.' + input + ' }}');
     assert.equal(job.environment, 'release');
-    assert.equal(job.permissions?.contents, undefined, 'only the final release job writes repository contents');
+    assert.notEqual(job.permissions?.contents, 'write', 'only the final release job writes repository contents');
     for (const [otherName, otherInput] of Object.entries(storeJobs)) {
       const inputs = { dry_run: false, [otherInput]: true };
       assert.equal(jobCondition(job.if, inputs, {}), name === otherName, `${name} can be rerun independently`);
@@ -138,6 +138,15 @@ test('release publishing waits for verification, smoke tests, JetBrains and shar
   for (const name of ['publish-marketplace', 'publish-open-vsx']) {
     assert.match(release.jobs[name].steps.map((step) => step.run ?? '').join('\n'), /--skip-duplicate/);
   }
+  assert.deepEqual(release.permissions, { contents: 'read' });
+  for (const [name, job] of Object.entries(release.jobs)) {
+    if (name === 'publish-marketplace') assert.deepEqual(job.permissions, { contents: 'read', 'id-token': 'write' });
+    else assert.doesNotMatch(JSON.stringify(job.permissions ?? {}), /id-token|write-all/, `${name} cannot request a publishing token`);
+  }
+  const marketplace = JSON.stringify(release.jobs['publish-marketplace']);
+  assert.match(marketplace, /publish --oidc --packagePath/);
+  assert.match(marketplace, /npm ci --ignore-scripts/);
+  assert.doesNotMatch(marketplace, /secrets\./, 'the Marketplace job needs no stored token');
 });
 
 test('the final release runs only after all selected store jobs succeed', () => {
@@ -183,7 +192,6 @@ test('all selected store secrets pass before any release publication', () => {
   const run = (values) => spawnSync('bash', ['-e', '-c', check.run], { env: values, encoding: 'utf8' });
   assert.equal(run(env).status, 0);
   const secretGroups = {
-    PUBLISH_MARKETPLACE: ['HAS_VSCE_PAT'],
     PUBLISH_OPEN_VSX: ['HAS_OVSX_PAT'],
     PUBLISH_JETBRAINS: ['HAS_TOKEN', 'HAS_CHAIN', 'HAS_KEY', 'HAS_PASSWORD'],
   };
@@ -199,7 +207,7 @@ test('all selected store secrets pass before any release publication', () => {
   const allMissing = Object.fromEntries(Object.values(secretGroups).flat().map((key) => [key, 'false']));
   const result = run({ ...env, ...allMissing });
   assert.equal(result.status, 1);
-  assert.equal(result.stdout.match(/::error::/g).length, 6, 'reports every missing secret together');
+  assert.equal(result.stdout.match(/::error::/g).length, 5, 'reports every missing secret together');
 });
 
 test('no workflow that can start on its own has a job outside the lint gate', () => {
